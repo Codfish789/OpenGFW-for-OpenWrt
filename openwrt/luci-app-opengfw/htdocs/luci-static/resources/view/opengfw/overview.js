@@ -26,6 +26,12 @@ var callSetMode = rpc.declare({
 	expect: {}
 });
 
+var callDoctor = rpc.declare({
+	object: 'opengfw',
+	method: 'doctor',
+	expect: {}
+});
+
 var SHIELDS = [
 	['reality',      'VLESS + REALITY',             'DNS-SNI-IP consistency + TLS 1.3 SessionID entropy', true],
 	['hysteria2',    'Hysteria 2 / TUIC',           'QUIC Initial decryption + Port-Hopping + Salamander UDP-FET', true],
@@ -94,7 +100,19 @@ function renderStatusCard(st) {
 				E('button', {
 					'class': 'cbi-button cbi-button-reset',
 					'click': function() { return callServiceAction('stop'); }
-				}, _('Stop'))
+				}, _('Stop')),
+				E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'click': function() {
+						return callDoctor().then(function(rep) {
+							var box = document.getElementById('opengfw-doctor-box');
+							if (!box) return;
+							box.style.display = 'block';
+							box.innerHTML = '';
+							box.appendChild(renderDoctorBox(rep));
+						});
+					}
+				}, _('Environment Doctor'))
 			])
 		]),
 		E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:10px; margin-top:12px;' }, [
@@ -130,6 +148,25 @@ function statBox(label, val) {
 		E('div', { 'style': 'font-size:12px; color:#666;' }, label),
 		E('div', { 'style': 'font-size:18px; font-weight:700; margin-top:2px;' }, String(val))
 	]);
+}
+
+function renderDoctorBox(rep) {
+	var checks = (rep && rep.checks) || [];
+	var colorMap = { ok: '#2e7d32', warn: '#ed6c02', error: '#c62828' };
+	var rows = checks.map(function(c) {
+		var col = colorMap[c.status] || '#555';
+		return E('div', { 'style': 'margin:4px 0; font-size:13px;' }, [
+			E('span', {
+				'style': 'display:inline-block;min-width:52px;text-align:center;padding:1px 6px;border-radius:3px;color:#fff;font-weight:600;margin-right:8px;background:' + col + ';'
+			}, (c.status || '?').toUpperCase()),
+			E('strong', { 'style': 'margin-right:6px;' }, c.name + ':'),
+			E('span', {}, c.detail || '')
+		]);
+	});
+	return E('div', { 'class': 'cbi-section', 'style': 'padding:10px 14px; border-left:4px solid ' + (rep && rep.healthy ? '#2e7d32' : '#c62828') + ';' }, [
+		E('div', { 'style': 'font-weight:700; margin-bottom:6px;' },
+			_('Environment Diagnostics') + ' (' + (rep.backend || '-') + ' · ' + (rep.os || '') + '/' + (rep.arch || '') + ')')
+	].concat(rows));
 }
 
 return view.extend({
@@ -217,7 +254,8 @@ return view.extend({
 		});
 
 		return m.render().then(function(mapEl) {
-			return E('div', {}, [statusBox, mapEl]);
+			var doctorBox = E('div', { 'id': 'opengfw-doctor-box', 'style': 'display:none;' });
+			return E('div', {}, [statusBox, doctorBox, mapEl]);
 		});
 	}
 });

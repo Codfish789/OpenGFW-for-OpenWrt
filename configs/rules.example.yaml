@@ -160,3 +160,11 @@
   action: allow
   log: false
   expr: proto == "udp" && port_in(port.dst, "3478-3497,5060,20000-30000")
+
+# Example: Scheduled overnight curfew / parental control using time_between() + weekday_in()
+- name: curfew-block-overnight
+  enabled: false
+  protocol: device
+  action: block
+  log: true
+  expr: ip.src == "192.168.1.88" && time_between("22:00", "07:00") && weekday_in("sun-thu")

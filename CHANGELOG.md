@@ -4,6 +4,15 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-11-27
+
+### Added & Improved
+- **iStoreOS Native App Center Integration** (`openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json`): Native desktop card entry pointing directly to authenticated LuCI (`/cgi-bin/luci/admin/services/opengfw`) without exposing any unauthenticated HTTP port.
+- **Read-Only Router Environment Doctor & Boot Module Loader** (`internal/sysinfo/doctor.go`, `/api/v1/doctor`, `opengfwd ctl doctor`, LuCI `overview.js`): Automatically `modprobe`s required Netfilter modules on start/install (without ever tampering with `/usr/sbin/iptables`) and offers a 1-click read-only health check covering kmods, firewall CLIs, `iproute2`, and `rp_filter`.
+- **LAN Online Client Discovery** (`internal/sysinfo/clients.go`, `/api/v1/clients`, `opengfwd ctl clients`, LuCI `rules.js`): Parses `/tmp/dhcp.leases` and `/proc/net/arp` to populate a 1-click device picker (IP + hostname + online status) in LuCI device policies.
+- **Zero-Side-Effect Policy Dry-Run Simulator** (`/api/v1/test`, `opengfwd ctl test`, LuCI `rules.js`): Simulates arbitrary `(src_ip, dst_ip, dst_port, proto, domain, protocol_hint)` flows against the live compiled ruleset, dynamic blocklist, and Pre-Route DNS-to-PBR engine without touching kernel sets or audit counters.
+- **Time-Window & Weekday Scheduling** (`internal/policy/expr_engine.go`, `opengfw.init`, LuCI `rules.js`): Added `time_between("22:00", "07:00")` (supports overnight wrap-around), `weekday()`, and `weekday_in("mon-fri")` built-ins plus UCI/LuCI schedule fields.
+
 ## [0.4.0] - 2026-11-27
 
 ### Added & Improved

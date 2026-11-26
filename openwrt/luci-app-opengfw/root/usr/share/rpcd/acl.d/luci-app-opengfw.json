@@ -3,7 +3,7 @@
     "description": "Grant access to OpenGFW-for-OpenWrt configuration, multi-WAN routing, and live audit",
     "read": {
       "ubus": {
-        "opengfw": [ "status", "audit", "routes", "targets", "blocklist" ],
+        "opengfw": [ "status", "audit", "routes", "targets", "blocklist", "clients", "doctor", "test_policy" ],
         "network.interface": [ "dump" ]
       },
       "uci": [ "opengfw" ],

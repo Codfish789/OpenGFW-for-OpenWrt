@@ -362,3 +362,36 @@ msgstr "解除阻断"
 
 msgid "No active IPs in dynamic blocklist."
 msgstr "当前动态黑名单中无生效条目。"
+
+msgid "Environment Doctor"
+msgstr "运行环境自检"
+
+msgid "Environment Diagnostics"
+msgstr "路由器运行环境诊断"
+
+msgid "Active Time Window"
+msgstr "生效时间段"
+
+msgid "Weekdays"
+msgstr "生效星期"
+
+msgid "Policy Dry-Run Simulator"
+msgstr "策略规则在线模拟器（Dry-Run）"
+
+msgid "Run Simulation"
+msgstr "执行模拟测试"
+
+msgid "No Proto Hint"
+msgstr "无协议模拟"
+
+msgid "Source IP (192.168.1.100)"
+msgstr "源设备 IP (192.168.1.100)"
+
+msgid "Dest IP (198.51.100.1)"
+msgstr "目标 IP (198.51.100.1)"
+
+msgid "Port"
+msgstr "端口"
+
+msgid "Domain / SNI (e.g. api.openai.com)"
+msgstr "目标域名 / SNI (例如 api.openai.com)"

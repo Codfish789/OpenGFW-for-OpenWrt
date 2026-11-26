@@ -127,9 +127,17 @@ if [ -d /www/luci-static/resources/view ] || [ -d /usr/share/luci/menu.d ]; then
 		/usr/share/rpcd/acl.d/luci-app-opengfw.json
 	install_file 0755 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw" \
 		/usr/libexec/rpcd/opengfw
+	if [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json" ]; then
+		install_file 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json" \
+			/usr/share/istore/apps/opengfw.json
+	fi
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
 	/etc/init.d/rpcd restart >/dev/null 2>&1 || true
 fi
+
+for mod in nfnetlink nfnetlink_queue nft_queue xt_NFQUEUE nf_conntrack nf_conntrack_netlink nft_connmark xt_connmark; do
+	modprobe "$mod" 2>/dev/null || true
+done
 
 /etc/init.d/opengfw enable
 log "Installation complete! Configure via LuCI (Services -> OpenGFW) or /etc/config/opengfw, then run: /etc/init.d/opengfw start"

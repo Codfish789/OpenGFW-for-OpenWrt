@@ -53,19 +53,42 @@ append_target_yaml() {
 EOF
 }
 
+append_schedule_clause() {
+	local expr="$1"
+	local sched="$2"
+	local days="$3"
+	if [ -n "$sched" ]; then
+		case "$sched" in
+			*-*)
+				local s_t="${sched%%-*}"
+				local e_t="${sched#*-}"
+				expr="${expr} && time_between(\"${s_t}\", \"${e_t}\")"
+				;;
+		esac
+	fi
+	if [ -n "$days" ]; then
+		expr="${expr} && weekday_in(\"${days}\")"
+	fi
+	printf '%s' "$expr"
+}
+
 append_device_rule() {
 	local cfg="$1"
-	local enabled src proto ports action target
+	local enabled src proto ports sched days action target
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 	config_get src "$cfg" src ""
 	config_get proto "$cfg" proto "all"
 	config_get ports "$cfg" ports ""
+	config_get sched "$cfg" schedule ""
+	config_get days "$cfg" weekdays ""
 	config_get action "$cfg" action "allow"
 	config_get target "$cfg" route_target ""
 	src="$(sanitize_val "$src")"
 	proto="$(sanitize_val "$proto")"
 	ports="$(sanitize_val "$ports")"
+	sched="$(sanitize_val "$sched")"
+	days="$(sanitize_val "$days")"
 	action="$(sanitize_val "$action")"
 	target="$(sanitize_val "$target")"
 	[ -n "$src" ] || return 0
@@ -80,6 +103,7 @@ append_device_rule() {
 	if [ -n "$ports" ]; then
 		expr_str="${expr_str} && port_in(port.dst, \"${ports}\")"
 	fi
+	expr_str="$(append_schedule_clause "$expr_str" "$sched" "$days")"
 
 	cat >> "$RULES_FILE" <<EOF
 - name: "device-${cfg}"
@@ -324,12 +348,19 @@ EOF
 	fi
 }
 
+ensure_kernel_modules() {
+	for mod in nfnetlink nfnetlink_queue nft_queue xt_NFQUEUE nf_conntrack nf_conntrack_netlink nft_connmark xt_connmark; do
+		modprobe "$mod" 2>/dev/null || true
+	done
+}
+
 start_service() {
 	local enabled
 	config_load opengfw
 	config_get_bool enabled main enabled 0
 	[ "$enabled" -eq 1 ] || return 0
 
+	ensure_kernel_modules
 	generate_runtime_configs
 
 	if ! "$PROG" validate -c "$CFG_FILE" -r "$RULES_FILE" >/dev/null 2>&1; then

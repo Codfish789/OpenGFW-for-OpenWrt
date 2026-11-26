@@ -5,6 +5,7 @@ package policy
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -217,5 +218,49 @@ func TestGeoPortInLookupAndPreRouteDomain(t *testing.T) {
 	preGeoIP := eng.EvaluatePreRouteDomain(baseMeta, "dns.google", net.ParseIP("8.8.8.8"))
 	if preGeoIP.Action != protocol.ActionRoute || preGeoIP.RouteTarget != "wan3" {
 		t.Fatalf("expected geoip pre-route -> wan3 for 8.8.8.8, got %+v", preGeoIP)
+	}
+}
+
+func TestTimeBetweenAndWeekdayScheduling(t *testing.T) {
+	specs := []RuleSpec{
+		{
+			Name:   "curfew-block-overnight",
+			Action: "block",
+			Expr:   `time_between("22:00", "07:00") && weekday_in("sun-thu")`,
+		},
+		{
+			Name:   "work-hours-allow",
+			Action: "allow",
+			Expr:   `time_between("09:00", "18:00") && weekday() >= 1 && weekday() <= 5`,
+		},
+	}
+	eng, err := Compile(specs, analyzers.DefaultRegistry(), nil, nil, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	meta := protocol.FlowMeta{Proto: protocol.ProtoTCP, SrcIP: net.ParseIP("192.168.1.50"), DstIP: net.ParseIP("198.51.100.1"), DstPort: 443}
+
+	// Wednesday 23:30 -> matches overnight curfew (22:00-07:00, sun-thu).
+	eng.SetNowFunc(func() time.Time { return time.Date(2026, 11, 25, 23, 30, 0, 0, time.UTC) })
+	if dec := eng.Evaluate(meta, protocol.PropertyBag{}); dec.Action != protocol.ActionBlock || dec.RuleName != "curfew-block-overnight" {
+		t.Fatalf("expected overnight curfew block at Wed 23:30, got %+v", dec)
+	}
+
+	// Thursday 02:15 -> still inside overnight curfew.
+	eng.SetNowFunc(func() time.Time { return time.Date(2026, 11, 26, 2, 15, 0, 0, time.UTC) })
+	if dec := eng.Evaluate(meta, protocol.PropertyBag{}); dec.Action != protocol.ActionBlock {
+		t.Fatalf("expected overnight curfew block at Thu 02:15, got %+v", dec)
+	}
+
+	// Thursday 14:00 -> matches work-hours allow.
+	eng.SetNowFunc(func() time.Time { return time.Date(2026, 11, 26, 14, 0, 0, 0, time.UTC) })
+	if dec := eng.Evaluate(meta, protocol.PropertyBag{}); dec.Action != protocol.ActionAllow || dec.RuleName != "work-hours-allow" {
+		t.Fatalf("expected work-hours allow at Thu 14:00, got %+v", dec)
+	}
+
+	// Saturday 14:00 -> neither matches.
+	eng.SetNowFunc(func() time.Time { return time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC) })
+	if dec := eng.Evaluate(meta, protocol.PropertyBag{}); dec.Action != protocol.ActionMaybe {
+		t.Fatalf("expected ActionMaybe on Saturday afternoon, got %+v", dec)
 	}
 }

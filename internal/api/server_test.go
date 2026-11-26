@@ -151,4 +151,29 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 on blocklist/remove, got %d", w.Code)
 	}
+
+	// 9. Doctor diagnostics, LAN clients, and Policy Dry-Run Simulator (/api/v1/test).
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/doctor", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"checks"`)) {
+		t.Fatalf("expected 200 doctor checks, got code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/clients", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"clients"`)) {
+		t.Fatalf("expected 200 clients list, got code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/test", bytes.NewBufferString(`{"src_ip":"192.168.1.50","dst_ip":"198.51.100.7","dst_port":443,"proto":"tcp","domain":"www.microsoft.com","protocol":"reality"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"rule_name":"r1"`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"action":"block"`)) {
+		t.Fatalf("expected dry-run simulator match on rule r1, got code=%d body=%s", w.Code, w.Body.String())
+	}
 }

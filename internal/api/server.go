@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/sysinfo"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
@@ -71,6 +72,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/v1/blocklist", s.handleBlocklist)
 	mux.HandleFunc("/api/v1/blocklist/add", s.handleBlocklistAdd)
 	mux.HandleFunc("/api/v1/blocklist/remove", s.handleBlocklistRemove)
+	mux.HandleFunc("/api/v1/clients", s.handleClients)
+	mux.HandleFunc("/api/v1/doctor", s.handleDoctor)
+	mux.HandleFunc("/api/v1/test", s.handlePolicyTest)
 
 	return s.authMiddleware(mux)
 }
@@ -503,6 +507,142 @@ func (s *Server) handleBlocklistRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	removed := s.ctrl.Intel.UnblockIP(ip)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "unblocked", "removed": removed})
+}
+
+func (s *Server) handleClients(w http.ResponseWriter, _ *http.Request) {
+	clients := sysinfo.DiscoverLANClients(nil, "")
+	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
+}
+
+func (s *Server) handleDoctor(w http.ResponseWriter, _ *http.Request) {
+	routingEnabled := s.ctrl.Router != nil && len(s.ctrl.Router.Targets()) > 0
+	rep := sysinfo.RunDoctor(sysinfo.DoctorOptions{
+		Backend:        s.ctrl.Backend,
+		RoutingEnabled: routingEnabled,
+	})
+	writeJSON(w, http.StatusOK, rep)
+}
+
+// handlePolicyTest performs a zero-side-effect dry-run evaluation against the active
+// compiled policy ruleset and dynamic blocklist so operators can verify rules before rollout.
+func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req struct {
+		SrcIP    string `json:"src_ip"`
+		DstIP    string `json:"dst_ip"`
+		DstPort  int    `json:"dst_port"`
+		Proto    string `json:"proto"`
+		Domain   string `json:"domain"`
+		Protocol string `json:"protocol"` // optional simulated protocol detection (e.g. reality, hysteria2, wireguard)
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.ctrl.Policy == nil || s.ctrl.Policy() == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "policy unavailable"})
+		return
+	}
+
+	srcIP := net.ParseIP(strings.TrimSpace(req.SrcIP))
+	if srcIP == nil {
+		srcIP = net.ParseIP("192.168.1.100")
+	}
+	dstIP := net.ParseIP(strings.TrimSpace(req.DstIP))
+	if dstIP == nil {
+		dstIP = net.ParseIP("198.51.100.1")
+	}
+	port := req.DstPort
+	if port <= 0 || port > 65535 {
+		port = 443
+	}
+	trProto := protocol.ProtoTCP
+	if strings.EqualFold(strings.TrimSpace(req.Proto), "udp") {
+		trProto = protocol.ProtoUDP
+	}
+
+	meta := protocol.FlowMeta{
+		Proto:   trProto,
+		SrcIP:   srcIP,
+		DstIP:   dstIP,
+		SrcPort: 50000,
+		DstPort: uint16(port),
+	}
+
+	pol := s.ctrl.Policy()
+	resp := map[string]any{
+		"mode":    pol.Mode(),
+		"src_ip":  srcIP.String(),
+		"dst_ip":  dstIP.String(),
+		"port":    port,
+		"proto":   trProto.String(),
+		"domain":  strings.TrimSpace(req.Domain),
+		"matched": false,
+	}
+
+	if s.ctrl.Intel != nil {
+		if blk, reason := s.ctrl.Intel.IsBlockedIP(dstIP); blk {
+			resp["matched"] = true
+			resp["dynamic_blocked"] = true
+			resp["action"] = "block"
+			resp["rule_name"] = "dynamic-blocklist"
+			resp["detail"] = reason
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		if blk, reason := s.ctrl.Intel.IsBlockedIP(srcIP); blk {
+			resp["matched"] = true
+			resp["dynamic_blocked"] = true
+			resp["action"] = "block"
+			resp["rule_name"] = "dynamic-blocklist"
+			resp["detail"] = reason
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+	}
+
+	bag := make(protocol.PropertyBag)
+	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.Domain), "."))
+	if dom != "" {
+		bag["tls"] = protocol.Props{"valid": true, "sni": dom, "req": protocol.Props{"sni": dom}}
+		bag["quic"] = protocol.Props{"sni": dom}
+		bag["http"] = protocol.Props{"valid": true, "host": dom, "req": protocol.Props{"host": dom}}
+		bag["dns"] = protocol.Props{"qname": dom, "qr": false}
+	}
+	if pHint := strings.ToLower(strings.TrimSpace(req.Protocol)); pHint != "" {
+		switch pHint {
+		case "fet", "udp_fet":
+			bag[pHint] = protocol.Props{"yes": true}
+		case "http_connect":
+			bag["http"] = protocol.Props{"valid": true, "is_connect": true, "host": dom}
+		default:
+			bag[pHint] = protocol.Props{"detected": true, "sni": dom}
+		}
+	}
+
+	dec := pol.Evaluate(meta, bag)
+	resp["action"] = dec.Action.String()
+	resp["rule_name"] = dec.RuleName
+	resp["detected_protocol"] = dec.DetectedProtocol
+	resp["route_target"] = dec.RouteTarget
+	resp["detail"] = dec.Detail
+	resp["matched"] = dec.Action != protocol.ActionMaybe || len(dec.LogMatches) > 0
+	if len(dec.LogMatches) > 0 {
+		resp["audit_matches"] = dec.LogMatches
+	}
+
+	if dom != "" {
+		pre := pol.EvaluatePreRouteDomain(meta, dom, dstIP)
+		if pre.Action == protocol.ActionRoute && pre.RouteTarget != "" {
+			resp["pre_route_action"] = "preroute"
+			resp["pre_route_target"] = pre.RouteTarget
+			resp["pre_route_rule"] = pre.RuleName
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func isValidRouteKey(k string) bool {

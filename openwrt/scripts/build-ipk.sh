@@ -45,7 +45,7 @@ build_opengfw_ipk() {
 	local bin_path="$1"
 	local arch="$2"
 	local out_dir="$3"
-	local raw_ver="${4:-0.4.0}"
+	local raw_ver="${4:-0.5.0}"
 	local ver="${raw_ver#v}"
 
 	[ -f "$bin_path" ] || { echo "error: binary not found: $bin_path" >&2; exit 1; }
@@ -106,6 +106,9 @@ EOF
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 chmod 0755 /usr/bin/opengfwd /etc/init.d/opengfw /usr/libexec/opengfw/fw-helper.sh 2>/dev/null || true
+for mod in nfnetlink nfnetlink_queue nft_queue xt_NFQUEUE nf_conntrack nf_conntrack_netlink nft_connmark xt_connmark; do
+	modprobe "$mod" 2>/dev/null || true
+done
 /etc/init.d/opengfw enable 2>/dev/null || true
 exit 0
 EOF
@@ -126,7 +129,7 @@ EOF
 
 build_luci_ipk() {
 	local out_dir="$1"
-	local raw_ver="${2:-0.4.0}"
+	local raw_ver="${2:-0.5.0}"
 	local ver="${raw_ver#v}"
 
 	mkdir -p "$out_dir"
@@ -143,6 +146,7 @@ build_luci_ipk() {
 		"$data/usr/libexec/rpcd" \
 		"$data/usr/share/luci/menu.d" \
 		"$data/usr/share/rpcd/acl.d" \
+		"$data/usr/share/istore/apps" \
 		"$ctrl" "$pkg"
 
 	cp "${REPO_ROOT}/openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/"*.js \
@@ -160,6 +164,12 @@ build_luci_ipk() {
 	cp "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/rpcd/acl.d/luci-app-opengfw.json" \
 		"${data}/usr/share/rpcd/acl.d/luci-app-opengfw.json"
 	chmod 0644 "${data}/usr/share/rpcd/acl.d/luci-app-opengfw.json"
+
+	if [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json" ]; then
+		cp "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json" \
+			"${data}/usr/share/istore/apps/opengfw.json"
+		chmod 0644 "${data}/usr/share/istore/apps/opengfw.json"
+	fi
 
 	if command -v po2lmo >/dev/null 2>&1 && [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/po/zh_Hans/opengfw.po" ]; then
 		mkdir -p "${data}/usr/lib/lua/luci/i18n"
@@ -201,11 +211,11 @@ EOF
 case "$MODE" in
 	opengfw)
 		[ $# -ge 4 ] || { echo "usage: $0 opengfw <binary> <opkg_arch> <out_dir> [version]" >&2; exit 2; }
-		build_opengfw_ipk "$2" "$3" "$4" "${5:-0.4.0}"
+		build_opengfw_ipk "$2" "$3" "$4" "${5:-0.5.0}"
 		;;
 	luci)
 		[ $# -ge 2 ] || { echo "usage: $0 luci <out_dir> [version]" >&2; exit 2; }
-		build_luci_ipk "$2" "${3:-0.4.0}"
+		build_luci_ipk "$2" "${3:-0.5.0}"
 		;;
 	*)
 		echo "usage: $0 <opengfw|luci> ..." >&2

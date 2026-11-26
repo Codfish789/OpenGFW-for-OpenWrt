@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package sysinfo
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDiscoverLANClientsMergesDHCPAndARP(t *testing.T) {
+	dir := t.TempDir()
+	dhcp := filepath.Join(dir, "dhcp.leases")
+	arp := filepath.Join(dir, "arp")
+
+	dhcpData := "1730000000 aa:bb:cc:dd:ee:01 192.168.1.101 laptop-pro 01:aa:bb\n" +
+		"1730000000 aa:bb:cc:dd:ee:02 192.168.1.102 * *\n"
+	arpData := "IP address       HW type     Flags       HW address            Mask     Device\n" +
+		"192.168.1.101    0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan\n" +
+		"192.168.1.150    0x1         0x2         11:22:33:44:55:66     *        br-lan\n" +
+		"192.168.1.199    0x1         0x0         00:00:00:00:00:00     *        br-lan\n"
+
+	if err := os.WriteFile(dhcp, []byte(dhcpData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(arp, []byte(arpData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	clients := DiscoverLANClients([]string{dhcp}, arp)
+	if len(clients) != 3 {
+		t.Fatalf("expected 3 merged clients, got %+v", clients)
+	}
+	// Online entries sort before offline entries.
+	if clients[0].IP != "192.168.1.101" || clients[0].Hostname != "laptop-pro" || !clients[0].Online || clients[0].Interface != "br-lan" {
+		t.Fatalf("unexpected merged client[0]: %+v", clients[0])
+	}
+	if clients[1].IP != "192.168.1.150" || !clients[1].Online {
+		t.Fatalf("unexpected ARP-only online client[1]: %+v", clients[1])
+	}
+	if clients[2].IP != "192.168.1.102" || clients[2].Online {
+		t.Fatalf("unexpected DHCP-only offline client[2]: %+v", clients[2])
+	}
+}
+
+func TestRunDoctorWithMockProcAndSys(t *testing.T) {
+	dir := t.TempDir()
+	sysMod := filepath.Join(dir, "sysmod")
+	_ = os.MkdirAll(filepath.Join(sysMod, "nfnetlink_queue"), 0o755)
+	_ = os.MkdirAll(filepath.Join(sysMod, "nft_queue"), 0o755)
+
+	procMod := filepath.Join(dir, "modules")
+	_ = os.WriteFile(procMod, []byte("nf_conntrack_netlink 45056 1 - Live 0x0\n"), 0o600)
+
+	rpFilter := filepath.Join(dir, "rp_filter")
+	_ = os.WriteFile(rpFilter, []byte("1\n"), 0o600)
+
+	rep := RunDoctor(DoctorOptions{
+		Backend:        "nftables",
+		RoutingEnabled: true,
+		SysModuleDir:   sysMod,
+		ProcModules:    procMod,
+		RPFilterPath:   rpFilter,
+	})
+	foundModOK := false
+	foundRPWarn := false
+	for _, c := range rep.Checks {
+		if c.Name == "kmod_nfnetlink_queue" && c.Status == StatusOK {
+			foundModOK = true
+		}
+		if c.Name == "rp_filter" && c.Status == StatusWarn {
+			foundRPWarn = true
+		}
+	}
+	if !foundModOK || !foundRPWarn {
+		t.Fatalf("expected kmod_nfnetlink_queue=ok and rp_filter=warn, got %+v", rep.Checks)
+	}
+}

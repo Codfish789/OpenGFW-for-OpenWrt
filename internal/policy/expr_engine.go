@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
@@ -76,6 +77,14 @@ type ExprEngine struct {
 	intel       pkgintel.Hub
 	logger      *slog.Logger
 	mode        atomic.Value // stores protocol.Mode
+	nowFunc     func() time.Time
+}
+
+// SetNowFunc overrides the wall clock used by time_between()/weekday() for deterministic tests.
+func (e *ExprEngine) SetNowFunc(fn func() time.Time) {
+	if fn != nil {
+		e.nowFunc = fn
+	}
 }
 
 var _ pkgpolicy.Engine = (*ExprEngine)(nil)
@@ -103,6 +112,12 @@ func Compile(
 	modMap := make(map[string]pkgmod.Modifier, len(availModifiers))
 	for _, m := range availModifiers {
 		modMap[m.Name()] = m
+	}
+
+	eng := &ExprEngine{
+		intel:   intelHub,
+		logger:  logger,
+		nowFunc: time.Now,
 	}
 
 	cidrCache := &sync.Map{}
@@ -192,6 +207,24 @@ func Compile(
 			}
 			return matchPortSpecCached(portCache, portVal, spec), nil
 		}, new(func(int, string) bool)),
+		expr.Function("time_between", func(params ...any) (any, error) {
+			startStr, ok1 := params[0].(string)
+			endStr, ok2 := params[1].(string)
+			if !ok1 || !ok2 {
+				return false, nil
+			}
+			return isTimeBetween(eng.nowFunc(), startStr, endStr), nil
+		}, new(func(string, string) bool)),
+		expr.Function("weekday", func(_ ...any) (any, error) {
+			return int(eng.nowFunc().Weekday()), nil
+		}, new(func() int)),
+		expr.Function("weekday_in", func(params ...any) (any, error) {
+			spec, ok := params[0].(string)
+			if !ok {
+				return false, nil
+			}
+			return matchWeekdaySpec(eng.nowFunc().Weekday(), spec), nil
+		}, new(func(string) bool)),
 	}
 
 	neededAnalyzers := make(map[string]pkganalyzer.Analyzer)
@@ -296,13 +329,9 @@ func Compile(
 		}
 	}
 
-	eng := &ExprEngine{
-		rules:       compiled,
-		hasPreRoute: hasPreRoute,
-		analyzers:   activeList,
-		intel:       intelHub,
-		logger:      logger,
-	}
+	eng.rules = compiled
+	eng.hasPreRoute = hasPreRoute
+	eng.analyzers = activeList
 	eng.mode.Store(initialMode)
 	return eng, nil
 }
@@ -486,6 +515,7 @@ var preRouteDisallowedIDs = map[string]struct{}{
 	"wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
 	"pptp": {}, "socks": {}, "ssh": {},
 	"port": {}, "port_in": {}, "proto": {},
+	"time_between": {}, "weekday": {}, "weekday_in": {},
 }
 
 var preRouteDisallowedMembers = map[string]struct{}{
@@ -609,4 +639,73 @@ func parsePortSpec(spec string) []portRange {
 		}
 	}
 	return out
+}
+
+func parseHHMM(s string) (int, bool) {
+	hStr, mStr, ok := strings.Cut(strings.TrimSpace(s), ":")
+	if !ok {
+		return 0, false
+	}
+	h, err1 := strconv.Atoi(hStr)
+	m, err2 := strconv.Atoi(mStr)
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, false
+	}
+	return h*60 + m, true
+}
+
+// isTimeBetween reports whether now's local HH:MM falls inside [start, end),
+// cleanly supporting overnight windows such as "22:00" to "07:00".
+func isTimeBetween(now time.Time, startStr, endStr string) bool {
+	startMin, ok1 := parseHHMM(startStr)
+	endMin, ok2 := parseHHMM(endStr)
+	if !ok1 || !ok2 {
+		return false
+	}
+	cur := now.Hour()*60 + now.Minute()
+	if startMin == endMin {
+		return true
+	}
+	if startMin < endMin {
+		return cur >= startMin && cur < endMin
+	}
+	// Overnight wrap-around window (e.g., 22:00 -> 07:00)
+	return cur >= startMin || cur < endMin
+}
+
+var weekdayAliases = map[string]int{
+	"0": 0, "sun": 0, "sunday": 0, "7": 0,
+	"1": 1, "mon": 1, "monday": 1,
+	"2": 2, "tue": 2, "tuesday": 2,
+	"3": 3, "wed": 3, "wednesday": 3,
+	"4": 4, "thu": 4, "thursday": 4,
+	"5": 5, "fri": 5, "friday": 5,
+	"6": 6, "sat": 6, "saturday": 6,
+}
+
+func matchWeekdaySpec(w time.Weekday, spec string) bool {
+	cur := int(w)
+	for _, tok := range strings.Split(strings.ToLower(spec), ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if loStr, hiStr, ok := strings.Cut(tok, "-"); ok {
+			lo, ok1 := weekdayAliases[strings.TrimSpace(loStr)]
+			hi, ok2 := weekdayAliases[strings.TrimSpace(hiStr)]
+			if ok1 && ok2 {
+				if lo <= hi && cur >= lo && cur <= hi {
+					return true
+				}
+				if lo > hi && (cur >= lo || cur <= hi) {
+					return true
+				}
+			}
+			continue
+		}
+		if d, ok := weekdayAliases[tok]; ok && d == cur {
+			return true
+		}
+	}
+	return false
 }

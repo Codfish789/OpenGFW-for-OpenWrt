@@ -29,6 +29,9 @@ case "$1" in
   "routes": {},
   "targets": {},
   "blocklist": {},
+  "clients": {},
+  "doctor": {},
+  "test_policy": { "src_ip": "", "dst_ip": "", "dst_port": 443, "proto": "tcp", "domain": "", "protocol": "" },
   "set_mode": { "mode": "smart" },
   "clear_audit": {},
   "sync_wan": {},
@@ -82,6 +85,41 @@ EOF
 					"$PROG" ctl -s "$SOCK" blocklist 2>/dev/null || echo '{"entries":[]}'
 				else
 					echo '{"entries":[]}'
+				fi
+				;;
+			clients)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" clients 2>/dev/null || echo '{"clients":[]}'
+				else
+					echo '{"clients":[]}'
+				fi
+				;;
+			doctor)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" doctor 2>/dev/null || echo '{"healthy":false,"checks":[]}'
+				else
+					echo '{"healthy":false,"checks":[{"name":"daemon","status":"error","detail":"opengfwd is not running"}]}'
+				fi
+				;;
+			test_policy)
+				read -r input
+				json_load "$input"
+				json_get_var src_ip src_ip "192.168.1.100"
+				json_get_var dst_ip dst_ip "198.51.100.1"
+				json_get_var dst_port dst_port 443
+				json_get_var proto proto "tcp"
+				json_get_var domain domain ""
+				json_get_var protocol protocol ""
+				case "$dst_port" in *[!0-9]*|"") dst_port=443 ;; esac
+				case "$proto" in tcp|udp) ;; *) proto="tcp" ;; esac
+				[ -z "$src_ip" ] || is_safe_token "$src_ip" || src_ip="192.168.1.100"
+				[ -z "$dst_ip" ] || is_safe_token "$dst_ip" || dst_ip="198.51.100.1"
+				[ -z "$domain" ] || is_safe_token "$domain" || domain=""
+				[ -z "$protocol" ] || is_safe_token "$protocol" || protocol=""
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -src "$src_ip" -dst "$dst_ip" -port "$dst_port" -proto "$proto" -domain "$domain" -protocol "$protocol" test 2>/dev/null || echo '{"error":"test failed"}'
+				else
+					echo '{"error":"service not running"}'
 				fi
 				;;
 			set_mode)

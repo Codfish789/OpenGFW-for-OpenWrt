@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	Version   = "0.4.0"
+	Version   = "0.5.0"
 	GitCommit = "dev"
 	BuildDate = "unknown"
 )
@@ -82,7 +82,7 @@ func usage() {
 Usage:
   opengfwd run      -c <config.yaml> [-r <rules.yaml>]
   opengfwd validate -c <config.yaml> [-r <rules.yaml>]
-  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>>
+  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
   opengfwd version
 `, Version)
 }
@@ -306,9 +306,14 @@ func cmdCtl(args []string) error {
 	sock := fs.String("s", "/var/run/opengfw.sock", "control Unix socket path")
 	token := fs.String("t", "", "optional bearer token")
 	limit := fs.Int("limit", 100, "audit query limit")
-	protoF := fs.String("protocol", "", "audit protocol filter")
+	protoF := fs.String("protocol", "", "audit protocol filter or test protocol hint")
 	actionF := fs.String("action", "", "audit action filter")
 	queryF := fs.String("q", "", "audit search query")
+	srcF := fs.String("src", "", "test source IP")
+	dstF := fs.String("dst", "", "test destination IP")
+	portF := fs.Int("port", 443, "test destination port")
+	trF := fs.String("proto", "tcp", "test transport (tcp|udp)")
+	domF := fs.String("domain", "", "test domain/SNI")
 	_ = fs.Parse(args)
 
 	rem := fs.Args()
@@ -335,6 +340,21 @@ func cmdCtl(args []string) error {
 		endpoint = "/api/v1/status"
 	case "metrics":
 		endpoint = "/api/v1/metrics"
+	case "doctor":
+		endpoint = "/api/v1/doctor"
+	case "clients":
+		endpoint = "/api/v1/clients"
+	case "test":
+		method = http.MethodPost
+		endpoint = "/api/v1/test"
+		body = map[string]any{
+			"src_ip":   *srcF,
+			"dst_ip":   *dstF,
+			"dst_port": *portF,
+			"proto":    *trF,
+			"domain":   *domF,
+			"protocol": *protoF,
+		}
 	case "audit":
 		q := url.Values{}
 		q.Set("limit", fmt.Sprintf("%d", *limit))
