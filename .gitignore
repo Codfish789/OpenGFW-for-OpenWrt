@@ -6,8 +6,10 @@
 *.out
 *.test
 *.prof
+coverage
 coverage.txt
 coverage.html
+coverage.out
 
 # OpenWrt package artifacts
 *.ipk
