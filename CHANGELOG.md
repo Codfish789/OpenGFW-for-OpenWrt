@@ -4,6 +4,21 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-27
+
+### Added & Improved — Precision DPI & Zero-FP Game Accelerator Classification
+- **Game Accelerator vs. Circumvention Proxy Separation (`game_accel`, `internal/intel/gameaccel.go`)**:
+  - Built-in curated classifier for mainstream commercial game accelerators (**NetEase UU, Leigod, Qiyou, XunYou, Biubiu, Tencent, GearUP, ExitLag, Mudfish**) and major game networks (**Steam/Valve, Riot, Blizzard, Epic, HoYoverse**) plus custom `accelerator_domains` / `accelerator_cidrs` config.
+  - Wire-level game protocol dissectors (**Raw KCP** 24B length-invariant header, **RakNet** 16B offline magic, **Steam/Source**, **Discord Voice IP Discovery**).
+  - Automatic cross-layer exemption across `fet`, `udp_fet`, `hysteria2`, `tuic`, `reality`, `anytls`, `trojan`, `wireguard`, and `openvpn` — while exposing `game_accel` as a top-level LuCI/UCI shield (default `allow` anti-FP, or `route` onto a dedicated low-latency Gaming WAN).
+- **Expanded Mainstream Circumvention Proxy Coverage**:
+  - **`tuic`** (`internal/analyzers/tuic/tuic.go`): Dedicated TUIC v4/v5 QUIC Initial ALPN + DNS-SNI-IP consistency + non-443 correlation.
+  - **`anytls`** (`internal/analyzers/anytls/anytls.go`): AnyTLS / ShadowTLS v3 padded TLS 1.3 multi-record burst + SNI-IP anomaly detector with strict shared-CDN false-positive capping.
+  - **`xhttp` / `naive_proxy`** (`internal/analyzers/classic/classic.go`): Detects Xray XHTTP/SplitHTTP (`x_padding`, UUID streaming POST/GET) and NaiveProxy `CONNECT` padding tunnels.
+- **Zero-FP Hardening for UDP-FET & Hysteria 2 Salamander**:
+  - Size-scaled Shannon entropy thresholds (`5.2 / 5.8 / 6.6`) + small-MTU symmetric game-tick suppression (`game_like: true` downgraded to `suspect` instead of hard-blocking in Smart mode) + MTU-aware Salamander confirmation (`largePkts >= 2`).
+- **LuCI Control UI Upgrade**: Added `Game Accelerators (Anti-FP)`, `TUIC v4/v5`, `AnyTLS / ShadowTLS v3`, and `XHTTP / NaiveProxy` shields in `overview.js`, `audit.js`, `rules.js` Dry-Run Simulator, UCI, and `zh_Hans` translations.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added & Improved

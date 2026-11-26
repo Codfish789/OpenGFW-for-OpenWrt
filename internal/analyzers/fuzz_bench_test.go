@@ -7,11 +7,14 @@ import (
 	"net"
 	"testing"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/anytls"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/classic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/trojan"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tuic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/vpn"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
@@ -72,6 +75,13 @@ func FuzzDNSAndVPNAnalyzers(f *testing.F) {
 		hts := (&classic.HTTPAnalyzer{}).NewTCPStream(ctx)
 		_, _ = hts.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
 		_, _ = hts.Feed(pkganalyzer.DirServerToClient, false, false, 0, data)
+		gas := (&gameaccel.Analyzer{}).NewUDPStream(ctx)
+		_, _ = gas.Feed(pkganalyzer.DirClientToServer, data)
+		tus := (&tuic.Analyzer{}).NewUDPStream(ctx)
+		_, _ = tus.Feed(pkganalyzer.DirClientToServer, data)
+		ats := (&anytls.Analyzer{}).NewTCPStream(ctx)
+		_, _ = ats.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
+		_, _ = ats.Feed(pkganalyzer.DirServerToClient, false, false, 0, data)
 	})
 }
 

@@ -61,6 +61,11 @@ func (s *wgStream) matchesOppositeIndex(idx uint32, dir pkganalyzer.Direction) b
 }
 
 func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
+	if s.ctx.Intel != nil {
+		if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return nil, true
+		}
+	}
 	if len(p) < 16 || p[1] != 0 || p[2] != 0 || p[3] != 0 {
 		s.invalid++
 		return nil, s.invalid >= 4
@@ -157,6 +162,11 @@ type ovpnUDPStream struct {
 }
 
 func (s *ovpnUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
+	if s.ctx.Intel != nil {
+		if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return nil, true
+		}
+	}
 	if len(p) < 14 {
 		return nil, true
 	}

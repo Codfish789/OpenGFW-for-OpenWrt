@@ -225,6 +225,23 @@ func Compile(
 			}
 			return matchWeekdaySpec(eng.nowFunc().Weekday(), spec), nil
 		}, new(func(string) bool)),
+		expr.Function("is_game_accel", func(params ...any) (any, error) {
+			if intelHub == nil || len(params) < 1 {
+				return false, nil
+			}
+			ipStr, ok := params[0].(string)
+			if !ok {
+				return false, nil
+			}
+			dom := ""
+			if len(params) >= 2 {
+				if d, ok := params[1].(string); ok {
+					dom = d
+				}
+			}
+			matched, _ := intelHub.ClassifyGameAccelerator(net.ParseIP(ipStr), dom)
+			return matched, nil
+		}, new(func(string) bool), new(func(string, string) bool)),
 	}
 
 	neededAnalyzers := make(map[string]pkganalyzer.Analyzer)
@@ -311,12 +328,15 @@ func Compile(
 		compiled = append(compiled, cr)
 	}
 
-	// Cross-layer guarantee: whenever REALITY, Hysteria 2, or Pre-Route DNS-to-PBR
-	// is active, always activate the DNS analyzer so live DNS answers populate intel.Hub
-	// and pre-warm kernel multi-WAN PBR sets before TCP SYN #1.
+	// Cross-layer guarantee: whenever REALITY, Hysteria 2, TUIC, AnyTLS, Game Accelerator
+	// correlation, or Pre-Route DNS-to-PBR is active, always activate the DNS analyzer so
+	// live DNS answers populate intel.Hub and distinguish accelerators from spoofed proxies.
 	_, needR := neededAnalyzers["reality"]
 	_, needH := neededAnalyzers["hysteria2"]
-	if needR || needH || hasPreRoute {
+	_, needT := neededAnalyzers["tuic"]
+	_, needA := neededAnalyzers["anytls"]
+	_, needG := neededAnalyzers["game_accel"]
+	if needR || needH || needT || needA || needG || hasPreRoute {
 		if dnsA, ok := anMap["dns"]; ok {
 			neededAnalyzers["dns"] = dnsA
 		}
@@ -511,8 +531,8 @@ func (c *identCollector) Visit(node *ast.Node) {
 }
 
 var preRouteDisallowedIDs = map[string]struct{}{
-	"reality": {}, "hysteria2": {}, "fet": {}, "trojan": {},
-	"wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
+	"reality": {}, "hysteria2": {}, "tuic": {}, "anytls": {}, "game_accel": {},
+	"fet": {}, "trojan": {}, "wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
 	"pptp": {}, "socks": {}, "ssh": {},
 	"port": {}, "port_in": {}, "proto": {},
 	"time_between": {}, "weekday": {}, "weekday_in": {},

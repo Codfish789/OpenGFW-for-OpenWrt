@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package anytls
+
+import (
+	"encoding/binary"
+
+	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+const (
+	maxObserveBytes   = 128 * 1024
+	detectedThreshold = 75
+	suspectThreshold  = 50
+)
+
+// Analyzer detects AnyTLS and ShadowTLS v3 padded TLS-tunnel proxy transports.
+// Unlike standard HTTPS browsing (where C->S sends one HTTP request and S->C streams
+// a response), AnyTLS immediately sends a structured padded session-init burst
+// (32B password hash + padding + cmdSettings + cmdSYN) across multiple small/padded
+// TLS 1.3 ApplicationData records, often to non-CDN VPS endpoints or with SNI mismatch.
+// Known CDNs and commercial game accelerators are exempted to guarantee near-zero FPs.
+type Analyzer struct{}
+
+var _ pkganalyzer.TCPAnalyzer = (*Analyzer)(nil)
+
+func (a *Analyzer) Name() string   { return "anytls" }
+func (a *Analyzer) ByteLimit() int { return maxObserveBytes }
+
+func (a *Analyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
+	return &stream{ctx: ctx}
+}
+
+type stream struct {
+	ctx            pkganalyzer.Context
+	chBuf          []byte
+	chParsed       bool
+	sni            string
+	tls13          bool
+	ja4            string
+	consistency    pkgintel.SNIConsistency
+	consDetail     string
+	serverSawApp   bool
+	clientAppCount int
+	clientAppSizes []int
+	serverAppCount int
+	serverAppSizes []int
+	emitted        bool
+}
+
+func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
+	if skip != 0 || s.emitted {
+		return nil, true
+	}
+	if len(data) == 0 {
+		return nil, false
+	}
+	if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
+		return nil, true
+	}
+
+	// Stage 1: Parse outer TLS ClientHello and check exemptions.
+	if !s.chParsed {
+		if dir != pkganalyzer.DirClientToServer {
+			return nil, false
+		}
+		if len(s.chBuf)+len(data) > 16384 {
+			return nil, true
+		}
+		s.chBuf = append(s.chBuf, data...)
+		body, needMore, invalid := tlsanalyzer.ExtractClientHelloFromRecords(s.chBuf)
+		if invalid {
+			return nil, true
+		}
+		if needMore {
+			return nil, false
+		}
+		ch, ok := tlsanalyzer.ParseClientHello(body)
+		if !ok {
+			return nil, true
+		}
+		s.chParsed = true
+		s.chBuf = nil
+		s.sni = ch.SNI
+		s.tls13 = ch.SupportsTLS13()
+		s.ja4 = ch.JA4
+
+		if s.ctx.Intel != nil {
+			if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, s.sni); matched {
+				s.emitted = true
+				return &protocol.PropUpdate{
+					Op: protocol.UpdateReplace,
+					Props: protocol.Props{
+						"detected": false, "suspect": false, "score": 0, "sni": s.sni,
+						"reason": "exempt_game_accel_" + vendor,
+					},
+				}, true
+			}
+			if s.sni != "" {
+				s.consistency, s.consDetail = s.ctx.Intel.VerifySNIConsistency(s.sni, s.ctx.Flow.DstIP)
+			}
+		}
+		return nil, false
+	}
+
+	// Stage 2: Observe TLS ApplicationData record-size sequence after handshake.
+	recSizes := extractAppDataRecordLengths(data)
+	if len(recSizes) == 0 {
+		return nil, false
+	}
+
+	if dir == pkganalyzer.DirServerToClient {
+		s.serverSawApp = true
+		for _, sz := range recSizes {
+			if len(s.serverAppSizes) < 8 {
+				s.serverAppSizes = append(s.serverAppSizes, sz)
+			}
+			s.serverAppCount++
+		}
+	} else if s.serverSawApp {
+		for _, sz := range recSizes {
+			if len(s.clientAppSizes) < 8 {
+				s.clientAppSizes = append(s.clientAppSizes, sz)
+			}
+			s.clientAppCount++
+		}
+	}
+
+	// Once we observe at least 3 client post-handshake AppData records and 2 server AppData bursts,
+	// evaluate multi-signal AnyTLS / ShadowTLS padded-tunnel confidence.
+	if len(s.clientAppSizes) >= 3 && len(s.serverAppSizes) >= 2 {
+		s.emitted = true
+		return s.evaluate(), true
+	}
+	if s.clientAppCount+s.serverAppCount >= 16 {
+		s.emitted = true
+		return s.evaluate(), true
+	}
+	return nil, false
+}
+
+func (s *stream) evaluate() *protocol.PropUpdate {
+	score := 0
+	reason := "normal"
+
+	// Shared CDNs (Cloudflare/Fastly) require high caution to prevent false positives on normal HTTPS.
+	isCDN := s.ctx.Intel != nil && s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)
+	nonStdPort := s.ctx.Flow.DstPort != 443 && s.ctx.Flow.DstPort != 8443
+
+	// Signal 1: Padded multi-record AnyTLS client bootstrap signature:
+	// AnyTLS default padding scheme splits initial client frames into >=3 distinct TLS records
+	// with characteristic padded lengths (typical 100..1500B burst immediately followed by
+	// inner TLS ClientHello record + server padded response).
+	multiPaddedBurst := false
+	if len(s.clientAppSizes) >= 3 {
+		// Skip TLS 1.3 Client Finished (typically 52-74B); look for >=2 subsequent padded frames.
+		padded := 0
+		for _, sz := range s.clientAppSizes[1:] {
+			if sz >= 100 && sz <= 1500 {
+				padded++
+			}
+		}
+		if padded >= 2 {
+			multiPaddedBurst = true
+			score += 35
+			reason = "anytls_padded_record_burst"
+		}
+	}
+
+	// Signal 2: Cross-layer SNI-IP mismatch or bare-IP destination (very strong discriminator).
+	switch s.consistency {
+	case pkgintel.SNIMismatch:
+		score += 55
+		reason = "anytls_" + s.consDetail
+	case pkgintel.SNIBareIP:
+		if s.ctx.Intel != nil && !s.ctx.Intel.InWarmup() {
+			score += 30
+		}
+	}
+
+	// Signal 3: Non-standard TLS port with non-consistent SNI.
+	if nonStdPort && s.consistency != pkgintel.SNIConsistent && !isCDN {
+		score += 20
+	}
+
+	// Signal 4: Known shared CDN without SNI mismatch -> cap below detection threshold to guarantee 0 FP.
+	if isCDN && s.consistency != pkgintel.SNIMismatch && score >= detectedThreshold {
+		score = suspectThreshold
+	}
+
+	if score > 100 {
+		score = 100
+	}
+	conf := "low"
+	if score >= 85 {
+		conf = "high"
+	} else if score >= detectedThreshold {
+		conf = "medium"
+	}
+
+	return &protocol.PropUpdate{
+		Op: protocol.UpdateReplace,
+		Props: protocol.Props{
+			"detected":          score >= detectedThreshold,
+			"suspect":           score >= suspectThreshold,
+			"score":             score,
+			"confidence":        conf,
+			"reason":            reason,
+			"sni":               s.sni,
+			"ja4":               s.ja4,
+			"padded_burst":      multiPaddedBurst,
+			"sni_consistency":   string(s.consistency),
+			"non_standard_port": nonStdPort,
+		},
+	}
+}
+
+func (s *stream) Close(_ bool) *protocol.PropUpdate {
+	s.chBuf = nil
+	return nil
+}
+
+func extractAppDataRecordLengths(data []byte) []int {
+	var out []int
+	pos := 0
+	for pos+5 <= len(data) {
+		ct := data[pos]
+		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
+			break
+		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || recLen > 18432 {
+			break
+		}
+		if ct == tlsanalyzer.RecordAppData {
+			out = append(out, recLen)
+		}
+		if pos+5+recLen > len(data) {
+			break
+		}
+		pos += 5 + recLen
+	}
+	return out
+}

@@ -87,4 +87,9 @@ type Hub interface {
 
 	// ListBlockedIPs returns all active non-expired runtime dynamic blocklist entries.
 	ListBlockedIPs() []BlockedEntry
+
+	// ClassifyGameAccelerator reports whether dstIP and/or domain belongs to a known
+	// commercial game accelerator (UU, Leigod, Qiyou, XunYou, Biubiu, GearUP, ExitLag, etc.)
+	// or verified game network so heuristic proxy detectors never false-positive on them.
+	ClassifyGameAccelerator(dstIP net.IP, domain string) (matched bool, vendor string)
 }

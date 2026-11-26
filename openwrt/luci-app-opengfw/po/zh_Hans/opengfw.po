@@ -395,3 +395,9 @@ msgstr "端口"
 
 msgid "Domain / SNI (e.g. api.openai.com)"
 msgstr "目标域名 / SNI (例如 api.openai.com)"
+
+msgid "Exempt / Allow (Anti-FP)"
+msgstr "豁免放行（防误杀）"
+
+msgid "Game Accelerator"
+msgstr "游戏加速器"

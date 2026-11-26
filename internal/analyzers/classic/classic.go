@@ -283,19 +283,24 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 		upgrade := strings.ToLower(headers["upgrade"])
 		isWS := upgrade == "websocket"
 		isConnect := method == "CONNECT"
+		// Detect XHTTP / SplitHTTP proxy transport (Xray/VLESS XHTTP) & NaiveProxy CONNECT padding.
+		isXHTTP := detectXHTTP(method, path, headers)
+		isNaiveProxy := isConnect && (headers["padding"] != "" || headers["proxy-authorization"] != "")
 
 		s.reqDone = true
 		s.cBuf = nil
 		return &protocol.PropUpdate{
 			Op: protocol.UpdateMerge,
 			Props: protocol.Props{
-				"valid":        true,
-				"method":       method,
-				"path":         path,
-				"host":         host,
-				"user_agent":   headers["user-agent"],
-				"is_websocket": isWS,
-				"is_connect":   isConnect,
+				"valid":          true,
+				"method":         method,
+				"path":           path,
+				"host":           host,
+				"user_agent":     headers["user-agent"],
+				"is_websocket":   isWS,
+				"is_connect":     isConnect,
+				"is_xhttp":       isXHTTP,
+				"is_naive_proxy": isNaiveProxy,
 				"req": protocol.Props{
 					"method":  method,
 					"path":    path,
@@ -372,6 +377,54 @@ func parseHTTPHeaders(lines []string) map[string]string {
 		}
 	}
 	return headers
+}
+
+// detectXHTTP flags Xray XHTTP / SplitHTTP proxy transport heuristics:
+//  1. Explicit `x_padding=` query param or `X-Padding` header with high-length padding
+//  2. UUID session identifier in URL path combined with octet-stream/grpc streaming POST/GET
+func detectXHTTP(method, path string, headers map[string]string) bool {
+	if method != "POST" && method != "GET" {
+		return false
+	}
+	lp := strings.ToLower(path)
+	if strings.Contains(lp, "x_padding=") || strings.Contains(lp, "x-padding=") || len(headers["x-padding"]) >= 32 {
+		return true
+	}
+	ct := strings.ToLower(headers["content-type"])
+	if (strings.HasPrefix(ct, "application/grpc") || strings.HasPrefix(ct, "application/octet-stream")) &&
+		hasUUIDSegment(lp) && headers["referer"] == "" {
+		return true
+	}
+	return false
+}
+
+func hasUUIDSegment(path string) bool {
+	// Match 36-char lowercase hex UUID: 8-4-4-4-12
+	if q, _, ok := strings.Cut(path, "?"); ok {
+		path = q
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if len(seg) != 36 {
+			continue
+		}
+		if seg[8] == '-' && seg[13] == '-' && seg[18] == '-' && seg[23] == '-' {
+			valid := true
+			for i := 0; i < 36; i++ {
+				if i == 8 || i == 13 || i == 18 || i == 23 {
+					continue
+				}
+				c := seg[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *httpStream) Close(_ bool) *protocol.PropUpdate {

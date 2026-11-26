@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"math/bits"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -39,18 +40,26 @@ func AnalyzeTCP(data []byte) Metrics {
 }
 
 // AnalyzeUDP evaluates a UDP datagram for high-entropy obfuscated tunnels
-// (e.g., Hysteria 2 Salamander, AmneziaWG, Shadowsocks-UDP) while exempting
-// standard cleartext and structured UDP protocols.
+// (e.g., Hysteria 2 Salamander, AmneziaWG, Shadowsocks-UDP, Mieru) while exempting
+// standard cleartext, WebRTC, and structured game/accelerator protocols (KCP, RakNet, Steam).
 func AnalyzeUDP(data []byte) Metrics {
 	m := computeCommon(data)
 	m.KnownProtocol = isKnownUDPProtocol(data)
-	// Obfuscated UDP proxies exhibit near-uniform byte randomness.
-	exempt := len(data) < 32 ||
-		m.PopCount <= 3.4 || m.PopCount >= 4.6 ||
+	// Size-scaled entropy threshold: true cryptographic AEAD ciphertext on larger
+	// tunnel frames approaches 7.0+ bits/byte, preventing false positives on lightly
+	// obfuscated or compressed small game packets.
+	minEntropy := 5.2
+	if len(data) >= 256 {
+		minEntropy = 6.6
+	} else if len(data) >= 128 {
+		minEntropy = 5.8
+	}
+	exempt := len(data) < 40 ||
+		m.PopCount <= 3.45 || m.PopCount >= 4.55 ||
 		m.FirstSixPrintable ||
-		m.PrintableRatio > 0.50 ||
-		m.MaxContigPrintable > 16 ||
-		m.ShannonEntropy < 4.5 ||
+		m.PrintableRatio > 0.48 ||
+		m.MaxContigPrintable > 14 ||
+		m.ShannonEntropy < minEntropy ||
 		m.KnownProtocol
 	m.IsFullyEncrypted = !exempt
 	return m
@@ -145,6 +154,10 @@ func isKnownUDPProtocol(b []byte) bool {
 	if len(b) == 48 && ((b[0]>>3)&0x07 == 3 || (b[0]>>3)&0x07 == 4) && ((b[0]&0x07) == 3 || (b[0]&0x07) == 4) {
 		return true
 	}
+	// Game / Accelerator wire protocols (Raw KCP, RakNet, Steam/Source, Discord Voice)
+	if gameaccel.IsRawKCP(b) || gameaccel.IsRakNet(b) || gameaccel.IsSteamOrSourceUDP(b) || gameaccel.IsDiscordVoiceDiscovery(b) {
+		return true
+	}
 	// RTP/RTCP (version 2: top 2 bits == 10, payload type common range)
 	if len(b) >= 12 && (b[0]&0xC0) == 0x80 && (b[1]&0x7f) >= 96 && (b[1]&0x7f) <= 127 && len(b) <= 1350 {
 		// Only exempt moderate-entropy media frames, not 100% uniform high-entropy large tunnels.
@@ -184,6 +197,14 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"yes": false, "reason": "private_destination"},
 		}, true
+	}
+	if s.ctx.Intel != nil {
+		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
 	}
 
 	// Accumulate small split TCP segments (anti-evasion against tiny first-chunk splitting)
@@ -249,6 +270,8 @@ type udpStream struct {
 	ctx           pkganalyzer.Context
 	pkts          int
 	highEntHits   int
+	totalBytes    int
+	maxPktLen     int
 	bidirectional bool
 	sawClient     bool
 	sawServer     bool
@@ -260,6 +283,14 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"yes": false, "reason": "private_destination"},
 		}, true
+	}
+	if s.ctx.Intel != nil {
+		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "suspect": false, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
 	}
 	// Exempt standard well-known infrastructure ports (DNS/NTP/DHCP/QUIC443/IKE/SNMP).
 	switch s.ctx.Flow.DstPort {
@@ -279,6 +310,10 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	}
 
 	s.pkts++
+	s.totalBytes += len(payload)
+	if len(payload) > s.maxPktLen {
+		s.maxPktLen = len(payload)
+	}
 	m := AnalyzeUDP(payload)
 	if m.IsFullyEncrypted {
 		s.highEntHits++
@@ -289,14 +324,22 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 		}, true
 	}
 
-	// Confirm UDP FET once at least 3 consecutive/majority packets show full encryption.
+	// Confirm UDP FET once at least 3 packets show full encryption.
+	// Anti-FP game discriminator: small encrypted game ticks (max <= 420B & avg <= 280B)
+	// are classified as `suspect` + `game_like` rather than hard `yes` in Smart mode.
 	if s.highEntHits >= 3 {
+		avgLen := s.totalBytes / s.pkts
+		gameLike := s.maxPktLen <= 420 && avgLen <= 280
 		return &protocol.PropUpdate{
 			Op: protocol.UpdateReplace,
 			Props: protocol.Props{
-				"yes":           true,
+				"yes":           !gameLike,
+				"suspect":       true,
+				"game_like":     gameLike,
 				"packets":       s.pkts,
 				"hits":          s.highEntHits,
+				"avg_size":      avgLen,
+				"max_size":      s.maxPktLen,
 				"bidirectional": s.bidirectional,
 				"entropy":       m.ShannonEntropy,
 				"popcount":      m.PopCount,
@@ -306,7 +349,7 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	if s.pkts >= 6 {
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
-			Props: protocol.Props{"yes": false, "packets": s.pkts, "hits": s.highEntHits},
+			Props: protocol.Props{"yes": false, "suspect": false, "packets": s.pkts, "hits": s.highEntHits},
 		}, true
 	}
 	return nil, false

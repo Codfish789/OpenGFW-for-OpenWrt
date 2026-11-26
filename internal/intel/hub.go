@@ -102,6 +102,7 @@ type Hub struct {
 	domainLists map[string]*DomainTrie
 	geoIP       *GeoIPDB
 	geoSite     *GeoSiteDB
+	accel       *gameAccelClassifier
 
 	blockMu sync.RWMutex
 	blocked map[string]pkgintel.BlockedEntry
@@ -176,6 +177,7 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		hopTrackers:   make(map[string]*hopTracker, 128),
 		ipLists:       make(map[string]*IPSet),
 		domainLists:   make(map[string]*DomainTrie),
+		accel:         newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
 		blocked:       make(map[string]pkgintel.BlockedEntry),
 	}
 	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)

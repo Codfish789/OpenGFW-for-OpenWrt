@@ -13,13 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/anytls"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/classic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/hysteria2"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/reality"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/trojan"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tuic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/vpn"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
@@ -446,4 +449,124 @@ func buildTLS13ServerHelloRecord(echoSID []byte) []byte {
 	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
 	copy(rec[5:], hs)
 	return rec
+}
+
+func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	uuIP := net.ParseIP("114.114.200.55")
+	leigodIP := net.ParseIP("119.29.200.88")
+	vpsIP := net.ParseIP("198.51.100.77")
+	cfIP := net.ParseIP("104.18.20.30")
+	clientIP := net.ParseIP("192.168.1.42")
+
+	// Simulate snooped DNS answers for UU Accelerator, Leigod, and a proxy VPS.
+	hub.RecordDNS("node01.uu.163.com", []net.IP{uuIP}, 5*time.Minute)
+	hub.RecordDNS("relay.leigod.com", []net.IP{leigodIP}, 5*time.Minute)
+	hub.RecordDNS("my-node.vps.example", []net.IP{vpsIP}, 5*time.Minute)
+
+	// 1. UU Accelerator high-entropy UDP flow -> game_accel MUST detect "netease_uu",
+	//    while udp_fet AND hysteria2 MUST NOT false-positive!
+	randBig := make([]byte, 1200)
+	_, _ = rand.Read(randBig)
+	randBig[0] = 0x55
+
+	ga := &gameaccel.Analyzer{}
+	gaUU := ga.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: uuIP, DstPort: 18080}, Intel: hub})
+	uGA, _ := gaUU.Feed(pkganalyzer.DirClientToServer, randBig)
+	if uGA == nil || !uGA.Props.Bool("detected") || uGA.Props.String("vendor") != "netease_uu" {
+		t.Fatalf("expected game_accel to detect netease_uu, got %+v", uGA)
+	}
+
+	uf := (&fet.UDPAnalyzer{}).NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: uuIP, DstPort: 18080}, Intel: hub})
+	uFET, done := uf.Feed(pkganalyzer.DirClientToServer, randBig)
+	if !done || uFET == nil || uFET.Props.Bool("yes") {
+		t.Fatalf("udp_fet FALSE POSITIVE on NetEase UU accelerator: done=%v upd=%+v", done, uFET)
+	}
+
+	h2UU := (&hysteria2.Analyzer{}).NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: uuIP, DstPort: 18080}, Intel: hub})
+	uH2, done := h2UU.Feed(pkganalyzer.DirClientToServer, randBig)
+	if !done || uH2 == nil || uH2.Props.Bool("detected") {
+		t.Fatalf("hysteria2 FALSE POSITIVE on NetEase UU accelerator: done=%v upd=%+v", done, uH2)
+	}
+
+	// 2. Raw KCP & RakNet game protocols -> game_accel detected, udp_fet exempted!
+	kcpPkt := make([]byte, 24+60)
+	kcpPkt[4] = 81 // IKCP_CMD_PUSH
+	kcpPkt[5] = 0
+	binary.LittleEndian.PutUint32(kcpPkt[20:24], 60)
+	_, _ = rand.Read(kcpPkt[24:])
+	if fet.AnalyzeUDP(kcpPkt).IsFullyEncrypted {
+		t.Fatalf("Raw KCP packet must be exempted from UDP FET")
+	}
+	gaKCP := ga.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 22101}, Intel: hub})
+	if u, _ := gaKCP.Feed(pkganalyzer.DirClientToServer, kcpPkt); u == nil || u.Props.String("vendor") != "kcp_game" {
+		t.Fatalf("expected kcp_game detection, got %+v", u)
+	}
+
+	rakPkt := append([]byte{0x05}, []byte{0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78}...)
+	rakPkt = append(rakPkt, make([]byte, 80)...)
+	if fet.AnalyzeUDP(rakPkt).IsFullyEncrypted {
+		t.Fatalf("RakNet packet must be exempted from UDP FET")
+	}
+
+	// 3. Unknown encrypted small game tick packets (90B) must NOT hard-trigger udp_fet.yes or hysteria2.detected!
+	smallRand := make([]byte, 90)
+	_, _ = rand.Read(smallRand)
+	smallRand[0] = 0x55
+	ufSmall := (&fet.UDPAnalyzer{}).NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 27015}, Intel: hub})
+	var lastSmall *protocol.PropUpdate
+	for i := 0; i < 4; i++ {
+		if u, d := ufSmall.Feed(pkganalyzer.DirClientToServer, smallRand); d {
+			lastSmall = u
+			break
+		}
+	}
+	if lastSmall == nil || lastSmall.Props.Bool("yes") || !lastSmall.Props.Bool("game_like") {
+		t.Fatalf("small encrypted game UDP ticks should be marked game_like=true yes=false, got %+v", lastSmall)
+	}
+
+	// 4. TUIC v5 explicit ALPN detection -> tuic.detected == true!
+	dcid := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	tuicPkt := buildQUICv1Initial(dcid, "tuic.vps.example", []string{"tuic"})
+	tAn := &tuic.Analyzer{}
+	ts := tAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 20443}, Intel: hub})
+	tUpd, done := ts.Feed(pkganalyzer.DirClientToServer, tuicPkt)
+	if !done || tUpd == nil || !tUpd.Props.Bool("detected") {
+		t.Fatalf("TUIC v5 not detected: done=%v upd=%+v", done, tUpd)
+	}
+
+	// 5. AnyTLS padded multi-record TLS 1.3 burst with SNI mismatch -> anytls.detected == true,
+	//    while legitimate Cloudflare CDN HTTPS -> anytls.detected == false!
+	aAn := &anytls.Analyzer{}
+	as := aAn.NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 8443}, Intel: hub})
+	as.Feed(pkganalyzer.DirClientToServer, true, false, 0, buildTLS13ClientHello("www.microsoft.com", []string{"h2"}, true))
+	as.Feed(pkganalyzer.DirServerToClient, false, false, 0, append(makeTLSAppData(120), makeTLSAppData(900)...))
+	cBurst := append(makeTLSAppData(64), makeTLSAppData(350)...)
+	cBurst = append(cBurst, makeTLSAppData(520)...)
+	aUpd, done := as.Feed(pkganalyzer.DirClientToServer, false, false, 0, cBurst)
+	if !done || aUpd == nil || !aUpd.Props.Bool("detected") {
+		t.Fatalf("AnyTLS padded burst + SNI mismatch not detected: done=%v upd=%+v", done, aUpd)
+	}
+
+	asCF := aAn.NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: cfIP, DstPort: 443}, Intel: hub})
+	asCF.Feed(pkganalyzer.DirClientToServer, true, false, 0, buildTLS13ClientHello("cloudflare-site.example", []string{"h2"}, true))
+	asCF.Feed(pkganalyzer.DirServerToClient, false, false, 0, append(makeTLSAppData(120), makeTLSAppData(900)...))
+	aUpdCF, _ := asCF.Feed(pkganalyzer.DirClientToServer, false, false, 0, cBurst)
+	if aUpdCF != nil && aUpdCF.Props.Bool("detected") {
+		t.Fatalf("AnyTLS FALSE POSITIVE on Cloudflare CDN: %+v", aUpdCF)
+	}
+
+	// 6. XHTTP (x_padding + UUID grpc) & NaiveProxy (CONNECT + Padding) detection.
+	xh := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	xhUpd, _ := xh.Feed(pkganalyzer.DirClientToServer, true, false, 0,
+		[]byte("POST /xhttp/550e8400-e29b-41d4-a716-446655440000?x_padding=XXXX HTTP/1.1\r\nHost: node.example.com\r\nContent-Type: application/octet-stream\r\n\r\n"))
+	if xhUpd == nil || !xhUpd.Props.Bool("is_xhttp") {
+		t.Fatalf("XHTTP transport not detected: %+v", xhUpd)
+	}
+	np := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	npUpd, _ := np.Feed(pkganalyzer.DirClientToServer, true, false, 0,
+		[]byte("CONNECT target.example.com:443 HTTP/1.1\r\nHost: target.example.com:443\r\nPadding: ~~~~123456\r\n\r\n"))
+	if npUpd == nil || !npUpd.Props.Bool("is_naive_proxy") {
+		t.Fatalf("NaiveProxy CONNECT padding not detected: %+v", npUpd)
+	}
 }

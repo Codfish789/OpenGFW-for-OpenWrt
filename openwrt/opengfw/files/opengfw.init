@@ -330,10 +330,14 @@ EOF
 	config_foreach append_device_rule device_policy
 	config_foreach append_domain_rule domain_rule
 
+	emit_shield_rule "game_accel" "game_accel.detected == true" ""
 	emit_shield_rule "reality" "reality.detected == true" "reality.suspect == true"
 	emit_shield_rule "hysteria2" "hysteria2.detected == true" "hysteria2.suspect == true"
+	emit_shield_rule "tuic" "tuic.detected == true" "tuic.suspect == true"
+	emit_shield_rule "anytls" "anytls.detected == true" "anytls.suspect == true"
+	emit_shield_rule "xhttp" "http.is_xhttp == true || http.is_naive_proxy == true" ""
 	emit_shield_rule "fet" "fet.yes == true" ""
-	emit_shield_rule "udp_fet" "udp_fet.yes == true" ""
+	emit_shield_rule "udp_fet" "udp_fet.yes == true" "udp_fet.suspect == true"
 	emit_shield_rule "trojan" "trojan.detected == true" ""
 	emit_shield_rule "wireguard" "wireguard.detected == true" ""
 	emit_shield_rule "openvpn" "openvpn.detected == true" ""

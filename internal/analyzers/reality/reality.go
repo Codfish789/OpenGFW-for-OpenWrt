@@ -72,6 +72,22 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			},
 		}, true
 	}
+	// Verified commercial game accelerators & game services are exempted unless spoofing an unrelated SNI.
+	if s.ctx.Intel != nil {
+		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ch.SNI); matched {
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateReplace,
+				Props: protocol.Props{
+					"detected":        false,
+					"suspect":         false,
+					"score":           0,
+					"sni":             ch.SNI,
+					"sni_consistency": string(pkgintel.SNIConsistent),
+					"reason":          "exempt_game_accel_" + vendor,
+				},
+			}, true
+		}
+	}
 
 	score := 0
 	reason := "normal"

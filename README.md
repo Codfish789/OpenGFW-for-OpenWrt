@@ -16,12 +16,14 @@
 
 | 协议 / 类别 | 覆盖对象 | 增强检测机理 |
 |---|---|---|
-| **VLESS + REALITY** (`reality`) | VLESS+REALITY / 伪造大站 SNI 隧道 | **DNS–SNI–IP 三元组实时关联校验** + 受保护上游异步核验 + 共享 CDN 误报豁免 + TLS 1.3 32B 高熵 SessionID 评分 + 非标端口关联 |
-| **Hysteria 2 / TUIC** (`hysteria2`) | Hysteria 2（原生 QUIC / Salamander / 端口跳跃）、TUIC | **纯标准库 RFC 9001/9369 QUIC Initial 解密**提取 SNI/ALPN + DNS–SNI 校验 + **滑动窗口 UDP 端口跳跃检测** + **Salamander UDP-FET 高熵识别** |
-| **全加密 TCP/UDP 代理** (`fet`, `udp_fet`) | Shadowsocks / SS-2022 / 裸 VMess / 裸 VLESS / AmneziaWG | 比特汉明重（Popcount）+ Shannon 信息熵 + ASCII 分布 + 已知合法协议严格豁免（TLS/HTTP/SSH/DTLS/STUN/QUIC/NTP 等） |
+| **游戏加速器精准区分（防误杀）** (`game_accel`) | 网易 UU、雷神、奇游、迅游、Biubiu、腾讯网游加速器、GearUP、ExitLag、Mudfish 及原生 KCP / RakNet / Steam SDR / Discord 语音 | 跨层 DNS 厂商库 + 线级协议头魔数（KCP 长度不变量 / RakNet 16B 魔数 / Source）+ 小包对称游戏帧画像，**自动豁免于翻墙代理规则**，并支持将游戏加速器独立分流至低延迟游戏 WAN |
+| **VLESS + REALITY** (`reality`) | VLESS+REALITY / 伪造大站 SNI 隧道 | **DNS–SNI–IP 三元组实时关联校验** + 受保护上游异步核验 + 共享 CDN/游戏加速器双重防误报 + TLS 1.3 32B 高熵 SessionID 评分 + 非标端口关联 |
+| **Hysteria 2 / TUIC v5** (`hysteria2`, `tuic`) | Hysteria 2（原生 QUIC / Salamander / 端口跳跃）、TUIC v4/v5 | **纯标准库 RFC 9001/9369 QUIC Initial 解密**提取 SNI/ALPN（含 `tuic` / 无 ALPN / 非标端口 `h3`）+ DNS–SNI 校验 + **滑动窗口 UDP 端口跳跃** + **MTU 感知 Salamander UDP-FET**（屏蔽小包游戏帧误报） |
+| **AnyTLS / ShadowTLS v3** (`anytls`) | AnyTLS / ShadowTLS v3 填充 TLS 隧道 | 外层 TLS 1.3 + 握手后多记录填充突发序列（Padded Record Burst）+ SNI–IP 异常关联 + 共享 CDN 误报封顶保护 |
+| **XHTTP / SplitHTTP / NaiveProxy** (`http`) | Xray XHTTP / SplitHTTP、NaiveProxy CONNECT 隧道 | `x_padding` / UUID 流式通道识别 + `CONNECT` `Padding` 头识别 + 双向 HTTP 响应解析 |
+| **全加密 TCP/UDP 代理** (`fet`, `udp_fet`) | Shadowsocks / SS-2022 / 裸 VMess / 裸 VLESS / Mieru / AmneziaWG | 比特汉明重（Popcount）+ **包长自适应 Shannon 熵** + 小包游戏帧降级（`game_like`）+ KCP/RakNet/Steam/WebRTC/DTLS/STUN/游戏加速器严格豁免 |
 | **TLS-in-TLS 嵌套代理** (`trojan`) | Trojan / VMess+TLS / WS+TLS | 外层 TLS 握手后应用层双向突发包长序列（Turn Sequence）状态机识别 |
-| **传统 VPN 协议** (`wireguard`, `openvpn`, `ipsec`) | WireGuard、OpenVPN（TCP/UDP）、IPsec（IKEv1/v2 & NAT-T 4500）、L2TP、PPTP | 严格协议握手状态机与 Sender/Receiver Index 关联 |
-| **经典代理与应用协议** (`dns`, `http`, `tls`, `quic`, `socks`, `ssh`) | DNS（UDP/TCP）、HTTP/1.x（双向请求/响应、`CONNECT` / WebSocket）、TLS（`ServerHello` / **JA3 / JA4 / JA4S** / ECH）、SOCKS4/4a/5（完整状态机含目标地址/端口/用户名/响应码）、SSH（双向客户端/服务端版本解析） | 全协议解析 + DNS 重写修改器（`dns_rewrite`）+ **纯 Go 零依赖 `geoip.dat`/`geosite.dat`（支持 `@attr`/`@!attr`）** + `port_in()` 端口段 + `lookup()` 受保护 DNS 查询 |
+| **传统 VPN 与明文代理** (`wireguard`, `openvpn`, `ipsec`, `socks`, `ssh`) | WireGuard、OpenVPN（TCP/UDP）、IPsec（IKEv1/v2 & NAT-T）、L2TP、PPTP、SOCKS4/4a/5、SSH | 完整双向握手状态机（SOCKS 含目标/端口/用户名、SSH 含客户端/服务端 Banner）+ 游戏加速器豁免 + 纯 Go `geoip.dat`/`geosite.dat`（`@attr`/`@!attr`） |
 
 ### 2. 命中后的灵活处置：阻断 **或** 动态路由到其他 WAN 口
 每条协议规则或自定义规则均可自由选择处置动作：

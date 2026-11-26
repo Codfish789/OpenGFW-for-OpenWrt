@@ -170,8 +170,11 @@ return view.extend({
 				E('input', { 'id': 'sim-domain', 'class': 'cbi-input-text', 'placeholder': _('Domain / SNI (e.g. api.openai.com)'), 'style': 'width:210px;' }),
 				E('select', { 'id': 'sim-hint', 'class': 'cbi-input-select', 'style': 'width:140px;' }, [
 					E('option', { 'value': '' }, _('No Proto Hint')),
+					E('option', { 'value': 'game_accel' }, _('Game Accelerator')),
 					E('option', { 'value': 'reality' }, 'VLESS+REALITY'),
 					E('option', { 'value': 'hysteria2' }, 'Hysteria 2'),
+					E('option', { 'value': 'tuic' }, 'TUIC v5'),
+					E('option', { 'value': 'anytls' }, 'AnyTLS'),
 					E('option', { 'value': 'fet' }, 'TCP FET'),
 					E('option', { 'value': 'wireguard' }, 'WireGuard'),
 					E('option', { 'value': 'socks' }, 'SOCKS'),

@@ -202,8 +202,12 @@ return view.extend({
 					'change': function(ev) { state.protocol = ev.target.value; refresh(); }
 				}, [
 					E('option', { 'value': '' }, _('All Protocols')),
+					E('option', { 'value': 'game_accel' }, _('Game Accelerator')),
 					E('option', { 'value': 'reality' }, 'VLESS+REALITY'),
 					E('option', { 'value': 'hysteria2' }, 'Hysteria 2'),
+					E('option', { 'value': 'tuic' }, 'TUIC v5'),
+					E('option', { 'value': 'anytls' }, 'AnyTLS / ShadowTLS'),
+					E('option', { 'value': 'xhttp' }, 'XHTTP / NaiveProxy'),
 					E('option', { 'value': 'fet' }, 'TCP FET'),
 					E('option', { 'value': 'udp_fet' }, 'UDP FET'),
 					E('option', { 'value': 'trojan' }, 'Trojan'),

@@ -59,6 +59,11 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
 			return nil, true
 		}
+		if s.ctx.Intel != nil {
+			if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+				return nil, true
+			}
+		}
 	}
 
 	// Track transition from outer TLS handshake into encrypted application data.

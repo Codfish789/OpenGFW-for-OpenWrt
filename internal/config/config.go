@@ -80,6 +80,8 @@ type IntelConfig struct {
 	DomainLists          map[string]string `yaml:"domain_lists,omitempty" json:"domain_lists,omitempty"`
 	GeoIPFile            string            `yaml:"geoip_file,omitempty" json:"geoip_file,omitempty"`
 	GeoSiteFile          string            `yaml:"geosite_file,omitempty" json:"geosite_file,omitempty"`
+	AcceleratorDomains   []string          `yaml:"accelerator_domains,omitempty" json:"accelerator_domains,omitempty"`
+	AcceleratorCIDRs     []string          `yaml:"accelerator_cidrs,omitempty" json:"accelerator_cidrs,omitempty"`
 }
 
 // RoutingConfig configures multi-WAN Policy-Based Routing (PBR).
@@ -232,6 +234,11 @@ func (c *Config) Validate() error {
 	for _, cidr := range c.Intel.SharedCDNCIDRs {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
 			return fmt.Errorf("invalid intel.shared_cdn_cidrs entry %q: %w", cidr, err)
+		}
+	}
+	for _, cidr := range c.Intel.AcceleratorCIDRs {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			return fmt.Errorf("invalid intel.accelerator_cidrs entry %q: %w", cidr, err)
 		}
 	}
 	if c.Audit.RingSize <= 0 {

@@ -58,6 +58,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "private_destination"},
 		}, true
 	}
+	if s.ctx.Intel != nil {
+		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
+	}
 	// Exempt core infrastructure UDP ports.
 	switch s.ctx.Flow.DstPort {
 	case 53, 67, 68, 123, 161, 500, 4500, 5353:
@@ -163,13 +171,20 @@ func (s *stream) emit() *protocol.PropUpdate {
 			}
 		}
 	} else if s.salamanderHits >= 3 {
-		score += 70
+		// Distinguish large-MTU Salamander/QUIC-obfs tunnels (>=1100B Initial/data frames)
+		// from small encrypted gaming tick packets to prevent game-accelerator false positives.
 		if s.largePkts >= 2 {
-			score += 15
-		}
-		if mode == "none" {
-			mode = "salamander"
-			reason = "udp_salamander_fet"
+			score += 85
+			if mode == "none" {
+				mode = "salamander"
+				reason = "udp_salamander_fet"
+			}
+		} else {
+			score += 45
+			if mode == "none" {
+				mode = "salamander_small"
+				reason = "udp_high_entropy_small_pkts"
+			}
 		}
 	}
 

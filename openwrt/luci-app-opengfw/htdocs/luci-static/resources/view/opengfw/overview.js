@@ -33,17 +33,21 @@ var callDoctor = rpc.declare({
 });
 
 var SHIELDS = [
-	['reality',      'VLESS + REALITY',             'DNS-SNI-IP consistency + TLS 1.3 SessionID entropy', true],
-	['hysteria2',    'Hysteria 2 / TUIC',           'QUIC Initial decryption + Port-Hopping + Salamander UDP-FET', true],
-	['fet',          'TCP Fully Encrypted (FET)',   'Shadowsocks, SS-2022, raw VMess, raw VLESS', false],
-	['udp_fet',      'UDP Fully Encrypted',         'AmneziaWG, Salamander, Shadowsocks-UDP', false],
-	['trojan',       'Trojan / TLS-in-TLS',         'Post-handshake TLS-in-TLS burst sequence detection', false],
-	['wireguard',    'WireGuard VPN',               'Noise_IKpsk2 handshake & index correlation', false],
-	['openvpn',      'OpenVPN (TCP & UDP)',         'Control Hard-Reset handshake state machine', false],
-	['ipsec',        'IPsec / L2TP / PPTP',         'IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)', false],
-	['socks',        'SOCKS4 / SOCKS5 Proxy',       'Plaintext SOCKS handshake detection', false],
-	['http_connect', 'HTTP CONNECT Tunnel',         'HTTP proxy CONNECT tunnel detection', false],
-	['ssh',          'Outbound SSH Tunnel',         'SSH protocol banner detection', false]
+	['game_accel',   'Game Accelerators (Anti-FP)', 'UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)', false, true],
+	['reality',      'VLESS + REALITY',             'DNS-SNI-IP consistency + TLS 1.3 SessionID entropy', true, false],
+	['hysteria2',    'Hysteria 2 (QUIC / Salamander)', 'QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET', true, false],
+	['tuic',         'TUIC v4 / v5 (QUIC Proxy)',   'QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation', true, false],
+	['anytls',       'AnyTLS / ShadowTLS v3',       'Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)', true, false],
+	['xhttp',        'XHTTP / SplitHTTP / NaiveProxy', 'Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding', false, false],
+	['fet',          'TCP Fully Encrypted (FET)',   'Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP', false, false],
+	['udp_fet',      'UDP Fully Encrypted',         'AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)', true, false],
+	['trojan',       'Trojan / TLS-in-TLS',         'Post-handshake TLS-in-TLS burst sequence detection', false, false],
+	['wireguard',    'WireGuard VPN',               'Noise_IKpsk2 handshake & index correlation', false, false],
+	['openvpn',      'OpenVPN (TCP & UDP)',         'Control Hard-Reset handshake state machine', false, false],
+	['ipsec',        'IPsec / L2TP / PPTP',         'IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)', false, false],
+	['socks',        'SOCKS4 / SOCKS5 Proxy',       'Full SOCKS4/4a/5 state machine (addr/port/user)', false, false],
+	['http_connect', 'HTTP CONNECT Tunnel',         'HTTP proxy CONNECT tunnel detection', false, false],
+	['ssh',          'Outbound SSH Tunnel',         'Bidirectional RFC 4253 SSH version banner detection', false, false]
 ];
 
 function formatBytesMB(b) {
@@ -232,16 +236,19 @@ return view.extend({
 
 		// Protocol Shield Matrix
 		SHIELDS.forEach(function(item) {
-			var id = item[0], title = item[1], desc = item[2], hasStrict = item[3];
+			var id = item[0], title = item[1], desc = item[2], hasStrict = item[3], allowOption = item[4];
 			var ps = m.section(form.NamedSection, id, 'shield', title, desc);
 			ps.anonymous = false;
 
 			var act = ps.option(form.ListValue, 'action', _('Disposition'));
 			act.value('off', _('Disabled'));
 			act.value('audit', _('Audit Only'));
+			if (allowOption) {
+				act.value('allow', _('Exempt / Allow (Anti-FP)'));
+			}
 			act.value('block', _('Block Connection'));
 			act.value('route', _('Route to Alternate WAN'));
-			act.default = 'block';
+			act.default = allowOption ? 'allow' : 'block';
 
 			var tgt = ps.option(form.ListValue, 'route_target', _('Target WAN Profile'));
 			tgt.depends('action', 'route');
