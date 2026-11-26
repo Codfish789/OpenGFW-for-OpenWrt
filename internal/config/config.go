@@ -62,18 +62,22 @@ type WorkersConfig struct {
 	UDPMaxStreams              int `yaml:"udp_max_streams" json:"udp_max_streams"`
 }
 
-// IntelConfig configures cross-layer DNS-SNI correlation and port-hopping intelligence.
+// IntelConfig configures cross-layer DNS-SNI correlation, port-hopping intelligence,
+// and offline CIDR/domain rule lists.
 type IntelConfig struct {
-	DNSCacheMaxEntries   int           `yaml:"dns_cache_max_entries" json:"dns_cache_max_entries"`
-	DNSMinTTL            time.Duration `yaml:"dns_min_ttl" json:"dns_min_ttl"`
-	DNSMaxTTL            time.Duration `yaml:"dns_max_ttl" json:"dns_max_ttl"`
-	EnableUpstreamVerify bool          `yaml:"enable_upstream_verify" json:"enable_upstream_verify"`
-	UpstreamDNS          string        `yaml:"upstream_dns" json:"upstream_dns"`
-	VerifyTimeout        time.Duration `yaml:"verify_timeout" json:"verify_timeout"`
-	PortHopWindow        time.Duration `yaml:"port_hop_window" json:"port_hop_window"`
-	PortHopThreshold     int           `yaml:"port_hop_threshold" json:"port_hop_threshold"`
-	PortHopMaxTracked    int           `yaml:"port_hop_max_tracked" json:"port_hop_max_tracked"`
-	SharedCDNCIDRs       []string      `yaml:"shared_cdn_cidrs,omitempty" json:"shared_cdn_cidrs,omitempty"`
+	DNSCacheMaxEntries   int               `yaml:"dns_cache_max_entries" json:"dns_cache_max_entries"`
+	DNSMinTTL            time.Duration     `yaml:"dns_min_ttl" json:"dns_min_ttl"`
+	DNSMaxTTL            time.Duration     `yaml:"dns_max_ttl" json:"dns_max_ttl"`
+	WarmupGrace          time.Duration     `yaml:"warmup_grace" json:"warmup_grace"`
+	EnableUpstreamVerify bool              `yaml:"enable_upstream_verify" json:"enable_upstream_verify"`
+	UpstreamDNS          string            `yaml:"upstream_dns" json:"upstream_dns"`
+	VerifyTimeout        time.Duration     `yaml:"verify_timeout" json:"verify_timeout"`
+	PortHopWindow        time.Duration     `yaml:"port_hop_window" json:"port_hop_window"`
+	PortHopThreshold     int               `yaml:"port_hop_threshold" json:"port_hop_threshold"`
+	PortHopMaxTracked    int               `yaml:"port_hop_max_tracked" json:"port_hop_max_tracked"`
+	SharedCDNCIDRs       []string          `yaml:"shared_cdn_cidrs,omitempty" json:"shared_cdn_cidrs,omitempty"`
+	IPLists              map[string]string `yaml:"ip_lists,omitempty" json:"ip_lists,omitempty"`
+	DomainLists          map[string]string `yaml:"domain_lists,omitempty" json:"domain_lists,omitempty"`
 }
 
 // RoutingConfig configures multi-WAN Policy-Based Routing (PBR).
@@ -131,9 +135,10 @@ func Default() *Config {
 			DNSCacheMaxEntries:   8192,
 			DNSMinTTL:            2 * time.Minute,
 			DNSMaxTTL:            1 * time.Hour,
+			WarmupGrace:          30 * time.Second,
 			EnableUpstreamVerify: true,
 			UpstreamDNS:          "127.0.0.1:53",
-			VerifyTimeout:        1200 * time.Millisecond,
+			VerifyTimeout:        500 * time.Millisecond,
 			PortHopWindow:        60 * time.Second,
 			PortHopThreshold:     4,
 			PortHopMaxTracked:    4096,

@@ -1,6 +1,6 @@
 BINARY      := opengfwd
 MODULE      := github.com/Codfish789/OpenGFW-for-OpenWrt
-VERSION     ?= 0.1.0
+VERSION     ?= 0.2.0
 GIT_COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE  ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
 LDFLAGS     := -s -w -X main.Version=$(VERSION) -X main.GitCommit=$(GIT_COMMIT) -X main.BuildDate=$(BUILD_DATE)

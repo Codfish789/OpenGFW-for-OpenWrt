@@ -128,6 +128,22 @@ func Compile(
 			}
 			return intelHub.IsPrivateOrLocal(net.ParseIP(ipStr)), nil
 		}, new(func(string) bool)),
+		expr.Function("ip_in_list", func(params ...any) (any, error) {
+			ipStr, ok1 := params[0].(string)
+			listName, ok2 := params[1].(string)
+			if !ok1 || !ok2 || intelHub == nil {
+				return false, nil
+			}
+			return intelHub.IPInList(net.ParseIP(ipStr), listName), nil
+		}, new(func(string, string) bool)),
+		expr.Function("domain_in_list", func(params ...any) (any, error) {
+			dom, ok1 := params[0].(string)
+			listName, ok2 := params[1].(string)
+			if !ok1 || !ok2 || intelHub == nil {
+				return false, nil
+			}
+			return intelHub.DomainInList(dom, listName), nil
+		}, new(func(string, string) bool)),
 	}
 
 	neededAnalyzers := make(map[string]pkganalyzer.Analyzer)

@@ -88,9 +88,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		score += 70
 		reason = consistencyDetail
 	case pkgintel.SNIBareIP:
-		// Client bypassed DNS and connected directly to an external IP with a domain SNI.
-		score += 35
-		reason = "bare_ip_tls_sni"
+		// During cold-start warmup grace, LAN devices may still hold pre-startup OS DNS caches.
+		if s.ctx.Intel != nil && s.ctx.Intel.InWarmup() {
+			score += 15
+			reason = "bare_ip_warmup_grace"
+		} else {
+			score += 35
+			reason = "bare_ip_tls_sni"
+		}
 	}
 
 	// VLESS+REALITY mandates TLS 1.3 and embeds its encrypted auth token in the 32-byte SessionID.
@@ -124,6 +129,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		"score":             score,
 		"reason":            reason,
 		"sni":               ch.SNI,
+		"ja4":               ch.JA4,
 		"sni_consistency":   string(consistency),
 		"sni_mismatch":      consistency == pkgintel.SNIMismatch,
 		"bare_ip":           consistency == pkgintel.SNIBareIP,

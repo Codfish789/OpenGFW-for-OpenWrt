@@ -44,10 +44,12 @@ intel:
   dns_cache_max_entries: 8192
   dns_min_ttl: 2m
   dns_max_ttl: 1h
+  # Startup grace window avoids false positives on clients holding pre-startup OS DNS caches.
+  warmup_grace: 30s
   # Verify suspected SNI/IP mismatches using a protected socket (bypasses NFQUEUE).
   enable_upstream_verify: true
   upstream_dns: "127.0.0.1:53"
-  verify_timeout: 1200ms
+  verify_timeout: 500ms
   # Sliding-window detector for Hysteria 2 UDP port hopping.
   port_hop_window: 60s
   port_hop_threshold: 4
@@ -55,6 +57,12 @@ intel:
   # Optional extra shared CDN prefixes to avoid false positives:
   # shared_cdn_cidrs:
   #   - "1.2.3.0/24"
+  # Optional offline IP/CIDR and domain lists usable in rules via ip_in_list() / domain_in_list():
+  # ip_lists:
+  #   cn_direct: "/etc/opengfw/lists/cn_ipv4.txt"
+  #   vps_hosts: "/etc/opengfw/lists/vps_cidrs.txt"
+  # domain_lists:
+  #   route_wan2: "/etc/opengfw/lists/wan2_domains.txt"
 
 # Multi-WAN Policy-Based Routing (PBR)
 # Matched rules with `action: route` steer endpoints to these WAN/tunnel interfaces.

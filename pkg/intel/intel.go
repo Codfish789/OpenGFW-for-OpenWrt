@@ -46,4 +46,16 @@ type Hub interface {
 
 	// IsPrivateOrLocal reports whether ip is loopback, private, link-local, or multicast.
 	IsPrivateOrLocal(ip net.IP) bool
+
+	// InWarmup reports whether the daemon is still inside its startup DNS cache warmup window.
+	InWarmup() bool
+
+	// DNSCacheSize returns the current number of cached IP entries for observability.
+	DNSCacheSize() int
+
+	// IPInList reports whether ip matches a named offline IP/CIDR list.
+	IPInList(ip net.IP, listName string) bool
+
+	// DomainInList reports whether domain matches a named offline domain suffix list.
+	DomainInList(domain, listName string) bool
 }

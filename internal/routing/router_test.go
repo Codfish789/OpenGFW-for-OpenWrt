@@ -13,11 +13,12 @@ import (
 )
 
 type mockBackend struct {
-	mu      sync.Mutex
-	ensured []string
-	added   map[string]string
-	removed []string
-	cleaned bool
+	mu       sync.Mutex
+	ensured  []string
+	added    map[string]string
+	addCalls int
+	removed  []string
+	cleaned  bool
 }
 
 func newMockBackend() *mockBackend {
@@ -36,6 +37,7 @@ func (m *mockBackend) AddDynamicEntry(t protocol.WANTarget, key string, _ bool, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.added[t.Name] = key
+	m.addCalls++
 	return nil
 }
 func (m *mockBackend) RemoveDynamicEntry(t protocol.WANTarget, key string, _ bool) error {
@@ -99,6 +101,14 @@ func TestMultiWANPolicyRouterLifecycle(t *testing.T) {
 	}
 	if mark != 0x00030000 || !resetTCP {
 		t.Fatalf("unexpected route result: mark=0x%x resetTCP=%v", mark, resetTCP)
+	}
+	// Duplicate RouteFlow within TTL/2 must be deduplicated (no extra kernel write!).
+	callsBefore := mb.addCalls
+	_, _, err = mgr.RouteFlow("wan2", protocol.FlowMeta{
+		Proto: protocol.ProtoTCP, SrcIP: net.ParseIP("192.168.1.50"), DstIP: net.ParseIP("198.51.100.10"), DstPort: 443,
+	}, "route-reality-wan2")
+	if err != nil || mb.addCalls != callsBefore {
+		t.Fatalf("expected deduplicated RouteFlow to skip redundant backend write: before=%d after=%d err=%v", callsBefore, mb.addCalls, err)
 	}
 
 	// Route UDP flow -> resetTCP must be false even if ResetTCPOnReroute is true.

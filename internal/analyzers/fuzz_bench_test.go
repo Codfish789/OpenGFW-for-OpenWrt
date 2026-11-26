@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package analyzers_test
+
+import (
+	"crypto/rand"
+	"net"
+	"testing"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
+	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+)
+
+func FuzzTLSClientHello(f *testing.F) {
+	f.Add(buildTLS13ClientHello("www.example.com", []string{"h2"}, false)[4:])
+	f.Add([]byte{0x03, 0x03})
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		_, _ = tlsanalyzer.ParseClientHello(data)
+	})
+}
+
+func FuzzTLSServerHello(f *testing.F) {
+	f.Add([]byte{0x03, 0x03, 0, 0, 0, 0})
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		_, _ = tlsanalyzer.ParseServerHello(data)
+	})
+}
+
+func FuzzQUICDecryptInitial(f *testing.F) {
+	dcid := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	f.Add(buildQUICv1Initial(dcid, "example.com", []string{"h3"}))
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		_, _, _, _, _ = quic.DecryptInitial(data)
+	})
+}
+
+func FuzzFETAnalyze(f *testing.F) {
+	f.Add([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		_ = fet.AnalyzeTCP(data)
+		_ = fet.AnalyzeUDP(data)
+	})
+}
+
+func BenchmarkTLSClientHelloJA4(b *testing.B) {
+	raw := buildTLS13ClientHello("www.microsoft.com", []string{"h2", "http/1.1"}, false)[4:]
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = tlsanalyzer.ParseClientHello(raw)
+	}
+}
+
+func BenchmarkQUICInitialDecrypt(b *testing.B) {
+	dcid := []byte{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
+	pkt := buildQUICv1Initial(dcid, "www.apple.com", []string{"h3"})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, _, _, _ = quic.DecryptInitial(pkt)
+	}
+}
+
+func BenchmarkFETAnalyzeTCP(b *testing.B) {
+	buf := make([]byte, 256)
+	_, _ = rand.Read(buf)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = fet.AnalyzeTCP(buf)
+	}
+}
+
+func BenchmarkDomainTrieLookup(b *testing.B) {
+	trie := intel.NewDomainTrie([]string{"*.microsoft.com", "*.apple.com", "*.google.com", "full:exact.example.net"})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = trie.Matches("swdist.cdn.apple.com")
+	}
+}
+
+func BenchmarkIPSetLookup(b *testing.B) {
+	set, _ := intel.NewIPSet([]string{"104.16.0.0/13", "198.51.100.0/24", "203.0.113.5"})
+	ip := net.ParseIP("198.51.100.42")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = set.Contains(ip)
+	}
+}

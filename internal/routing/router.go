@@ -110,13 +110,20 @@ func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName 
 		return 0, false, fmt.Errorf("destination IP is nil")
 	}
 
+	now := time.Now()
 	key, isIPv6 := buildRouteKey(target.Granularity, meta)
+	compound := target.Name + "|" + key
+
+	// Hot-path deduplication: if this exact target+key is already active in kernel sets
+	// with >50% of its TTL remaining, skip redundant kernel/subprocess churn!
+	if existing, ok := m.entries[compound]; ok && existing.ExpiresAt.Sub(now) > target.TTL/2 {
+		return target.Mark, target.ResetTCPOnReroute && meta.Proto == protocol.ProtoTCP, nil
+	}
+
 	if err := m.backend.AddDynamicEntry(target, key, isIPv6, target.TTL); err != nil {
 		return 0, false, err
 	}
 
-	now := time.Now()
-	compound := target.Name + "|" + key
 	m.entries[compound] = pkgrouting.RouteEntry{
 		Target:      target.Name,
 		Key:         key,

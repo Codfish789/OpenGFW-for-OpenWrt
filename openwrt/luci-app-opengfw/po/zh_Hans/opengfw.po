@@ -1,0 +1,310 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "OpenGFW"
+msgstr "OpenGFW 防火墙"
+
+msgid "Overview & Shields"
+msgstr "总览与协议防护"
+
+msgid "Multi-WAN Routing"
+msgstr "多 WAN 策略路由"
+
+msgid "Rules & Hardening"
+msgstr "规则与网关加固"
+
+msgid "Live Audit"
+msgstr "实时内存审计"
+
+msgid "RUNNING"
+msgstr "运行中"
+
+msgid "STOPPED"
+msgstr "已停止"
+
+msgid "Hot Reload"
+msgstr "免断网重载"
+
+msgid "Restart"
+msgstr "重启服务"
+
+msgid "Stop"
+msgstr "停止服务"
+
+msgid "Mode"
+msgstr "运行模式"
+
+msgid "Packets"
+msgstr "已检报文"
+
+msgid "Streams"
+msgstr "会话流数"
+
+msgid "Blocked"
+msgstr "已阻断"
+
+msgid "WAN Routed"
+msgstr "已分流 WAN"
+
+msgid "Audit Only"
+msgstr "仅审计"
+
+msgid "Active PBR"
+msgstr "活跃分流项"
+
+msgid "DNS Cache"
+msgstr "DNS 缓存数"
+
+msgid "Core Service Settings"
+msgstr "核心服务配置"
+
+msgid "Enable OpenGFW"
+msgstr "启用 OpenGFW"
+
+msgid "Enforcement Mode"
+msgstr "全局执行模式"
+
+msgid "Smart Filtering (Enforce confirmed rules)"
+msgstr "智能过滤（仅拦截/分流高置信命中）"
+
+msgid "Bypass Observation (Audit only, never block or reroute)"
+msgstr "旁路观察（仅记录审计，绝不阻断或分流）"
+
+msgid "Strict Defense (Enable high-sensitivity heuristic rules)"
+msgstr "严格防御（同时启用疑似启发式规则）"
+
+msgid "Netfilter Hook Mode"
+msgstr "Netfilter 挂接模式"
+
+msgid "PREROUTING (Recommended: Full DPI + Multi-WAN PBR)"
+msgstr "PREROUTING（推荐：完整 DPI + 多 WAN 首包策略路由）"
+
+msgid "FORWARD (Forwarding inspection only)"
+msgstr "FORWARD（仅转发链检测）"
+
+msgid "Firewall Backend"
+msgstr "防火墙后端"
+
+msgid "Auto Detect (nftables fw4 / iptables fw3)"
+msgstr "自动识别（nftables fw4 / iptables fw3）"
+
+msgid "Send TCP RST on Block / Reroute"
+msgstr "阻断或分流时发送 TCP RST"
+
+msgid "DNS Response Snooping"
+msgstr "DNS 响应旁路捕获"
+
+msgid "Disposition"
+msgstr "处置动作"
+
+msgid "Disabled"
+msgstr "未启用"
+
+msgid "Block Connection"
+msgstr "阻断连接"
+
+msgid "Route to Alternate WAN"
+msgstr "路由到备用 WAN 口"
+
+msgid "Target WAN Profile"
+msgstr "目标 WAN 策略"
+
+msgid "Enable Suspect Heuristic in Strict Mode"
+msgstr "严格模式下启用疑似启发式检测"
+
+msgid "Multi-WAN Policy-Based Routing"
+msgstr "多 WAN 策略路由（PBR）"
+
+msgid "Global Routing Options"
+msgstr "全局分流选项"
+
+msgid "Enable Multi-WAN Policy Routing"
+msgstr "启用多 WAN 策略路由"
+
+msgid "Enable Loose Reverse Path Filtering (rp_filter=2)"
+msgstr "启用宽松反向路径过滤（rp_filter=2）"
+
+msgid "Alternate WAN / Tunnel Targets"
+msgstr "备用 WAN / 隧道出口列表"
+
+msgid "Enabled"
+msgstr "启用"
+
+msgid "Profile Name"
+msgstr "策略名称"
+
+msgid "Linux Interface (dev)"
+msgstr "接口名（逻辑口或网卡设备）"
+
+msgid "IPv4 Gateway (Optional)"
+msgstr "IPv4 网关（留空自动获取）"
+
+msgid "Auto-detect"
+msgstr "自动探测"
+
+msgid "Routing Table ID (1-252)"
+msgstr "独立路由表号（1-252）"
+
+msgid "FWMark (Hex)"
+msgstr "FWMark 标记（十六进制）"
+
+msgid "Dynamic Route TTL"
+msgstr "动态路由过期时间"
+
+msgid "TCP RST on Reroute"
+msgstr "分流时触发 TCP RST 重连"
+
+msgid "Granularity"
+msgstr "分流粒度"
+
+msgid "Destination IP"
+msgstr "目标 IP"
+
+msgid "Destination IP:Port"
+msgstr "目标 IP:端口"
+
+msgid "Source + Destination IP"
+msgstr "源 IP + 目标 IP"
+
+msgid "Active Dynamic Policy Routes"
+msgstr "当前生效的动态策略路由"
+
+msgid "Sync WAN Gateways"
+msgstr "同步 WAN 网关"
+
+msgid "WAN Target"
+msgstr "目标 WAN"
+
+msgid "Matched Key / IP"
+msgstr "命中键 / IP"
+
+msgid "Rule"
+msgstr "命中规则"
+
+msgid "Mark"
+msgstr "标记"
+
+msgid "Expires"
+msgstr "过期时间"
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "No active dynamic policy routes."
+msgstr "当前暂无活跃的动态策略路由记录。"
+
+msgid "Rules & Gateway Hardening"
+msgstr "规则管理与网关加固"
+
+msgid "Gateway DNS & QUIC Hardening"
+msgstr "网关 DNS 与 QUIC 加固"
+
+msgid "Force LAN DNS to Router"
+msgstr "强制局域网 DNS 劫持到路由器"
+
+msgid "Block External DoT / DoQ (Port 853)"
+msgstr "阻断外部 DoT / DoQ（853 端口）"
+
+msgid "Force QUIC/HTTP3 Fallback to TCP (Block UDP 443)"
+msgstr "强制 QUIC/HTTP3 回落 TCP（阻断 UDP 443）"
+
+msgid "Enable Protected Upstream DNS Verification"
+msgstr "启用受保护上游 DNS 一致性核验"
+
+msgid "Verification DNS Server"
+msgstr "核验用上游 DNS 服务器"
+
+msgid "UDP Port-Hopping Threshold (Distinct Ports / 60s)"
+msgstr "UDP 端口跳跃告警阈值（60秒内不同端口数）"
+
+msgid "LAN Device / Subnet Policies"
+msgstr "局域网设备 / 网段策略"
+
+msgid "Client IP or CIDR"
+msgstr "客户端 IP 或 CIDR 网段"
+
+msgid "Bypass / Whitelist"
+msgstr "放行 / 加白"
+
+msgid "Block"
+msgstr "阻断"
+
+msgid "Route to WAN"
+msgstr "路由到备用 WAN"
+
+msgid "Target WAN"
+msgstr "目标 WAN"
+
+msgid "Domain Policies (SNI / QUIC / HTTP / DNS)"
+msgstr "域名策略（SNI / QUIC / HTTP / DNS）"
+
+msgid "Domain / Wildcard"
+msgstr "域名或泛域名"
+
+msgid "Allow"
+msgstr "放行"
+
+msgid "DNS Sinkhole Rewrite"
+msgstr "DNS 应答重写（投毒）"
+
+msgid "Sinkhole IPv4"
+msgstr "重写目标 IPv4"
+
+msgid "Custom YAML Rules"
+msgstr "自定义 YAML 规则"
+
+msgid "Save Custom YAML"
+msgstr "保存自定义规则"
+
+msgid "Live Memory Audit Stream"
+msgstr "实时内存审计流"
+
+msgid "Events are stored exclusively in an in-memory circular buffer with zero flash write wear."
+msgstr "所有审计事件 100% 存储于内存环形缓冲区中，对路由器闪存零写入磨损。"
+
+msgid "All Protocols"
+msgstr "全部协议"
+
+msgid "All Actions"
+msgstr "全部动作"
+
+msgid "Route WAN"
+msgstr "分流 WAN"
+
+msgid "Modify"
+msgstr "改写"
+
+msgid "Search IP / SNI / Rule..."
+msgstr "搜索 IP / SNI / 规则名..."
+
+msgid "Clear Buffer"
+msgstr "清空内存缓存"
+
+msgid "Time"
+msgstr "时间"
+
+msgid "Source"
+msgstr "源地址"
+
+msgid "Destination"
+msgstr "目标地址"
+
+msgid "Protocol"
+msgstr "协议"
+
+msgid "Detail"
+msgstr "详情"
+
+msgid "Quick Action"
+msgstr "快捷处置"
+
+msgid "No audited events in memory ring buffer."
+msgstr "内存审计缓冲区暂无记录。"
+
+msgid "Protocol Hit Breakdown"
+msgstr "协议命中分布"

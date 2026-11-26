@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	Version   = "0.1.0"
+	Version   = "0.2.0"
 	GitCommit = "dev"
 	BuildDate = "unknown"
 )
@@ -226,6 +226,9 @@ func cmdRun(args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := hub.ReloadLists(newCfg.Intel.IPLists, newCfg.Intel.DomainLists); err != nil {
+			return fmt.Errorf("reload offline IP/domain lists: %w", err)
+		}
 		if newCfg.Routing.Enabled {
 			if err := pbr.ApplyTargets(newCfg.Routing.Targets); err != nil {
 				return err
@@ -252,6 +255,7 @@ func cmdRun(args []string) error {
 			return curPolicy
 		},
 		Audit:      auditRec,
+		Intel:      hub,
 		Router:     pbr,
 		ReloadFunc: reloadFn,
 	}, logger)
@@ -314,6 +318,8 @@ func cmdCtl(args []string) error {
 	switch rem[0] {
 	case "status":
 		endpoint = "/api/v1/status"
+	case "metrics":
+		endpoint = "/api/v1/metrics"
 	case "audit":
 		q := url.Values{}
 		q.Set("limit", fmt.Sprintf("%d", *limit))

@@ -186,12 +186,17 @@ func TestTLSAndVLESSRealityDetection(t *testing.T) {
 
 	ch := buildTLS13ClientHello("www.microsoft.com", []string{"h2", "http/1.1"}, true)
 
-	// 1. TLS analyzer extracts SNI, ALPN, JA3, TLS 1.3.
+	// 1. TLS analyzer extracts SNI, ALPN, JA3, JA4, TLS 1.3 and then ServerHello JA4S!
 	tlsAn := &tlsanalyzer.Analyzer{}
 	ts := tlsAn.NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: msIP, DstPort: 443}, Intel: hub})
 	upd, done := ts.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
-	if !done || upd == nil || upd.Props.String("sni") != "www.microsoft.com" || !upd.Props.Bool("tls13") {
-		t.Fatalf("TLS parse failed: done=%v upd=%+v", done, upd)
+	if done || upd == nil || upd.Props.String("sni") != "www.microsoft.com" || !upd.Props.Bool("tls13") || upd.Props.String("ja4") == "" {
+		t.Fatalf("TLS ClientHello parse failed: done=%v upd=%+v", done, upd)
+	}
+	shRec := buildTLS13ServerHelloRecord(ch[5+4+2+32+1 : 5+4+2+32+1+32])
+	updS, doneS := ts.Feed(pkganalyzer.DirServerToClient, false, false, 0, shRec)
+	if !doneS || updS == nil || !updS.Props.Bool("server_tls13") || !updS.Props.Bool("server_session_echo") || updS.Props.String("ja4s") == "" {
+		t.Fatalf("TLS ServerHello JA4S parse failed: done=%v upd=%+v", doneS, updS)
 	}
 
 	// 2. Legitimate connection to Microsoft IP -> REALITY must NOT trigger.
@@ -369,4 +374,36 @@ func makeTLSAppData(payloadLen int) []byte {
 	b[2] = 0x03
 	binary.BigEndian.PutUint16(b[3:5], uint16(payloadLen))
 	return b
+}
+
+func buildTLS13ServerHelloRecord(echoSID []byte) []byte {
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...) // server random
+	body = append(body, byte(len(echoSID)))
+	body = append(body, echoSID...)
+	body = append(body, 0x13, 0x01) // TLS_AES_128_GCM_SHA256
+	body = append(body, 0x00)       // compression null
+	// supported_versions = 0x0304 (TLS 1.3)
+	var exts []byte
+	exts = binary.BigEndian.AppendUint16(exts, 0x002b)
+	exts = binary.BigEndian.AppendUint16(exts, 2)
+	exts = append(exts, 0x03, 0x04)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x02 // ServerHello
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	rec := make([]byte, 5+len(hs))
+	rec[0] = 0x16
+	rec[1] = 0x03
+	rec[2] = 0x03
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
+	copy(rec[5:], hs)
+	return rec
 }

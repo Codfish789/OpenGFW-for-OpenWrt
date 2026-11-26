@@ -74,9 +74,11 @@ type hopTracker struct {
 	lastTouch time.Time
 }
 
-// Hub implements pkg/intel.Hub with strict memory bounds, concurrency caps, and thread safety.
+// Hub implements pkg/intel.Hub with strict memory bounds, concurrency caps,
+// startup warmup grace, and offline IP/Domain list lookups.
 type Hub struct {
 	cfg       config.IntelConfig
+	startedAt time.Time
 	resolver  *net.Resolver
 	cdnNets   []*net.IPNet
 	verifySem chan struct{} // caps concurrent upstream lookups to prevent worker-starvation DoS
@@ -89,6 +91,10 @@ type Hub struct {
 
 	hopMu       sync.Mutex
 	hopTrackers map[string]*hopTracker
+
+	listMu      sync.RWMutex
+	ipLists     map[string]*IPSet
+	domainLists map[string]*DomainTrie
 }
 
 // NewHub constructs a bounded cross-layer intelligence hub.
@@ -141,15 +147,86 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		}
 	}
 
-	return &Hub{
+	h := &Hub{
 		cfg:         cfg,
+		startedAt:   time.Now(),
 		resolver:    res,
 		cdnNets:     cdnNets,
 		verifySem:   make(chan struct{}, 8),
 		ipIndex:     make(map[string]*ipRecord, 256),
 		verifyCache: make(map[string]*verifyEntry, 128),
 		hopTrackers: make(map[string]*hopTracker, 128),
+		ipLists:     make(map[string]*IPSet),
+		domainLists: make(map[string]*DomainTrie),
 	}
+	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)
+	return h
+}
+
+// ReloadLists loads named offline IP/CIDR and domain list files atomically.
+func (h *Hub) ReloadLists(ipFiles, domainFiles map[string]string) error {
+	nextIP := make(map[string]*IPSet, len(ipFiles))
+	for name, path := range ipFiles {
+		set, err := LoadIPSetFile(path)
+		if err != nil {
+			return err
+		}
+		nextIP[name] = set
+	}
+	nextDom := make(map[string]*DomainTrie, len(domainFiles))
+	for name, path := range domainFiles {
+		trie, err := LoadDomainTrieFile(path)
+		if err != nil {
+			return err
+		}
+		nextDom[name] = trie
+	}
+	h.listMu.Lock()
+	h.ipLists = nextIP
+	h.domainLists = nextDom
+	h.listMu.Unlock()
+	return nil
+}
+
+// RegisterIPList registers an in-memory named IP/CIDR set.
+func (h *Hub) RegisterIPList(name string, set *IPSet) {
+	h.listMu.Lock()
+	h.ipLists[name] = set
+	h.listMu.Unlock()
+}
+
+// RegisterDomainList registers an in-memory named domain suffix trie.
+func (h *Hub) RegisterDomainList(name string, trie *DomainTrie) {
+	h.listMu.Lock()
+	h.domainLists[name] = trie
+	h.listMu.Unlock()
+}
+
+func (h *Hub) InWarmup() bool {
+	if h.cfg.WarmupGrace <= 0 {
+		return false
+	}
+	return time.Since(h.startedAt) < h.cfg.WarmupGrace
+}
+
+func (h *Hub) DNSCacheSize() int {
+	h.dnsMu.RLock()
+	defer h.dnsMu.RUnlock()
+	return len(h.ipIndex)
+}
+
+func (h *Hub) IPInList(ip net.IP, listName string) bool {
+	h.listMu.RLock()
+	set := h.ipLists[listName]
+	h.listMu.RUnlock()
+	return set.Contains(ip)
+}
+
+func (h *Hub) DomainInList(domain, listName string) bool {
+	h.listMu.RLock()
+	trie := h.domainLists[listName]
+	h.listMu.RUnlock()
+	return trie.Matches(domain)
 }
 
 func normalizeDomain(d string) string {

@@ -21,7 +21,7 @@
 | **全加密 TCP/UDP 代理** (`fet`, `udp_fet`) | Shadowsocks / SS-2022 / 裸 VMess / 裸 VLESS / AmneziaWG | 比特汉明重（Popcount）+ Shannon 信息熵 + ASCII 分布 + 已知合法协议严格豁免（TLS/HTTP/SSH/DTLS/STUN/QUIC/NTP 等） |
 | **TLS-in-TLS 嵌套代理** (`trojan`) | Trojan / VMess+TLS / WS+TLS | 外层 TLS 握手后应用层双向突发包长序列（Turn Sequence）状态机识别 |
 | **传统 VPN 协议** (`wireguard`, `openvpn`, `ipsec`) | WireGuard、OpenVPN（TCP/UDP）、IPsec（IKEv1/v2 & NAT-T 4500）、L2TP、PPTP | 严格协议握手状态机与 Sender/Receiver Index 关联 |
-| **经典代理与应用协议** (`dns`, `http`, `tls`, `quic`, `socks`, `ssh`) | DNS（UDP/TCP）、HTTP/1.x（含 `CONNECT` / WebSocket）、TLS（含 JA3 / ECH）、SOCKS4/5、SSH | 全协议解析 + DNS 响应投毒/重写修改器（`dns_rewrite`） |
+| **经典代理与应用协议** (`dns`, `http`, `tls`, `quic`, `socks`, `ssh`) | DNS（UDP/TCP）、HTTP/1.x（含 `CONNECT` / WebSocket）、TLS（含 `ServerHello` / **JA3 / JA4 / JA4S** / ECH）、SOCKS4/5、SSH | 全协议解析 + DNS 响应重写修改器（`dns_rewrite`） + 离线 CIDR/后缀树域名名单（`ip_in_list` / `domain_in_list`） |
 
 ### 2. 命中后的灵活处置：阻断 **或** 动态路由到其他 WAN 口
 每条协议规则或自定义规则均可自由选择处置动作：
@@ -41,7 +41,8 @@
 * **零闪存磨损**：运行时配置生成在 `/var/etc`（tmpfs），审计日志 100% 存储在定长内存环形缓冲区。
 * **Fail-Open 永不断网**：NFQUEUE 强制启用 `bypass` + `NfQaCfgFlagFailOpen`，且每个工作协程内建 `recover()` 兜底；重启或重载前先执行 `opengfwd validate` 校验，任何配置错误均不会导致全屋断网。
 * **严格内存边界**：全链路采用有界 LRU、TCP 重组页上限、分析器字节配额与定期空闲流回收，专为嵌入式路由器内存环境优化。
-* **高转发吞吐**：判定放行后立即通过 `ct mark` 卸载回内核快通路径，不持续拷贝后续业务数据包。
+* **高转发吞吐与无损共存**：判定放行后立即通过**位掩码保留式 `ct mark`** 卸载回内核快通路径（自动保留 `mwan3` / `pbr` 低位标记，零冲突），并支持热路径 PBR 去重与开机 DNS 预热宽限期（`warmup_grace`）。
+* **企业级可观测性**：原生提供 Prometheus `/metrics` 指标端点（`opengfwd ctl metrics`）、完整简体中文/英文 LuCI i18n（`po/zh_Hans`）以及 Go 原生 Fuzz 模糊测试与性能基准测试。
 
 ---
 
@@ -108,6 +109,7 @@ sh openwrt/scripts/install.sh ./opengfwd
 * [系统架构与模块解耦设计](docs/ARCHITECTURE.md)
 * [多 WAN 策略路由（PBR）原理与排障指南](docs/MULTI_WAN_PBR.md)
 * [OpenWrt 与第三方发行版兼容矩阵](docs/DISTRO_SUPPORT.md)
+* [安全与架构审计报告](docs/SECURITY_AUDIT.md)
 
 ---
 

@@ -69,15 +69,28 @@ return view.extend({
 						E('td', { 'class': 'td' }, ev.rule_name || '-'),
 						E('td', { 'class': 'td' }, actLabel),
 						E('td', { 'class': 'td' }, ev.detail || '-'),
-						E('td', { 'class': 'td' }, [
+						E('td', { 'class': 'td', 'style': 'white-space:nowrap;' }, [
 							E('button', {
 								'class': 'cbi-button cbi-button-action',
+								'style': 'margin-right:4px;',
 								'click': function() {
 									return callRouteAdd(defaultTarget, ev.dst_ip).then(function() {
 										ui.addNotification(null, E('p', _('Diverted %s to WAN target %s').format(ev.dst_ip, defaultTarget)));
 									});
 								}
-							}, _('Route -> ') + defaultTarget)
+							}, _('Route -> ') + defaultTarget),
+							E('button', {
+								'class': 'cbi-button cbi-button-positive',
+								'click': function() {
+									var sid = uci.add('opengfw', 'device_policy');
+									uci.set('opengfw', sid, 'enabled', '1');
+									uci.set('opengfw', sid, 'src', ev.src_ip);
+									uci.set('opengfw', sid, 'action', 'allow');
+									return uci.save().then(function() {
+										ui.addNotification(null, E('p', _('Added whitelist rule for %s (click Save & Apply or Hot Reload).').format(ev.src_ip)));
+									});
+								}
+							}, '+ ' + _('Allow'))
 						])
 					]));
 				});

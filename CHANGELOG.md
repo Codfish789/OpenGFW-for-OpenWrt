@@ -4,6 +4,18 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-26
+
+### Added
+- **Bitwise-Preserving Conntrack Marks** (`internal/dataplane/conntrack.go`): Reads both `CTA_ID` and `CTA_MARK` from NFQUEUE attributes and merges marks within `mark_mask`, achieving lossless coexistence with OpenWrt `mwan3`, `pbr`, and QoS marks.
+- **TLS 1.3 `ServerHello` + FoxIO JA4 & JA4S Fingerprinting**: Full client (`ja4`) and server (`ja4s`) fingerprinting plus `server_session_echo` correlation in `internal/analyzers/tls`.
+- **Offline IP/CIDR & Suffix-Trie Domain Lists**: Zero-dependency `IPSet` and `DomainTrie` loaders (`ip_in_list()` and `domain_in_list()` built-ins in `expr` rules) with hot-reload support.
+- **Startup DNS Warmup Grace (`warmup_grace`)**: Eliminates false positives on pre-existing client OS DNS caches immediately after router boot/restart.
+- **Multi-WAN Hot-Path Deduplication**: Skips redundant kernel set insertions when an active PBR entry has >50% TTL remaining.
+- **Prometheus Observability**: Native `/metrics` and `/api/v1/metrics` exposition format plus `opengfwd ctl metrics`.
+- **LuCI Full Bilingual i18n (`zh_Hans` + English)** & Enhanced UI: Native Simplified Chinese translation (`po/zh_Hans/opengfw.po`), live Protocol Hit Breakdown chips, DNS cache metric, and 1-click `+ Allow` + `Route -> WAN` buttons in the Live Audit table.
+- **Native Go Fuzz Targets & Benchmarks**: Added `FuzzTLSClientHello`, `FuzzTLSServerHello`, `FuzzQUICDecryptInitial`, `FuzzFETAnalyze`, and performance benchmarks.
+
 ## [0.1.1] - 2026-11-26
 
 ### Security & Hardening (Audit Remediation)

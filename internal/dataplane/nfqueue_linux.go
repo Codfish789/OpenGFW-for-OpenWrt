@@ -5,7 +5,6 @@ package dataplane
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,9 +30,10 @@ const (
 var _ PacketIO = (*NFQueueIO)(nil)
 
 type nfPacket struct {
-	id       uint32
-	streamID uint32
-	data     []byte
+	id         uint32
+	streamID   uint32
+	origCtMark uint32
+	data       []byte
 }
 
 func (p *nfPacket) StreamID() uint32 { return p.streamID }
@@ -131,14 +131,15 @@ func (n *NFQueueIO) Register(ctx context.Context, cb PacketCallback) error {
 				_ = n.nfq.SetVerdict(*a.PacketID, nfqueue.NfAccept)
 				return 0
 			}
-			var sid uint32
+			var ctMeta ConntrackMeta
 			if a.Ct != nil {
-				sid = extractConntrackID(*a.Ct)
+				ctMeta = ExtractConntrackMeta(*a.Ct)
 			}
 			pkt := &nfPacket{
-				id:       *a.PacketID,
-				streamID: sid,
-				data:     *a.Payload,
+				id:         *a.PacketID,
+				streamID:   ctMeta.ID,
+				origCtMark: ctMeta.Mark,
+				data:       *a.Payload,
 			}
 			if cb(pkt, nil) {
 				return 0
@@ -183,21 +184,26 @@ func (n *NFQueueIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecision
 	case protocol.VerdictAcceptModify:
 		return n.nfq.SetVerdictModPacket(np.id, nfqueue.NfAccept, dec.ModifiedPayload)
 	case protocol.VerdictAcceptStream:
-		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(n.cfg.AcceptMark))
+		merged := MergeConntrackMark(np.origCtMark, n.cfg.AcceptMark, n.cfg.MarkMask)
+		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(merged))
 	case protocol.VerdictDrop:
 		return n.nfq.SetVerdict(np.id, nfqueue.NfDrop)
 	case protocol.VerdictDropStream:
-		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(n.cfg.DropMark))
+		merged := MergeConntrackMark(np.origCtMark, n.cfg.DropMark, n.cfg.MarkMask)
+		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(merged))
 	case protocol.VerdictRoutePacket:
-		return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(dec.RouteMark))
+		merged := MergeConntrackMark(np.origCtMark, dec.RouteMark, n.cfg.MarkMask)
+		return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
 	case protocol.VerdictRouteStream:
 		if dec.ResetTCP {
 			// Reset current TCP connection established on default WAN so client reconnects
 			// cleanly through the target WAN via the PREROUTING policy-routing set.
-			return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(n.cfg.DropMark))
+			merged := MergeConntrackMark(np.origCtMark, n.cfg.DropMark, n.cfg.MarkMask)
+			return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(merged))
 		}
-		// Mark both packet and conntrack for immediate alternate-WAN routing & fast-path bypass.
-		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(dec.RouteMark))
+		// Preserve external conntrack mark bits while writing our target WAN route mark.
+		merged := MergeConntrackMark(np.origCtMark, dec.RouteMark, n.cfg.MarkMask)
+		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(merged))
 	default:
 		return n.nfq.SetVerdict(np.id, nfqueue.NfAccept)
 	}
@@ -292,17 +298,4 @@ func (n *NFQueueIO) installIPTablesRules() error {
 		}
 	}
 	return nil
-}
-
-func extractConntrackID(ct []byte) uint32 {
-	attrs, err := netlink.UnmarshalAttributes(ct)
-	if err != nil {
-		return 0
-	}
-	for _, a := range attrs {
-		if a.Type == 12 && len(a.Data) == 4 { // CTA_ID
-			return binary.BigEndian.Uint32(a.Data)
-		}
-	}
-	return 0
 }

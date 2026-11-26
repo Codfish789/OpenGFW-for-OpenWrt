@@ -97,4 +97,22 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	if len(body.Events) != 1 || body.Events[0].DstIP != "198.51.100.7" {
 		t.Fatalf("unexpected audit response: %+v", body.Events)
 	}
+
+	// 6. Prometheus /metrics endpoint check.
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("opengfw_packets_total")) {
+		t.Fatalf("unexpected /metrics output: code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 7. Reject malformed route-del key (SEC-02 regression).
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/routing/remove", bytes.NewBufferString(`{"target":"wan2","key":"1.1.1.1; drop"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed route key, got %d", w.Code)
+	}
 }

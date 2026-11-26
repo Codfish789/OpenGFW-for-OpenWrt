@@ -75,16 +75,31 @@ function renderStatusCard(st) {
 				}, _('Stop'))
 			])
 		]),
-		E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px; margin-top:12px;' }, [
+		E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:10px; margin-top:12px;' }, [
 			statBox(_('Mode'), (st.mode || '-').toUpperCase()),
 			statBox(_('Packets'), stats.packets_total || 0),
 			statBox(_('Streams'), stats.streams_total || 0),
 			statBox(_('Blocked'), stats.blocked_total || 0),
 			statBox(_('WAN Routed'), stats.routed_total || 0),
 			statBox(_('Audit Only'), stats.audit_only_total || 0),
-			statBox(_('Active PBR'), st.active_routes_count || 0)
-		])
+			statBox(_('Active PBR'), st.active_routes_count || 0),
+			statBox(_('DNS Cache'), st.dns_cache_entries || 0)
+		]),
+		renderProtocolHits(stats.protocol_hits || {})
 	]);
+}
+
+function renderProtocolHits(hits) {
+	var keys = Object.keys(hits).sort(function(a, b) { return hits[b] - hits[a]; });
+	if (keys.length === 0) return '';
+	var chips = keys.slice(0, 8).map(function(k) {
+		return E('span', {
+			'style': 'display:inline-block;padding:2px 8px;margin:2px 6px 2px 0;border-radius:12px;background:#eef2f7;font-size:12px;font-weight:600;'
+		}, k + ': ' + hits[k]);
+	});
+	return E('div', { 'style': 'margin-top:10px; font-size:12px; color:#555;' }, [
+		E('strong', { 'style': 'margin-right:8px;' }, _('Protocol Hit Breakdown') + ':')
+	].concat(chips));
 }
 
 function statBox(label, val) {

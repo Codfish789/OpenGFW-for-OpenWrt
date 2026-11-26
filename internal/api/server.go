@@ -17,6 +17,7 @@ import (
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	pkgrouting "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/routing"
@@ -28,6 +29,7 @@ type Controller struct {
 	Backend    string
 	Policy     func() pkgpolicy.Engine
 	Audit      pkgaudit.Recorder
+	Intel      pkgintel.Hub
 	Router     pkgrouting.PolicyRouter
 	ReloadFunc func() error
 }
@@ -53,6 +55,8 @@ func NewServer(cfg config.APIConfig, ctrl Controller, logger *slog.Logger) *Serv
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", s.handleStatus)
+	mux.HandleFunc("/api/v1/metrics", s.handleMetrics)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/api/v1/audit", s.handleAudit)
 	mux.HandleFunc("/api/v1/audit/clear", s.handleAuditClear)
 	mux.HandleFunc("/api/v1/mode", s.handleMode)
@@ -148,6 +152,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		targets = s.ctrl.Router.Targets()
 		activeCount = len(s.ctrl.Router.ActiveRoutes())
 	}
+	var dnsCacheSize int
+	var inWarmup bool
+	if s.ctrl.Intel != nil {
+		dnsCacheSize = s.ctrl.Intel.DNSCacheSize()
+		inWarmup = s.ctrl.Intel.InWarmup()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"running":             true,
 		"version":             s.ctrl.Version,
@@ -156,7 +166,69 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"stats":               stats,
 		"wan_targets":         targets,
 		"active_routes_count": activeCount,
+		"dns_cache_entries":   dnsCacheSize,
+		"in_warmup":           inWarmup,
 	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	var st pkgaudit.Stats
+	if s.ctrl.Audit != nil {
+		st = s.ctrl.Audit.Stats()
+	}
+	var activeRoutes int
+	if s.ctrl.Router != nil {
+		activeRoutes = len(s.ctrl.Router.ActiveRoutes())
+	}
+	var dnsCacheSize int
+	if s.ctrl.Intel != nil {
+		dnsCacheSize = s.ctrl.Intel.DNSCacheSize()
+	}
+
+	var b strings.Builder
+	b.WriteString("# HELP opengfw_uptime_seconds Daemon uptime in seconds.\n")
+	b.WriteString("# TYPE opengfw_uptime_seconds gauge\n")
+	b.WriteString("opengfw_uptime_seconds " + strconv.FormatInt(st.UptimeSeconds, 10) + "\n")
+	b.WriteString("# HELP opengfw_packets_total Total packets inspected by NFQUEUE engine.\n")
+	b.WriteString("# TYPE opengfw_packets_total counter\n")
+	b.WriteString("opengfw_packets_total " + strconv.FormatUint(st.PacketsTotal, 10) + "\n")
+	b.WriteString("# HELP opengfw_streams_total Total TCP/UDP flows created.\n")
+	b.WriteString("# TYPE opengfw_streams_total counter\n")
+	b.WriteString("opengfw_streams_total " + strconv.FormatUint(st.StreamsTotal, 10) + "\n")
+	b.WriteString("# HELP opengfw_verdicts_total Dispositions issued by action.\n")
+	b.WriteString("# TYPE opengfw_verdicts_total counter\n")
+	b.WriteString("opengfw_verdicts_total{action=\"allow\"} " + strconv.FormatUint(st.AllowedTotal, 10) + "\n")
+	b.WriteString("opengfw_verdicts_total{action=\"block\"} " + strconv.FormatUint(st.BlockedTotal, 10) + "\n")
+	b.WriteString("opengfw_verdicts_total{action=\"drop\"} " + strconv.FormatUint(st.DroppedTotal, 10) + "\n")
+	b.WriteString("opengfw_verdicts_total{action=\"modify\"} " + strconv.FormatUint(st.ModifiedTotal, 10) + "\n")
+	b.WriteString("opengfw_verdicts_total{action=\"route\"} " + strconv.FormatUint(st.RoutedTotal, 10) + "\n")
+	b.WriteString("opengfw_verdicts_total{action=\"audit_only\"} " + strconv.FormatUint(st.AuditOnlyTotal, 10) + "\n")
+	b.WriteString("# HELP opengfw_protocol_hits_total Protocol detections by analyzer.\n")
+	b.WriteString("# TYPE opengfw_protocol_hits_total counter\n")
+	for proto, cnt := range st.ProtocolHits {
+		b.WriteString("opengfw_protocol_hits_total{protocol=\"" + promEscape(proto) + "\"} " + strconv.FormatUint(cnt, 10) + "\n")
+	}
+	b.WriteString("# HELP opengfw_route_hits_total Multi-WAN policy routing matches by target.\n")
+	b.WriteString("# TYPE opengfw_route_hits_total counter\n")
+	for tgt, cnt := range st.RouteTargetHits {
+		b.WriteString("opengfw_route_hits_total{target=\"" + promEscape(tgt) + "\"} " + strconv.FormatUint(cnt, 10) + "\n")
+	}
+	b.WriteString("# HELP opengfw_active_pbr_routes Currently active dynamic multi-WAN policy routes.\n")
+	b.WriteString("# TYPE opengfw_active_pbr_routes gauge\n")
+	b.WriteString("opengfw_active_pbr_routes " + strconv.Itoa(activeRoutes) + "\n")
+	b.WriteString("# HELP opengfw_dns_cache_entries Active IP entries in snooped DNS cache.\n")
+	b.WriteString("# TYPE opengfw_dns_cache_entries gauge\n")
+	b.WriteString("opengfw_dns_cache_entries " + strconv.Itoa(dnsCacheSize) + "\n")
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func promEscape(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return strings.ReplaceAll(s, "\n", "")
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
