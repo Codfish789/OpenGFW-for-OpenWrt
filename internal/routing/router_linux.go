@@ -228,11 +228,13 @@ func (b *linuxBackend) ensureNftSets(t protocol.WANTarget) error {
 table inet %s {
   set %s {
     type %s
+    size 8192
     flags timeout
     timeout %ds
   }
   set %s {
     type %s
+    size 8192
     flags timeout
     timeout %ds
   }
@@ -282,7 +284,7 @@ func (b *linuxBackend) ensureIPSetTarget(t protocol.WANTarget) error {
 		setType = "hash:ip,ip"
 		matchDir = "src,dst"
 	}
-	_ = runCmd("ipset", "create", set4, setType, "family", "inet", "timeout", ttlSec, "-exist")
+	_ = runCmd("ipset", "create", set4, setType, "family", "inet", "maxelem", "8192", "timeout", ttlSec, "-exist")
 	markSpec := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
 	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec) != nil {
 		if err := runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec); err != nil {

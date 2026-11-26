@@ -13,6 +13,16 @@ log()  { printf '[opengfw-install] %s\n' "$*"; }
 warn() { printf '[opengfw-install] WARN: %s\n' "$*" >&2; }
 die()  { printf '[opengfw-install] ERROR: %s\n' "$*" >&2; exit 1; }
 
+# Pure BusyBox POSIX file installer (does not require GNU coreutils `install`).
+install_file() {
+	local mode="$1"
+	local src="$2"
+	local dst="$3"
+	mkdir -p "$(dirname "$dst")"
+	cp -f "$src" "$dst"
+	chmod "$mode" "$dst"
+}
+
 [ "$(id -u)" -eq 0 ] || die "must run as root on router"
 
 detect_distro() {
@@ -85,36 +95,37 @@ log "Detected environment: distro='${DISTRO}', arch='${ARCH}', pkg='${PKGMGR}', 
 install_deps "$PKGMGR" "$FW"
 
 log "Installing opengfwd binary and OpenWrt integration files..."
-install -d /usr/bin /etc/config /etc/init.d /etc/hotplug.d/iface /usr/libexec/opengfw /etc/opengfw
-install -m 0755 "$BIN_SRC" /usr/bin/opengfwd
+mkdir -p /usr/bin /etc/config /etc/init.d /etc/hotplug.d/iface /usr/libexec/opengfw /etc/opengfw
+install_file 0755 "$BIN_SRC" /usr/bin/opengfwd
 
 if [ ! -f /etc/config/opengfw ]; then
-	install -m 0600 "${REPO_ROOT}/openwrt/opengfw/files/opengfw.config" /etc/config/opengfw
+	install_file 0600 "${REPO_ROOT}/openwrt/opengfw/files/opengfw.config" /etc/config/opengfw
 else
 	log "Preserving existing /etc/config/opengfw"
 fi
 
 if [ ! -f /etc/opengfw/custom-rules.yaml ]; then
-	install -m 0644 "${REPO_ROOT}/openwrt/opengfw/files/custom-rules.yaml" /etc/opengfw/custom-rules.yaml
+	install_file 0644 "${REPO_ROOT}/openwrt/opengfw/files/custom-rules.yaml" /etc/opengfw/custom-rules.yaml
 fi
 
-install -m 0755 "${REPO_ROOT}/openwrt/opengfw/files/opengfw.init" /etc/init.d/opengfw
-install -m 0644 "${REPO_ROOT}/openwrt/opengfw/files/opengfw.hotplug" /etc/hotplug.d/iface/99-opengfw
-install -m 0755 "${REPO_ROOT}/openwrt/opengfw/files/opengfw-fw.sh" /usr/libexec/opengfw/fw-helper.sh
+install_file 0755 "${REPO_ROOT}/openwrt/opengfw/files/opengfw.init" /etc/init.d/opengfw
+install_file 0644 "${REPO_ROOT}/openwrt/opengfw/files/opengfw.hotplug" /etc/hotplug.d/iface/99-opengfw
+install_file 0755 "${REPO_ROOT}/openwrt/opengfw/files/opengfw-fw.sh" /usr/libexec/opengfw/fw-helper.sh
 
 if [ -d /www/luci-static/resources/view ] || [ -d /usr/share/luci/menu.d ]; then
 	log "Installing LuCI WebUI (OpenWrt / iStoreOS / ImmortalWrt / LEDE compatible)..."
-	install -d /www/luci-static/resources/view/opengfw \
+	mkdir -p /www/luci-static/resources/view/opengfw \
 		/usr/share/luci/menu.d \
 		/usr/share/rpcd/acl.d \
 		/usr/libexec/rpcd
-	install -m 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/"*.js \
-		/www/luci-static/resources/view/opengfw/
-	install -m 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/luci/menu.d/luci-app-opengfw.json" \
+	for js in "${REPO_ROOT}/openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/"*.js; do
+		[ -f "$js" ] && install_file 0644 "$js" "/www/luci-static/resources/view/opengfw/$(basename "$js")"
+	done
+	install_file 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/luci/menu.d/luci-app-opengfw.json" \
 		/usr/share/luci/menu.d/luci-app-opengfw.json
-	install -m 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/rpcd/acl.d/luci-app-opengfw.json" \
+	install_file 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/rpcd/acl.d/luci-app-opengfw.json" \
 		/usr/share/rpcd/acl.d/luci-app-opengfw.json
-	install -m 0755 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw" \
+	install_file 0755 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw" \
 		/usr/libexec/rpcd/opengfw
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
 	/etc/init.d/rpcd restart >/dev/null 2>&1 || true

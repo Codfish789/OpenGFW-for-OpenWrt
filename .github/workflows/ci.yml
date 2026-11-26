@@ -32,6 +32,12 @@ jobs:
       - name: Run unit and race tests
         run: go test -race -count=1 -coverprofile=coverage.out ./...
 
+      - name: Run quick fuzz smoke checks
+        run: |
+          go test -run=^$ -fuzz=^FuzzTLSClientHello$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzQUICDecryptInitial$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzFETAnalyze$ -fuzztime=2s ./internal/analyzers
+
       - name: Check shell script syntax
         run: |
           sh -n openwrt/opengfw/files/opengfw.init

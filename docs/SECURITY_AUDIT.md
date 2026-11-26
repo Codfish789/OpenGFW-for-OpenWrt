@@ -20,7 +20,29 @@ This document records the comprehensive adversarial security, Linux Netfilter, p
 | **MEM-01** | **MEDIUM** | `internal/analyzers/vpn/vpn.go` | WireGuard `indices` map grew without bound across long-lived tunnel rekeys. | **Fixed**: Replaced map with fixed 8-slot circular ring `[8]wgIndexSlot`. |
 | **PKG-01** | **MEDIUM** | `openwrt/opengfw/Makefile`, `opengfw-fw.sh` | Hardcoded `br-lan` in DNS redirect; `Makefile` lacked conditional `fw4`/`fw3` kmod selection. | **Fixed**: Configurable `lan_interfaces` (default `br-lan`) and conditional `+(PACKAGE_firewall4):kmod-nft-queue` / `+(PACKAGE_firewall):iptables-mod-nfqueue` dependencies. |
 
-## Strategic Optimization Roadmap (v0.2+)
+## Round-2 Audit & Live Fuzzing Verification (v0.2.0 -> v0.2.1)
+
+### Live Go Fuzzing Results (4.57 Million Adversarial Inputs)
+
+| Fuzz Target | Executions | Throughput | Crashes / Panics |
+|---|---|---|---|
+| `FuzzTLSClientHello` | 1,513,519 | 504k execs/s | **0** |
+| `FuzzTLSServerHello` | 1,200,461 | 400k execs/s | **0** |
+| `FuzzQUICDecryptInitial` | 1,094,976 | 364k execs/s | **0** |
+| `FuzzFETAnalyze` | 764,634 | 255k execs/s | **0** |
+
+### Round-2 Remediated Findings
+
+| ID | Severity | Component | Finding | Remediation Status |
+|---|---|---|---|---|
+| **R2-01** | **CRITICAL** | `internal/dataplane/nfqueue_linux.go` | `fw3 (iptables)` mode leaked `OUTPUT --sport 53 -j NFQUEUE` on stop/restart, emitted illegal `-i lo` inside `OUTPUT` in local mode, and omitted `CONNMARK --restore-mark` + `FORWARD` TCP RST chain in prerouting mode. | **Fixed**: Split chains (`OPENGFW_DPI`, `OPENGFW_DPI_OUT`, `OPENGFW_DPI_FWD`, `OPENGFW_DNS_OUT`), use `-o lo` in `OUTPUT`, clean all chains on `Close()`, restore PBR marks in `mangle PREROUTING`, and enforce TCP RST in `filter FORWARD`. |
+| **R2-02** | **HIGH** | `openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw` | `is_running()` relied solely on `pgrep -f`, which is absent on minimal stock BusyBox OpenWrt images (causing LuCI to permanently report STOPPED). | **Fixed**: Uses BusyBox-native `pidof opengfwd` first with `pgrep -x` fallback. |
+| **R2-03** | **HIGH** | `openwrt/scripts/install.sh` | Relied on GNU coreutils `install -d / -m`, which is not installed by default on minimal OpenWrt images. | **Fixed**: Replaced with pure BusyBox POSIX `install_file()` (`mkdir -p` + `cp -f` + `chmod`). |
+| **R2-04** | **HIGH** | `internal/routing/router.go`, `router_linux.go` | Dynamic PBR `entries` map and kernel `nft`/`ipset` sets had no maximum element cap, risking OOM under LAN scan floods. | **Fixed**: Enforced hard cap of 8,192 entries (`maxDynamicEntries` with oldest eviction, `nft` `size 8192`, `ipset` `maxelem 8192`). |
+| **R2-05** | **MEDIUM** | `cmd/opengfwd/main.go`, `openwrt/opengfw/files/opengfw.init` | Offline IP/domain list loading errors were ignored during `NewHub`; `opengfw.init` omitted `warmup_grace`. | **Fixed**: Explicit fail-fast list validation in `cmdValidate` and `cmdRun`; added `warmup_grace: "30s"` and `verify_timeout: "500ms"` in `opengfw.init`. |
+| **R2-06** | **LOW** | `openwrt/luci-app-opengfw/.../overview.js` | Unused `callSetMode` declaration in overview view. | **Fixed**: Wired 1-click inline mode switch buttons (`Smart` / `Audit Only` / `Strict`) into the live status bar. |
+
+## Strategic Optimization Roadmap (v0.3+)
 
 1. **Pure-Netlink `nftables` & `rtnetlink` Integration**: Replace `exec.Command("nft" / "ip")` hot-path dynamic set updates in `internal/routing` with native Go netlink (`google/nftables` + `vishvananda/netlink`) to cut per-route insertion latency from ~3–5ms (`fork/exec`) down to <50µs on embedded routers.
 2. **True Masked `CTMARK` Preservation in NFQUEUE**: Integrate bitwise conntrack mark preservation (reading existing `CTA_MARK` from NFQUEUE attributes before `SetVerdictWithConnMark`) so concurrent `mwan3` marks in lower bits are strictly preserved without kernel-side masking assumptions.

@@ -56,7 +56,19 @@ function renderStatusCard(st) {
 					'OpenGFW-for-OpenWrt ' + (st.version || '')),
 				st.backend ? E('span', { 'style': 'margin-left:10px;color:#666;' }, '[' + st.backend + ']') : ''
 			]),
-			E('div', { 'style': 'display:flex; gap:8px; flex-wrap:wrap;' }, [
+			E('div', { 'style': 'display:flex; gap:6px; flex-wrap:wrap;' }, [
+				E('button', {
+					'class': 'cbi-button ' + (st.mode === 'smart' ? 'cbi-button-positive' : 'cbi-button-neutral'),
+					'click': function() { return callSetMode('smart'); }
+				}, _('Smart')),
+				E('button', {
+					'class': 'cbi-button ' + (st.mode === 'audit' ? 'cbi-button-positive' : 'cbi-button-neutral'),
+					'click': function() { return callSetMode('audit'); }
+				}, _('Audit Only')),
+				E('button', {
+					'class': 'cbi-button ' + (st.mode === 'strict' ? 'cbi-button-positive' : 'cbi-button-neutral'),
+					'click': function() { return callSetMode('strict'); }
+				}, _('Strict')),
 				E('button', {
 					'class': 'cbi-button cbi-button-apply',
 					'click': function() {

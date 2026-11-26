@@ -24,7 +24,10 @@ import (
 
 const (
 	nfqueueMaxPacketLen = 0xFFFF
-	iptChainName        = "OPENGFW_DPI"
+	iptChainMain        = "OPENGFW_DPI"
+	iptChainOut         = "OPENGFW_DPI_OUT"
+	iptChainFwd         = "OPENGFW_DPI_FWD"
+	iptChainDNS         = "OPENGFW_DNS_OUT"
 )
 
 var _ PacketIO = (*NFQueueIO)(nil)
@@ -236,14 +239,20 @@ func (n *NFQueueIO) removeFirewallRules() error {
 		return nil
 	}
 	for _, bin := range []string{"iptables", "ip6tables"} {
-		for _, hook := range []string{"PREROUTING", "FORWARD", "INPUT", "OUTPUT"} {
-			_ = exec.Command(bin, "-t", "mangle", "-D", hook, "-j", iptChainName).Run()
-			_ = exec.Command(bin, "-t", "filter", "-D", hook, "-j", iptChainName).Run()
+		for _, hook := range []string{"PREROUTING", "FORWARD", "INPUT"} {
+			_ = exec.Command(bin, "-t", "mangle", "-D", hook, "-j", iptChainMain).Run()
+			_ = exec.Command(bin, "-t", "filter", "-D", hook, "-j", iptChainMain).Run()
 		}
-		_ = exec.Command(bin, "-t", "mangle", "-F", iptChainName).Run()
-		_ = exec.Command(bin, "-t", "mangle", "-X", iptChainName).Run()
-		_ = exec.Command(bin, "-t", "filter", "-F", iptChainName).Run()
-		_ = exec.Command(bin, "-t", "filter", "-X", iptChainName).Run()
+		_ = exec.Command(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainOut).Run()
+		_ = exec.Command(bin, "-t", "filter", "-D", "FORWARD", "-j", iptChainFwd).Run()
+		_ = exec.Command(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainDNS).Run()
+
+		for _, ch := range []string{iptChainMain, iptChainOut, iptChainFwd, iptChainDNS} {
+			_ = exec.Command(bin, "-t", "mangle", "-F", ch).Run()
+			_ = exec.Command(bin, "-t", "mangle", "-X", ch).Run()
+			_ = exec.Command(bin, "-t", "filter", "-F", ch).Run()
+			_ = exec.Command(bin, "-t", "filter", "-X", ch).Run()
+		}
 	}
 	return nil
 }
@@ -265,36 +274,73 @@ func (n *NFQueueIO) installIPTablesRules() error {
 	qNum := strconv.Itoa(int(n.cfg.QueueNum))
 	accMark := fmt.Sprintf("0x%x/0x%x", n.cfg.AcceptMark, n.cfg.MarkMask)
 	drpMark := fmt.Sprintf("0x%x/0x%x", n.cfg.DropMark, n.cfg.MarkMask)
+	maskHex := fmt.Sprintf("0x%x", n.cfg.MarkMask)
 
-	table := "filter"
-	hooks := []string{"FORWARD"}
-	if n.cfg.HookMode == "local" {
-		hooks = []string{"INPUT", "OUTPUT"}
-	} else if n.cfg.HookMode == "prerouting" {
-		table = "mangle"
-		hooks = []string{"PREROUTING"}
+	populateChain := func(bin, table, chain string, isOutput, allowRST bool) {
+		_ = exec.Command(bin, "-t", table, "-N", chain).Run()
+		if isOutput {
+			_ = exec.Command(bin, "-t", table, "-A", chain, "-o", "lo", "-j", "RETURN").Run()
+		} else {
+			_ = exec.Command(bin, "-t", table, "-A", chain, "-i", "lo", "-j", "RETURN").Run()
+		}
+		_ = exec.Command(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", accMark, "-j", "CONNMARK", "--save-mark", "--nfmask", maskHex, "--ctmask", maskHex).Run()
+		_ = exec.Command(bin, "-t", table, "-A", chain, "-m", "connmark", "--mark", accMark, "-j", "RETURN").Run()
+		if table == "mangle" {
+			// Restore non-drop PBR connmark bits onto packet mark prior to routing lookup.
+			_ = exec.Command(bin, "-t", table, "-A", chain, "-m", "connmark", "!", "--mark", "0/"+maskHex, "-m", "connmark", "!", "--mark", drpMark, "-j", "CONNMARK", "--restore-mark", "--nfmask", maskHex, "--ctmask", maskHex).Run()
+		}
+		if allowRST && n.cfg.RST {
+			_ = exec.Command(bin, "-t", table, "-A", chain, "-p", "tcp", "-m", "connmark", "--mark", drpMark, "-j", "REJECT", "--reject-with", "tcp-reset").Run()
+		}
+		if table == "mangle" && n.cfg.RST {
+			// Defer TCP drop/RST to filter FORWARD where tcp-reset is legal.
+			_ = exec.Command(bin, "-t", table, "-A", chain, "!", "-p", "tcp", "-m", "connmark", "--mark", drpMark, "-j", "DROP").Run()
+			_ = exec.Command(bin, "-t", table, "-A", chain, "-m", "connmark", "--mark", drpMark, "-j", "RETURN").Run()
+		} else {
+			_ = exec.Command(bin, "-t", table, "-A", chain, "-m", "connmark", "--mark", drpMark, "-j", "DROP").Run()
+		}
+		_ = exec.Command(bin, "-t", table, "-A", chain, "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass").Run()
 	}
 
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			continue
 		}
-		_ = exec.Command(bin, "-t", table, "-N", iptChainName).Run()
-		_ = exec.Command(bin, "-t", table, "-A", iptChainName, "-i", "lo", "-j", "RETURN").Run()
-		_ = exec.Command(bin, "-t", table, "-A", iptChainName, "-m", "mark", "--mark", accMark, "-j", "CONNMARK", "--save-mark").Run()
-		_ = exec.Command(bin, "-t", table, "-A", iptChainName, "-m", "connmark", "--mark", accMark, "-j", "RETURN").Run()
-		if n.cfg.RST && table == "filter" {
-			_ = exec.Command(bin, "-t", table, "-A", iptChainName, "-p", "tcp", "-m", "connmark", "--mark", drpMark, "-j", "REJECT", "--reject-with", "tcp-reset").Run()
-		}
-		_ = exec.Command(bin, "-t", table, "-A", iptChainName, "-m", "connmark", "--mark", drpMark, "-j", "DROP").Run()
-		_ = exec.Command(bin, "-t", table, "-A", iptChainName, "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass").Run()
-		for _, h := range hooks {
-			if err := exec.Command(bin, "-t", table, "-I", h, "1", "-j", iptChainName).Run(); err != nil && bin == "iptables" {
+		switch n.cfg.HookMode {
+		case "local":
+			populateChain(bin, "filter", iptChainMain, false, false)
+			populateChain(bin, "filter", iptChainOut, true, false)
+			if err := exec.Command(bin, "-t", "filter", "-I", "INPUT", "1", "-j", iptChainMain).Run(); err != nil && bin == "iptables" {
 				return err
 			}
+			if err := exec.Command(bin, "-t", "filter", "-I", "OUTPUT", "1", "-j", iptChainOut).Run(); err != nil && bin == "iptables" {
+				return err
+			}
+		case "forward":
+			populateChain(bin, "filter", iptChainMain, false, true)
+			if err := exec.Command(bin, "-t", "filter", "-I", "FORWARD", "1", "-j", iptChainMain).Run(); err != nil && bin == "iptables" {
+				return err
+			}
+		default: // prerouting
+			populateChain(bin, "mangle", iptChainMain, false, false)
+			if err := exec.Command(bin, "-t", "mangle", "-I", "PREROUTING", "1", "-j", iptChainMain).Run(); err != nil && bin == "iptables" {
+				return err
+			}
+			// Enforce TCP RST & drop symmetry cleanly in filter FORWARD.
+			_ = exec.Command(bin, "-t", "filter", "-N", iptChainFwd).Run()
+			if n.cfg.RST {
+				_ = exec.Command(bin, "-t", "filter", "-A", iptChainFwd, "-p", "tcp", "-m", "connmark", "--mark", drpMark, "-j", "REJECT", "--reject-with", "tcp-reset").Run()
+			}
+			_ = exec.Command(bin, "-t", "filter", "-A", iptChainFwd, "-m", "connmark", "--mark", drpMark, "-j", "DROP").Run()
+			_ = exec.Command(bin, "-t", "filter", "-I", "FORWARD", "1", "-j", iptChainFwd).Run()
 		}
+
 		if n.cfg.EnableDNSSnoop && n.cfg.HookMode != "local" {
-			_ = exec.Command(bin, "-t", "filter", "-I", "OUTPUT", "1", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass").Run()
+			_ = exec.Command(bin, "-t", "filter", "-N", iptChainDNS).Run()
+			_ = exec.Command(bin, "-t", "filter", "-A", iptChainDNS, "-m", "mark", "--mark", accMark, "-j", "RETURN").Run()
+			_ = exec.Command(bin, "-t", "filter", "-A", iptChainDNS, "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass").Run()
+			_ = exec.Command(bin, "-t", "filter", "-A", iptChainDNS, "-p", "tcp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass").Run()
+			_ = exec.Command(bin, "-t", "filter", "-I", "OUTPUT", "1", "-j", iptChainDNS).Run()
 		}
 	}
 	return nil

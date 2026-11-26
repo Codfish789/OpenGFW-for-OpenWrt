@@ -308,3 +308,9 @@ msgstr "内存审计缓冲区暂无记录。"
 
 msgid "Protocol Hit Breakdown"
 msgstr "协议命中分布"
+
+msgid "Smart"
+msgstr "智能过滤"
+
+msgid "Strict"
+msgstr "严格防御"

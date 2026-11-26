@@ -120,10 +120,16 @@ func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName 
 		return target.Mark, target.ResetTCPOnReroute && meta.Proto == protocol.ProtoTCP, nil
 	}
 
+const maxDynamicEntries = 8192
+
 	if err := m.backend.AddDynamicEntry(target, key, isIPv6, target.TTL); err != nil {
 		return 0, false, err
 	}
 
+	m.pruneExpiredLocked(now)
+	if len(m.entries) >= maxDynamicEntries {
+		m.evictOldestLocked()
+	}
 	m.entries[compound] = pkgrouting.RouteEntry{
 		Target:      target.Name,
 		Key:         key,
@@ -132,7 +138,6 @@ func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName 
 		RuleName:    ruleName,
 		ExpiresAt:   now.Add(target.TTL),
 	}
-	m.pruneExpiredLocked(now)
 
 	return target.Mark, target.ResetTCPOnReroute && meta.Proto == protocol.ProtoTCP, nil
 }
@@ -226,5 +231,19 @@ func (m *Manager) pruneExpiredLocked(now time.Time) {
 		if now.After(e.ExpiresAt) {
 			delete(m.entries, k)
 		}
+	}
+}
+
+func (m *Manager) evictOldestLocked() {
+	var oldestKey string
+	var oldestExp time.Time
+	for k, e := range m.entries {
+		if oldestKey == "" || e.ExpiresAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = e.ExpiresAt
+		}
+	}
+	if oldestKey != "" {
+		delete(m.entries, oldestKey)
 	}
 }

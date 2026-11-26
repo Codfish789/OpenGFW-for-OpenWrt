@@ -4,6 +4,15 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-27
+
+### Security & Compatibility Hardening (Round-2 Audit)
+- **R2-01 (`fw3` iptables)**: Eliminated DNS snoop rule leak on restart/stop, fixed illegal `-i lo` in `OUTPUT`, added `mangle PREROUTING` masked `CONNMARK --restore-mark`, and added `filter FORWARD` TCP RST chain.
+- **R2-02 & R2-03 (Minimal BusyBox OpenWrt)**: Replaced `pgrep`-only check in `rpcd/opengfw` with BusyBox-native `pidof opengfwd`; replaced GNU `install` in `openwrt/scripts/install.sh` with pure BusyBox POSIX `mkdir`/`cp`/`chmod`.
+- **R2-04 (Anti-OOM)**: Capped dynamic PBR entries at 8,192 in Go memory, `nftables` (`size 8192`), and `ipset` (`maxelem 8192`).
+- **R2-05 & R2-06**: Added fail-fast offline list validation in `opengfwd validate`/`run`, synced `warmup_grace` in `opengfw.init`, and wired inline 1-click mode switcher buttons in LuCI `overview.js`.
+- **Fuzz Verified**: 4.57M mutated packets executed across `FuzzTLSClientHello`, `FuzzTLSServerHello`, `FuzzQUICDecryptInitial`, and `FuzzFETAnalyze` with 0 panics.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added

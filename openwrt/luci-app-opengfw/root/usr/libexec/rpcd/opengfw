@@ -8,7 +8,8 @@ PROG="/usr/bin/opengfwd"
 SOCK="/var/run/opengfw.sock"
 
 is_running() {
-	[ -S "$SOCK" ] && pgrep -f "opengfwd run" >/dev/null 2>&1
+	[ -S "$SOCK" ] || return 1
+	pidof opengfwd >/dev/null 2>&1 || pgrep -x opengfwd >/dev/null 2>&1
 }
 
 is_safe_token() {

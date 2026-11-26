@@ -152,6 +152,9 @@ func cmdValidate(args []string) error {
 	}
 	logger := newLogger(cfg.Audit)
 	hub := intel.NewHub(cfg.Intel, nil)
+	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
+		return fmt.Errorf("validate offline IP/domain lists: %w", err)
+	}
 	pol, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
 	if err != nil {
 		return err
@@ -189,6 +192,9 @@ func cmdRun(args []string) error {
 	}()
 
 	hub := intel.NewHub(cfg.Intel, pktIO.ProtectedDialContext)
+	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
+		return fmt.Errorf("load offline IP/domain lists: %w", err)
+	}
 	auditRec := audit.NewRingRecorder(cfg.Audit.RingSize)
 	pbr := routing.NewManager(cfg.Routing, logger, nil)
 	if cfg.Routing.Enabled {

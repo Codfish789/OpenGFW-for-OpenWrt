@@ -220,9 +220,10 @@ intel:
   dns_cache_max_entries: 8192
   dns_min_ttl: "2m"
   dns_max_ttl: "1h"
+  warmup_grace: "30s"
   enable_upstream_verify: $(bool_yaml "$upstream_verify")
   upstream_dns: "${upstream_dns}"
-  verify_timeout: "1200ms"
+  verify_timeout: "500ms"
   port_hop_window: "60s"
   port_hop_threshold: ${hop_thresh}
   port_hop_max_tracked: 4096
