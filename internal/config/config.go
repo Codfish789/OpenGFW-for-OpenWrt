@@ -32,7 +32,19 @@ type Config struct {
 	Intel     IntelConfig   `yaml:"intel" json:"intel"`
 	Routing   RoutingConfig `yaml:"routing" json:"routing"`
 	Audit     AuditConfig   `yaml:"audit" json:"audit"`
+	Notify    NotifyConfig  `yaml:"notify" json:"notify"`
 	API       APIConfig     `yaml:"api" json:"api"`
+}
+
+// NotifyConfig configures asynchronous bounded Webhook and Syslog SIEM alerting.
+type NotifyConfig struct {
+	Enabled       bool          `yaml:"enabled" json:"enabled"`
+	WebhookURL    string        `yaml:"webhook_url,omitempty" json:"webhook_url,omitempty"`
+	WebhookSecret string        `yaml:"webhook_secret,omitempty" json:"webhook_secret,omitempty"`
+	SyslogAddr    string        `yaml:"syslog_addr,omitempty" json:"syslog_addr,omitempty"`
+	Actions       []string      `yaml:"actions,omitempty" json:"actions,omitempty"` // default: ["block", "route"]
+	Cooldown      time.Duration `yaml:"cooldown" json:"cooldown"`
+	Timeout       time.Duration `yaml:"timeout" json:"timeout"`
 }
 
 // IOConfig controls Linux Netfilter NFQUEUE and firewall hook setup.
@@ -159,6 +171,12 @@ func Default() *Config {
 			LogLevel: "info",
 			JSONLogs: false,
 		},
+		Notify: NotifyConfig{
+			Enabled:  false,
+			Actions:  []string{"block", "route"},
+			Cooldown: 60 * time.Second,
+			Timeout:  3 * time.Second,
+		},
 		API: APIConfig{
 			Enabled:    true,
 			UnixSocket: "/var/run/opengfw.sock",
@@ -246,6 +264,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Audit.RingSize > 32768 {
 		return errors.New("audit.ring_size exceeds router memory safety cap (32768)")
+	}
+	if c.Notify.Enabled && c.Notify.WebhookURL != "" {
+		u := strings.ToLower(strings.TrimSpace(c.Notify.WebhookURL))
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("notify.webhook_url must use http:// or https:// scheme")
+		}
+	}
+	if c.Notify.Cooldown <= 0 {
+		c.Notify.Cooldown = 60 * time.Second
+	}
+	if c.Notify.Timeout <= 0 || c.Notify.Timeout > 15*time.Second {
+		c.Notify.Timeout = 3 * time.Second
 	}
 
 	// Validate multi-WAN policy routing targets for uniqueness and mark safety.

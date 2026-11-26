@@ -25,6 +25,21 @@ type BlockedEntry struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// GeoStats exposes loaded GeoIP/GeoSite and intelligence database telemetry.
+type GeoStats struct {
+	GeoIPLoaded        bool   `json:"geoip_loaded"`
+	GeoIPFile          string `json:"geoip_file,omitempty"`
+	GeoIPCodes         int    `json:"geoip_codes"`
+	GeoSiteLoaded      bool   `json:"geosite_loaded"`
+	GeoSiteFile        string `json:"geosite_file,omitempty"`
+	GeoSiteTags        int    `json:"geosite_tags"`
+	IPListsCount       int    `json:"ip_lists_count"`
+	DomainListsCount   int    `json:"domain_lists_count"`
+	AccelVendorsCount  int    `json:"accel_vendors_count"`
+	AccelCustomDomains int    `json:"accel_custom_domains"`
+	AccelCustomCIDRs   int    `json:"accel_custom_cidrs"`
+}
+
 // Hub provides thread-safe cross-layer network intelligence shared across
 // analyzers and workers (DNS snooping cache, SNI-IP consistency verifier,
 // UDP port-hopping detector, GeoIP/GeoSite databases, and dynamic IP blocklist).
@@ -96,4 +111,7 @@ type Hub interface {
 	// RecordHTTPSplitStream tracks paired streaming POST/GET requests from the same
 	// client to the same host within a short window to detect XHTTP/SplitHTTP tunnels.
 	RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, now time.Time) bool
+
+	// GeoStats returns observability metadata for loaded GeoIP/GeoSite/offline lists.
+	GeoStats() GeoStats
 }

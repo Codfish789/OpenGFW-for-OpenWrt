@@ -31,6 +31,11 @@ case "$1" in
   "blocklist": {},
   "clients": {},
   "doctor": {},
+  "timeseries": { "limit": 30 },
+  "geo_status": {},
+  "export_bundle": {},
+  "import_custom_rules": { "content": "" },
+  "rollback_custom_rules": {},
   "test_policy": { "src_ip": "", "dst_ip": "", "dst_port": 443, "proto": "tcp", "domain": "", "protocol": "" },
   "set_mode": { "mode": "smart" },
   "clear_audit": {},
@@ -99,6 +104,55 @@ EOF
 					"$PROG" ctl -s "$SOCK" doctor 2>/dev/null || echo '{"healthy":false,"checks":[]}'
 				else
 					echo '{"healthy":false,"checks":[{"name":"daemon","status":"error","detail":"opengfwd is not running"}]}'
+				fi
+				;;
+			timeseries)
+				read -r input
+				json_load "$input"
+				json_get_var limit limit 30
+				case "$limit" in *[!0-9]*|"") limit=30 ;; esac
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -limit "$limit" timeseries 2>/dev/null || echo '{"points":[]}'
+				else
+					echo '{"points":[]}'
+				fi
+				;;
+			geo_status)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" geo 2>/dev/null || echo '{"geoip_loaded":false,"geosite_loaded":false}'
+				else
+					echo '{"geoip_loaded":false,"geosite_loaded":false}'
+				fi
+				;;
+			export_bundle)
+				uci_raw="$(cat /etc/config/opengfw 2>/dev/null || true)"
+				rules_raw="$(cat /etc/opengfw/custom-rules.yaml 2>/dev/null || true)"
+				json_init
+				json_add_string "uci_config" "$uci_raw"
+				json_add_string "custom_rules" "$rules_raw"
+				json_dump
+				;;
+			import_custom_rules)
+				read -r input
+				json_load "$input"
+				json_get_var content content ""
+				mkdir -p /var/etc/opengfw /etc/opengfw
+				[ -f /etc/opengfw/custom-rules.yaml ] && cp -f /etc/opengfw/custom-rules.yaml /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
+				printf '%s\n' "$content" > /etc/opengfw/custom-rules.yaml
+				if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+					echo '{"status":"imported_and_reloaded"}'
+				else
+					[ -f /var/etc/opengfw/custom-rules.yaml.bak ] && cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+					echo '{"error":"validation failed; automatically rolled back to previous rules"}'
+				fi
+				;;
+			rollback_custom_rules)
+				if [ -f /var/etc/opengfw/custom-rules.yaml.bak ]; then
+					cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml
+					/etc/init.d/opengfw reload >/dev/null 2>&1 || true
+					echo '{"status":"rolled_back"}'
+				else
+					echo '{"error":"no backup snapshot available in RAM"}'
 				fi
 				;;
 			test_policy)

@@ -4,6 +4,7 @@ package analyzers_test
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"net"
 	"testing"
 
@@ -25,8 +26,12 @@ func TestFETResistsSmallChunkSplittingEvasion(t *testing.T) {
 		Intel: hub,
 	})
 
-	full := make([]byte, 96)
-	_, _ = rand.Read(full)
+	// Deterministic high-entropy ciphertext fixture (eliminates statistical CI flakes).
+	full := make([]byte, 0, 96)
+	for i := byte(0); i < 3; i++ {
+		h := sha256.Sum256([]byte{'s', 's', '-', '2', '0', '2', '2', i})
+		full = append(full, h[:]...)
+	}
 	full[0] = 0xAA // Non-TLS
 
 	var upd *protocol.PropUpdate

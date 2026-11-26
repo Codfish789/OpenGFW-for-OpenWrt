@@ -35,6 +35,16 @@ type RingRecorder struct {
 	count           int
 	protocolHits    map[string]uint64
 	routeTargetHits map[string]uint64
+
+	tsMu       sync.Mutex
+	tsRing     []pkgaudit.TimeSeriesPoint
+	tsHead     int
+	tsCount    int
+	lastPkts   uint64
+	lastAllow  uint64
+	lastBlock  uint64
+	lastRoute  uint64
+	lastAudit  uint64
 }
 
 // NewRingRecorder allocates a bounded audit recorder of the given capacity.
@@ -47,6 +57,7 @@ func NewRingRecorder(capacity int) *RingRecorder {
 		buf:             make([]pkgaudit.Event, capacity),
 		protocolHits:    make(map[string]uint64),
 		routeTargetHits: make(map[string]uint64),
+		tsRing:          make([]pkgaudit.TimeSeriesPoint, 60),
 	}
 }
 
@@ -179,4 +190,64 @@ func (r *RingRecorder) Clear() {
 	r.count = 0
 	clear(r.buf)
 	r.mu.Unlock()
+}
+
+// SampleNow records a delta bucket from lock-free atomic counters into the 60-slot
+// in-memory time-series ring buffer (zero hot-path contention on IncPacket).
+func (r *RingRecorder) SampleNow() {
+	pkts := r.packetsTotal.Load()
+	allow := r.allowedTotal.Load()
+	blk := r.blockedTotal.Load() + r.droppedTotal.Load()
+	route := r.routedTotal.Load()
+	aud := r.auditOnlyTotal.Load()
+
+	r.tsMu.Lock()
+	defer r.tsMu.Unlock()
+
+	pt := pkgaudit.TimeSeriesPoint{
+		Timestamp: time.Now(),
+		Packets:   safeDelta(pkts, r.lastPkts),
+		Allowed:   safeDelta(allow, r.lastAllow),
+		Blocked:   safeDelta(blk, r.lastBlock),
+		Routed:    safeDelta(route, r.lastRoute),
+		AuditOnly: safeDelta(aud, r.lastAudit),
+	}
+	r.lastPkts = pkts
+	r.lastAllow = allow
+	r.lastBlock = blk
+	r.lastRoute = route
+	r.lastAudit = aud
+
+	r.tsRing[r.tsHead] = pt
+	r.tsHead = (r.tsHead + 1) % len(r.tsRing)
+	if r.tsCount < len(r.tsRing) {
+		r.tsCount++
+	}
+}
+
+// TimeSeries returns chronological telemetry buckets (oldest -> newest) for LuCI trend graphs.
+func (r *RingRecorder) TimeSeries(limit int) []pkgaudit.TimeSeriesPoint {
+	r.tsMu.Lock()
+	defer r.tsMu.Unlock()
+
+	if r.tsCount == 0 {
+		return []pkgaudit.TimeSeriesPoint{}
+	}
+	n := r.tsCount
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := make([]pkgaudit.TimeSeriesPoint, 0, n)
+	start := (r.tsHead - n + len(r.tsRing)) % len(r.tsRing)
+	for i := 0; i < n; i++ {
+		out = append(out, r.tsRing[(start+i)%len(r.tsRing)])
+	}
+	return out
+}
+
+func safeDelta(cur, prev uint64) uint64 {
+	if cur >= prev {
+		return cur - prev
+	}
+	return 0
 }

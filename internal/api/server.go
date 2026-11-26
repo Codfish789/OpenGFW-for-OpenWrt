@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/sysinfo"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
@@ -33,6 +34,7 @@ type Controller struct {
 	Audit      pkgaudit.Recorder
 	Intel      pkgintel.Hub
 	Router     pkgrouting.PolicyRouter
+	Notifier   *notify.Dispatcher
 	ReloadFunc func() error
 }
 
@@ -75,6 +77,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/v1/clients", s.handleClients)
 	mux.HandleFunc("/api/v1/doctor", s.handleDoctor)
 	mux.HandleFunc("/api/v1/test", s.handlePolicyTest)
+	mux.HandleFunc("/api/v1/timeseries", s.handleTimeSeries)
+	mux.HandleFunc("/api/v1/geo", s.handleGeoStats)
 
 	return s.authMiddleware(mux)
 }
@@ -170,10 +174,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	var dnsCacheSize int
 	var inWarmup bool
 	var blockedCount int
+	var geoStats pkgintel.GeoStats
 	if s.ctrl.Intel != nil {
 		dnsCacheSize = s.ctrl.Intel.DNSCacheSize()
 		inWarmup = s.ctrl.Intel.InWarmup()
 		blockedCount = len(s.ctrl.Intel.ListBlockedIPs())
+		geoStats = s.ctrl.Intel.GeoStats()
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -188,6 +194,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"active_routes_count": activeCount,
 		"dns_cache_entries":   dnsCacheSize,
 		"blocked_ips_count":   blockedCount,
+		"geo":                 geoStats,
+		"notify":              s.ctrl.Notifier.Stats(),
 		"in_warmup":           inWarmup,
 		"heap_alloc_bytes":    ms.HeapAlloc,
 		"sys_bytes":           ms.Sys,
@@ -521,6 +529,33 @@ func (s *Server) handleDoctor(w http.ResponseWriter, _ *http.Request) {
 		RoutingEnabled: routingEnabled,
 	})
 	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleTimeSeries(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 60 {
+		limit = 30
+	}
+	var pts []pkgaudit.TimeSeriesPoint
+	if s.ctrl.Audit != nil {
+		pts = s.ctrl.Audit.TimeSeries(limit)
+		if len(pts) == 0 {
+			s.ctrl.Audit.SampleNow()
+			pts = s.ctrl.Audit.TimeSeries(limit)
+		}
+	}
+	if pts == nil {
+		pts = []pkgaudit.TimeSeriesPoint{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"points": pts})
+}
+
+func (s *Server) handleGeoStats(w http.ResponseWriter, _ *http.Request) {
+	var st pkgintel.GeoStats
+	if s.ctrl.Intel != nil {
+		st = s.ctrl.Intel.GeoStats()
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 // handlePolicyTest performs a zero-side-effect dry-run evaluation against the active

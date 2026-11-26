@@ -32,6 +32,13 @@ var callDoctor = rpc.declare({
 	expect: {}
 });
 
+var callTimeSeries = rpc.declare({
+	object: 'opengfw',
+	method: 'timeseries',
+	params: ['limit'],
+	expect: { points: [] }
+});
+
 var SHIELDS = [
 	['game_accel',   'Game Accelerators (Anti-FP)', 'UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)', false, true],
 	['reality',      'VLESS + REALITY',             'DNS-SNI-IP consistency + TLS 1.3 SessionID entropy', true, false],
@@ -174,23 +181,73 @@ function renderDoctorBox(rep) {
 	].concat(rows));
 }
 
+function renderTrendSVG(points) {
+	var pts = Array.isArray(points) ? points : [];
+	if (pts.length === 0) {
+		return E('div', { 'style': 'margin-top:10px; font-size:12px; color:#777;' }, _('Collecting live traffic telemetry...'));
+	}
+	var w = 520, h = 92, pad = 6;
+	var maxPkt = 1, maxEnf = 1;
+	pts.forEach(function(p) {
+		if ((p.packets || 0) > maxPkt) maxPkt = p.packets;
+		var enf = (p.blocked || 0) + (p.routed || 0);
+		if (enf > maxEnf) maxEnf = enf;
+	});
+	var step = pts.length > 1 ? (w - pad * 2) / (pts.length - 1) : 0;
+	var pktCoords = [];
+	var enfBars = [];
+	pts.forEach(function(p, idx) {
+		var x = pad + idx * step;
+		var yP = h - pad - ((p.packets || 0) / maxPkt) * (h - pad * 2);
+		pktCoords.push(x.toFixed(1) + ',' + yP.toFixed(1));
+		var enf = (p.blocked || 0) + (p.routed || 0);
+		if (enf > 0) {
+			var bh = Math.max(3, (enf / maxEnf) * (h - pad * 2) * 0.7);
+			enfBars.push('<rect x="' + (x - 3).toFixed(1) + '" y="' + (h - pad - bh).toFixed(1) + '" width="6" height="' + bh.toFixed(1) + '" fill="#d32f2f" opacity="0.65"><title>Blocked:' + (p.blocked || 0) + ' Routed:' + (p.routed || 0) + '</title></rect>');
+		}
+	});
+	var svg = '<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;max-width:680px;height:96px;background:#fafbfc;border:1px solid #e1e4e8;border-radius:6px;">' +
+		enfBars.join('') +
+		'<polyline fill="none" stroke="#1976d2" stroke-width="2" points="' + pktCoords.join(' ') + '"/>' +
+		'</svg>';
+	var wrap = E('div', { 'style': 'margin-top:10px;' }, [
+		E('div', { 'style': 'font-size:12px; color:#555; margin-bottom:4px;' }, [
+			E('strong', {}, _('Live Traffic & Enforcement Trend (10s buckets)')),
+			E('span', { 'style': 'margin-left:10px; color:#1976d2;' }, '— ' + _('Packets')),
+			E('span', { 'style': 'margin-left:8px; color:#d32f2f;' }, '■ ' + _('Blocked / WAN Routed'))
+		])
+	]);
+	var holder = document.createElement('div');
+	holder.innerHTML = svg;
+	wrap.appendChild(holder.firstChild);
+	return wrap;
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
 			callStatus(),
-			uci.load('opengfw')
+			uci.load('opengfw'),
+			callTimeSeries(30).catch(function() { return []; })
 		]);
 	},
 
 	render: function(data) {
-		var statusBox = E('div', { 'id': 'opengfw-status-box' }, renderStatusCard(data[0]));
+		var statusBox = E('div', { 'id': 'opengfw-status-box' }, [
+			renderStatusCard(data[0]),
+			E('div', { 'class': 'cbi-section', 'style': 'padding:8px 16px;' }, renderTrendSVG(data[2]))
+		]);
 
 		poll.add(function() {
-			return callStatus().then(function(st) {
+			return Promise.all([
+				callStatus(),
+				callTimeSeries(30).catch(function() { return []; })
+			]).then(function(res) {
 				var el = document.getElementById('opengfw-status-box');
 				if (el) {
 					el.innerHTML = '';
-					el.appendChild(renderStatusCard(st));
+					el.appendChild(renderStatusCard(res[0]));
+					el.appendChild(E('div', { 'class': 'cbi-section', 'style': 'padding:8px 16px;' }, renderTrendSVG(res[1])));
 				}
 			});
 		}, 5);

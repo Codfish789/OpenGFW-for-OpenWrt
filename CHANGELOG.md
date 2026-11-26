@@ -4,6 +4,14 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-11-27
+
+### Added & Improved — Enterprise Control UI, Observability & Alerting
+- **Zero-CDN Native SVG Traffic & Enforcement Trend Charts** (`pkg/audit`, `internal/audit/ringbuffer.go`, `/api/v1/timeseries`, LuCI `overview.js`): Added a 60-slot 10-second in-memory delta sampler (zero hot-path lock contention, zero flash wear) rendered as a native inline SVG polyline + enforcement bar chart directly inside LuCI Overview.
+- **GeoIP / GeoSite & Intelligence Status Manager** (`pkg/intel`, `internal/intel/hub.go`, `/api/v1/geo`, LuCI `rules.js`): Exposes loaded GeoIP codes, GeoSite tags, offline list counts, and built-in/custom game accelerator counts with 1-click database hot-reload.
+- **Config Backup / Export / Validate-Before-Import / Automatic Rollback** (`rpcd/opengfw`, `acl.d`, LuCI `rules.js`): Export full UCI + custom YAML backup JSON bundles, validate custom YAML before activating with automatic RAM-snapshot rollback on syntax/rule errors, plus 1-click manual rollback.
+- **Asynchronous Bounded Webhook & Syslog SIEM Alerting** (`internal/notify/notifier.go`, `internal/config/config.go`, `internal/engine/worker.go`, UCI & LuCI `rules.js`): Non-blocking 64-event bounded queue, per-flow cooldown deduplication, NFQUEUE-bypassed `ProtectedDialContext`, HMAC-SHA256 `X-OpenGFW-Signature` webhook JSON delivery, and RFC 3164 UDP Syslog output.
+
 ## [0.7.0] - 2026-11-27
 
 ### Added & Improved — Precision/FPR Corpus Harness & Deep Protocol Correlation

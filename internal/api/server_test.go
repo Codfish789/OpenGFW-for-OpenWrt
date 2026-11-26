@@ -176,4 +176,23 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"rule_name":"r1"`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"action":"block"`)) {
 		t.Fatalf("expected dry-run simulator match on rule r1, got code=%d body=%s", w.Code, w.Body.String())
 	}
+
+	// 10. TimeSeries & GeoStats endpoints (v0.8.0).
+	rec.IncPacket()
+	rec.SampleNow()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/timeseries?limit=10", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"points"`)) {
+		t.Fatalf("expected 200 timeseries points, got code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/geo", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"accel_vendors_count"`)) {
+		t.Fatalf("expected 200 geo stats, got code=%d body=%s", w.Code, w.Body.String())
+	}
 }

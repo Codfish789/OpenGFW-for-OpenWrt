@@ -6,7 +6,7 @@ LUCI_TITLE:=LuCI support for OpenGFW-for-OpenWrt
 LUCI_DEPENDS:=+luci-base +opengfw
 LUCI_PKGARCH:=all
 
-PKG_VERSION:=0.7.0
+PKG_VERSION:=0.8.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-or-later
 PKG_MAINTAINER:=Codfish789 <codfish@codfish.top>

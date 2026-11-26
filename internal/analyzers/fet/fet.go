@@ -217,7 +217,7 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 		}
 		s.buf = append(s.buf, data[:rem]...)
 	}
-	if len(s.buf) < 32 {
+	if len(s.buf) < 64 {
 		if len(s.buf) >= 5 && isKnownTCPProtocol(s.buf) {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,

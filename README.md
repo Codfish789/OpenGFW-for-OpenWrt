@@ -38,7 +38,7 @@
 支持官方 **OpenWrt（23.05 / 24.10 / 25.12+）** 及主流第三方发行版（**iStoreOS、ImmortalWrt、LEDE**），纯静态零 CGO 编译（`CGO_ENABLED=0`），覆盖 `amd64 / arm64 / armv7 / mipsle / mips`：
 * **双防火墙后端自动识别**：原生适配 `firewall4 (nftables)` 与传统 `firewall3 (iptables + ipset)`，绝不篡改系统 `/usr/sbin/iptables`；启动自动安全加载 Netfilter 内核模块并提供只读 **运行环境自检（Doctor）**。
 * **双包管理器与 iStoreOS 桌面集成**：同时适配新版 `apk` 与传统 `opkg`（`.ipk`），内置 `/usr/share/istore/apps/opengfw.json` 原生应用中心入口。
-* **现代 LuCI WebUI 与运维工具箱**：纯 JavaScript + `rpcd`/`ubus` 架构（零额外暴露端口、原生鉴权），支持 **LAN 在线客户端自动发现（DHCP/ARP 下拉选设备）**、**策略规则 Dry-Run 在线模拟器**、**时段/星期调度（`time_between` / `weekday_in`）**、**1 键动态拉黑 IP** 及内置零 `curl/jq` 依赖的 `opengfwd ctl`。
+* **现代 LuCI WebUI 与企业级运维工具箱**：纯 JavaScript + `rpcd`/`ubus` 架构（零额外暴露端口、原生鉴权），提供 **纯原生零 CDN SVG 实时流量与拦截趋势图**、**GeoIP/GeoSite 情报库状态与热重载面板**、**配置备份导出 & 校验后导入自动回滚**、**LAN 在线客户端自动发现（DHCP/ARP）**、**策略规则 Dry-Run 在线模拟器**、**时段/星期调度（`time_between`/`weekday_in`）**、**1 键动态拉黑 IP**、**异步有界 Webhook（HMAC-SHA256）/ Syslog SIEM 告警推送**，以及零 `curl/jq` 依赖的 `opengfwd ctl`。
 * **多 WAN 热插拔联动**：`/etc/hotplug.d/iface/99-opengfw` 在 WAN 拨号/DHCP 续租/切换时自动同步路由表。
 
 ### 4. 企业级高鲁棒设计
@@ -99,8 +99,8 @@ make cross-all
 2. 或直接上传对应架构的发布包至路由器 `/tmp` 并运行通用安装脚本（自动识别发行版、`apk`/`opkg`、`fw4`/`fw3`）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.5.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.5.0-linux-arm64
+tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 ```
 

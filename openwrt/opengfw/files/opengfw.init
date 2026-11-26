@@ -238,6 +238,7 @@ generate_runtime_configs() {
 	local mode hook_mode fw_backend dns_snoop rst qnum qsize ring_size log_level
 	local upstream_verify upstream_dns hop_thresh bypass_ports geoip_file geosite_file
 	local accel_domains accel_cidrs routing_enabled loose_rp custom_rules
+	local notify_enabled webhook_url webhook_secret syslog_addr
 
 	mkdir -p "$RUN_DIR"
 
@@ -261,11 +262,18 @@ generate_runtime_configs() {
 	config_get accel_cidrs main accelerator_cidrs ""
 	config_get_bool routing_enabled main routing_enabled 1
 	config_get_bool loose_rp main loose_rp_filter 1
+	config_get_bool notify_enabled main notify_enabled 0
+	config_get webhook_url main webhook_url ""
+	config_get webhook_secret main webhook_secret ""
+	config_get syslog_addr main syslog_addr ""
 	config_get custom_rules main custom_rules_file "/etc/opengfw/custom-rules.yaml"
 
 	bypass_ports="$(sanitize_val "$bypass_ports")"
 	geoip_file="$(sanitize_val "$geoip_file")"
 	geosite_file="$(sanitize_val "$geosite_file")"
+	webhook_url="$(sanitize_val "$webhook_url")"
+	webhook_secret="$(sanitize_val "$webhook_secret")"
+	syslog_addr="$(sanitize_val "$syslog_addr")"
 
 	cat > "$CFG_FILE" <<EOF
 # Auto-generated in RAM by /etc/init.d/opengfw (zero flash wear)
@@ -322,6 +330,16 @@ audit:
   ring_size: ${ring_size}
   log_level: "${log_level}"
   json_logs: false
+notify:
+  enabled: $(bool_yaml "$notify_enabled")
+  webhook_url: "${webhook_url}"
+  webhook_secret: "${webhook_secret}"
+  syslog_addr: "${syslog_addr}"
+  actions:
+    - "block"
+    - "route"
+  cooldown: "60s"
+  timeout: "3s"
 api:
   enabled: true
   unix_socket: "/var/run/opengfw.sock"

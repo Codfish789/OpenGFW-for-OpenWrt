@@ -110,7 +110,9 @@ type Hub struct {
 	ipLists     map[string]*IPSet
 	domainLists map[string]*DomainTrie
 	geoIP       *GeoIPDB
+	geoIPPath   string
 	geoSite     *GeoSiteDB
+	geoSitePath string
 	accel       *gameAccelClassifier
 
 	blockMu sync.RWMutex
@@ -215,9 +217,43 @@ func (h *Hub) ReloadGeoData(geoIPPath, geoSitePath string) error {
 	}
 	h.listMu.Lock()
 	h.geoIP = nextGeoIP
+	h.geoIPPath = strings.TrimSpace(geoIPPath)
 	h.geoSite = nextGeoSite
+	h.geoSitePath = strings.TrimSpace(geoSitePath)
 	h.listMu.Unlock()
 	return nil
+}
+
+// ReloadAccelerators updates custom game accelerator domains/CIDRs atomically on hot-reload.
+func (h *Hub) ReloadAccelerators(extraDomains, extraCIDRs []string) {
+	next := newGameAccelClassifier(extraDomains, extraCIDRs)
+	h.listMu.Lock()
+	h.accel = next
+	h.cfg.AcceleratorDomains = append([]string(nil), extraDomains...)
+	h.cfg.AcceleratorCIDRs = append([]string(nil), extraCIDRs...)
+	h.listMu.Unlock()
+}
+
+// GeoStats returns current loaded GeoIP/GeoSite/offline list counts for LuCI & API observability.
+func (h *Hub) GeoStats() pkgintel.GeoStats {
+	h.listMu.RLock()
+	defer h.listMu.RUnlock()
+	st := pkgintel.GeoStats{
+		GeoIPLoaded:        h.geoIP != nil,
+		GeoIPFile:          h.geoIPPath,
+		GeoIPCodes:         h.geoIP.CodesCount(),
+		GeoSiteLoaded:      h.geoSite != nil,
+		GeoSiteFile:        h.geoSitePath,
+		GeoSiteTags:        h.geoSite.TagsCount(),
+		IPListsCount:       len(h.ipLists),
+		DomainListsCount:   len(h.domainLists),
+		AccelCustomDomains: len(h.cfg.AcceleratorDomains),
+		AccelCustomCIDRs:   len(h.cfg.AcceleratorCIDRs),
+	}
+	if h.accel != nil {
+		st.AccelVendorsCount = len(h.accel.vendors)
+	}
+	return st
 }
 
 // SetGeoIP replaces the in-memory GeoIP database (useful for tests and custom loaders).

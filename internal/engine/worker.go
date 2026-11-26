@@ -33,6 +33,7 @@ type workerOptions struct {
 	intel      pkgintel.Hub
 	router     pkgrouting.PolicyRouter
 	audit      pkgaudit.Recorder
+	notifier   EventSink
 	logger     *slog.Logger
 	nextStream func() int64
 }
@@ -46,10 +47,11 @@ type worker struct {
 	ch     chan *workerPacket
 	logger *slog.Logger
 
-	policy atomic.Pointer[policyHolder]
-	intel  pkgintel.Hub
-	router pkgrouting.PolicyRouter
-	audit  pkgaudit.Recorder
+	policy   atomic.Pointer[policyHolder]
+	intel    pkgintel.Hub
+	router   pkgrouting.PolicyRouter
+	audit    pkgaudit.Recorder
+	notifier EventSink
 
 	tcpFactory   *tcpStreamFactory
 	tcpAssembler *reassembly.Assembler
@@ -76,13 +78,14 @@ func newWorker(opts workerOptions) *worker {
 	}
 
 	w := &worker{
-		id:     opts.id,
-		ch:     make(chan *workerPacket, qSize),
-		logger: opts.logger,
-		intel:  opts.intel,
-		router: opts.router,
-		audit:  opts.audit,
-		serBuf: gopacket.NewSerializeBuffer(),
+		id:       opts.id,
+		ch:       make(chan *workerPacket, qSize),
+		logger:   opts.logger,
+		intel:    opts.intel,
+		router:   opts.router,
+		audit:    opts.audit,
+		notifier: opts.notifier,
+		serBuf:   gopacket.NewSerializeBuffer(),
 	}
 	w.policy.Store(&policyHolder{engine: opts.policy})
 
@@ -307,8 +310,8 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 	enforced := mode != protocol.ModeAudit
 
 	if dec.Log || dec.Action != protocol.ActionAllow {
-		if w.audit != nil && (dec.Log || dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute || dec.Action == protocol.ActionModify) {
-			w.audit.Record(pkgaudit.Event{
+		if dec.Log || dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute || dec.Action == protocol.ActionModify {
+			ev := pkgaudit.Event{
 				Timestamp:        time.Now(),
 				Transport:        meta.Proto.String(),
 				SrcIP:            meta.SrcIP.String(),
@@ -322,7 +325,13 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 				RouteTarget:      dec.RouteTarget,
 				Detail:           dec.Detail,
 				Mode:             mode,
-			})
+			}
+			if w.audit != nil {
+				w.audit.Record(ev)
+			}
+			if w.notifier != nil {
+				w.notifier.Emit(ev)
+			}
 		}
 	}
 

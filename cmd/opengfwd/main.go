@@ -29,6 +29,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/engine"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/modifiers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/routing"
 	pkgmod "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
@@ -37,7 +38,7 @@ import (
 )
 
 var (
-	Version   = "0.7.0"
+	Version   = "0.8.0"
 	GitCommit = "dev"
 	BuildDate = "unknown"
 )
@@ -82,7 +83,7 @@ func usage() {
 Usage:
   opengfwd run      -c <config.yaml> [-r <rules.yaml>]
   opengfwd validate -c <config.yaml> [-r <rules.yaml>]
-  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
+  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
   opengfwd version
 `, Version)
 }
@@ -202,6 +203,8 @@ func cmdRun(args []string) error {
 		return fmt.Errorf("load geoip/geosite databases: %w", err)
 	}
 	auditRec := audit.NewRingRecorder(cfg.Audit.RingSize)
+	notifier := notify.NewDispatcher(cfg.Notify, pktIO.ProtectedDialContext, logger)
+	defer notifier.Close()
 	pbr := routing.NewManager(cfg.Routing, logger, nil)
 	if cfg.Routing.Enabled {
 		if err := pbr.ApplyTargets(cfg.Routing.Targets); err != nil {
@@ -227,6 +230,7 @@ func cmdRun(args []string) error {
 		Intel:      hub,
 		Router:     pbr,
 		Audit:      auditRec,
+		Notifier:   notifier,
 		Logger:     logger,
 	})
 	if err != nil {
@@ -244,6 +248,7 @@ func cmdRun(args []string) error {
 		if err := hub.ReloadGeoData(newCfg.Intel.GeoIPFile, newCfg.Intel.GeoSiteFile); err != nil {
 			return fmt.Errorf("reload geoip/geosite databases: %w", err)
 		}
+		hub.ReloadAccelerators(newCfg.Intel.AcceleratorDomains, newCfg.Intel.AcceleratorCIDRs)
 		if newCfg.Routing.Enabled {
 			if err := pbr.ApplyTargets(newCfg.Routing.Targets); err != nil {
 				return err
@@ -272,6 +277,7 @@ func cmdRun(args []string) error {
 		Audit:      auditRec,
 		Intel:      hub,
 		Router:     pbr,
+		Notifier:   notifier,
 		ReloadFunc: reloadFn,
 	}, logger)
 	if err := apiSrv.Start(); err != nil {
@@ -285,6 +291,21 @@ func cmdRun(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Sample 10-second telemetry deltas into in-memory ring buffer for LuCI trend graphs (zero flash wear).
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		auditRec.SampleNow()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				auditRec.SampleNow()
+			}
+		}
+	}()
 
 	watchReloadSignal(ctx, func() {
 		if err := reloadFn(); err != nil {
@@ -340,6 +361,10 @@ func cmdCtl(args []string) error {
 		endpoint = "/api/v1/status"
 	case "metrics":
 		endpoint = "/api/v1/metrics"
+	case "timeseries":
+		endpoint = fmt.Sprintf("/api/v1/timeseries?limit=%d", *limit)
+	case "geo":
+		endpoint = "/api/v1/geo"
 	case "doctor":
 		endpoint = "/api/v1/doctor"
 	case "clients":

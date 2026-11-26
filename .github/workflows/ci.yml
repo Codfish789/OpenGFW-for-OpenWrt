@@ -34,6 +34,9 @@ jobs:
       - name: Run unit and race tests
         run: go test -race -count=1 -coverprofile=coverage.out ./...
 
+      - name: Enforce Corpus Precision & FPR Gate (<0.1% FPR, >=95% TPR)
+        run: go test -v -count=1 -run=^TestCorpusPrecisionAndFPR$ ./internal/analyzers
+
       - name: Run quick fuzz smoke checks
         run: |
           go test -run=^$ -fuzz=^FuzzTLSClientHello$ -fuzztime=2s ./internal/analyzers

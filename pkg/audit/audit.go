@@ -49,12 +49,25 @@ type Stats struct {
 	RouteTargetHits map[string]uint64 `json:"route_target_hits"`
 }
 
+// TimeSeriesPoint captures a single bounded-memory telemetry delta bucket
+// for native LuCI traffic and enforcement trend graphs (zero flash wear).
+type TimeSeriesPoint struct {
+	Timestamp time.Time `json:"timestamp"`
+	Packets   uint64    `json:"packets"`
+	Allowed   uint64    `json:"allowed"`
+	Blocked   uint64    `json:"blocked"`
+	Routed    uint64    `json:"routed"`
+	AuditOnly uint64    `json:"audit_only"`
+}
+
 // Recorder stores audit events in an in-memory ring buffer (zero flash wear)
-// and tracks real-time runtime statistics.
+// and tracks real-time runtime statistics and trend buckets.
 type Recorder interface {
 	Record(event Event)
 	Recent(limit int, filter Filter) []Event
 	Stats() Stats
+	TimeSeries(limit int) []TimeSeriesPoint
+	SampleNow()
 	IncPacket()
 	IncStream()
 	IncDisposition(action protocol.Action, detectedProto, routeTarget string, enforced bool)

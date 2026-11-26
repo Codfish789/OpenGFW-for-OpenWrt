@@ -2,7 +2,7 @@
   "id": "opengfw",
   "name": "OpenGFW-for-OpenWrt",
   "title": "OpenGFW 防火墙",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "企业级深度包检测（DPI）与多 WAN 策略路由防火墙，支持 VLESS+REALITY / Hysteria 2 增强检测与零重连分流",
   "author": "Codfish789",
   "homepage": "https://github.com/Codfish789/OpenGFW-for-OpenWrt",

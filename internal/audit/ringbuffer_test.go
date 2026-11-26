@@ -53,3 +53,29 @@ func TestRingRecorderBoundedWraparoundAndFilters(t *testing.T) {
 		t.Fatalf("expected empty ring after Clear")
 	}
 }
+
+func TestTimeSeriesRingSamplingAndWraparound(t *testing.T) {
+	rec := NewRingRecorder(16)
+	if len(rec.TimeSeries(10)) != 0 {
+		t.Fatalf("expected empty timeseries initially")
+	}
+	for i := 1; i <= 65; i++ {
+		rec.IncPacket()
+		rec.IncPacket()
+		rec.IncDisposition(protocol.ActionBlock, "reality", "", true)
+		rec.IncDisposition(protocol.ActionRoute, "wireguard", "wan2", true)
+		rec.SampleNow()
+	}
+	all := rec.TimeSeries(60)
+	if len(all) != 60 {
+		t.Fatalf("expected bounded 60 timeseries points after wraparound, got %d", len(all))
+	}
+	last := all[len(all)-1]
+	if last.Packets != 2 || last.Blocked != 1 || last.Routed != 1 {
+		t.Fatalf("unexpected delta bucket: %+v", last)
+	}
+	sub := rec.TimeSeries(5)
+	if len(sub) != 5 {
+		t.Fatalf("expected 5 points with limit=5, got %d", len(sub))
+	}
+}

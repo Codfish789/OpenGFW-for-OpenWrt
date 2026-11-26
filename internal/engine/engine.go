@@ -21,6 +21,11 @@ import (
 	"github.com/google/gopacket/layers"
 )
 
+// EventSink receives high-priority audit events asynchronously (e.g., Webhook/Syslog alerts).
+type EventSink interface {
+	Emit(ev pkgaudit.Event)
+}
+
 // Options wires decoupled subsystems into the DPI engine via dependency injection.
 type Options struct {
 	WorkersCfg config.WorkersConfig
@@ -29,6 +34,7 @@ type Options struct {
 	Intel      pkgintel.Hub
 	Router     pkgrouting.PolicyRouter
 	Audit      pkgaudit.Recorder
+	Notifier   EventSink
 	Logger     *slog.Logger
 }
 
@@ -78,6 +84,7 @@ func New(opts Options) (*Engine, error) {
 			intel:      opts.Intel,
 			router:     opts.Router,
 			audit:      opts.Audit,
+			notifier:   opts.Notifier,
 			logger:     logger,
 			nextStream: func() int64 { return e.streamSeq.Add(1) },
 		})

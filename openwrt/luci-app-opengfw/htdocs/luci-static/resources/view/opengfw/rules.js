@@ -21,18 +21,52 @@ var callTestPolicy = rpc.declare({
 	expect: {}
 });
 
+var callGeoStatus = rpc.declare({
+	object: 'opengfw',
+	method: 'geo_status',
+	expect: {}
+});
+
+var callExportBundle = rpc.declare({
+	object: 'opengfw',
+	method: 'export_bundle',
+	expect: {}
+});
+
+var callImportCustomRules = rpc.declare({
+	object: 'opengfw',
+	method: 'import_custom_rules',
+	params: ['content'],
+	expect: {}
+});
+
+var callRollbackCustomRules = rpc.declare({
+	object: 'opengfw',
+	method: 'rollback_custom_rules',
+	expect: {}
+});
+
+var callServiceAction = rpc.declare({
+	object: 'opengfw',
+	method: 'service_action',
+	params: ['cmd'],
+	expect: {}
+});
+
 return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('opengfw'),
 			fs.read(CUSTOM_RULES_PATH).catch(function() { return ''; }),
-			callClients().catch(function() { return []; })
+			callClients().catch(function() { return []; }),
+			callGeoStatus().catch(function() { return {}; })
 		]);
 	},
 
 	render: function(data) {
 		var customYaml = data[1] || '';
 		var clients = Array.isArray(data[2]) ? data[2] : [];
+		var geoStats = data[3] || {};
 		var wanTargets = [];
 		uci.sections('opengfw', 'wan_target', function(s) {
 			wanTargets.push(s.name || s['.name']);
@@ -87,6 +121,23 @@ return view.extend({
 		o = g.option(form.Value, 'accelerator_cidrs', _('Custom Game Accelerator CIDRs (Anti-FP)'),
 			_('Comma-separated IP/CIDR blocks for custom game accelerator relay servers.'));
 		o.placeholder = '203.0.113.0/24, 198.51.100.10/32';
+
+		// Async Webhook & Syslog Alerting (SIEM)
+		o = g.option(form.Flag, 'notify_enabled', _('Enable Async Webhook / Syslog Alerts'),
+			_('Asynchronously forwards block/route alerts over a bounded non-blocking queue (never stalls packet forwarding).'));
+		o.default = '0';
+
+		o = g.option(form.Value, 'webhook_url', _('Webhook URL (HTTP/HTTPS JSON)'));
+		o.depends('notify_enabled', '1');
+		o.placeholder = 'https://hooks.example.com/opengfw';
+
+		o = g.option(form.Value, 'webhook_secret', _('Webhook HMAC-SHA256 Secret (Optional)'));
+		o.depends('notify_enabled', '1');
+		o.password = true;
+
+		o = g.option(form.Value, 'syslog_addr', _('Remote Syslog SIEM Server (UDP host:514)'));
+		o.depends('notify_enabled', '1');
+		o.placeholder = '192.168.1.20:514';
 
 		// Per-device policies with auto-discovered LAN client dropdown + schedule
 		var dev = m.section(form.GridSection, 'device_policy', _('LAN Device / Subnet Policies'));
@@ -208,7 +259,42 @@ return view.extend({
 			simResult
 		]);
 
-		// Custom YAML section
+		// GeoIP / GeoSite & Intelligence Database Status Card
+		var geoBox = E('div', { 'class': 'cbi-section', 'style': 'padding:12px 16px;' }, [
+			E('div', { 'style': 'display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;' }, [
+				E('h3', { 'style': 'margin:0;' }, _('GeoIP / GeoSite & Intelligence Databases')),
+				E('div', { 'style': 'display:flex; gap:6px; flex-wrap:wrap;' }, [
+					E('button', {
+						'class': 'cbi-button cbi-button-apply',
+						'click': function() {
+							return callServiceAction('reload').then(function() {
+								ui.addNotification(null, E('p', _('Databases and rules hot-reloaded.')));
+							});
+						}
+					}, _('Hot Reload Databases')),
+					E('button', {
+						'class': 'cbi-button cbi-button-neutral',
+						'click': function() {
+							return callExportBundle().then(function(bundle) {
+								var blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+								var a = document.createElement('a');
+								a.href = URL.createObjectURL(blob);
+								a.download = 'opengfw-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+								a.click();
+							});
+						}
+					}, _('Export Config Backup'))
+				])
+			]),
+			E('div', { 'style': 'margin-top:8px; font-size:13px; color:#444; display:flex; gap:16px; flex-wrap:wrap;' }, [
+				E('span', {}, 'GeoIP: ' + (geoStats.geoip_loaded ? (geoStats.geoip_codes + ' codes') : _('Not loaded'))),
+				E('span', {}, 'GeoSite: ' + (geoStats.geosite_loaded ? (geoStats.geosite_tags + ' tags') : _('Not loaded'))),
+				E('span', {}, _('Offline Lists') + ': ' + (geoStats.ip_lists_count || 0) + ' IP / ' + (geoStats.domain_lists_count || 0) + ' Domain'),
+				E('span', {}, _('Game Accelerators') + ': ' + (geoStats.accel_vendors_count || 14) + ' built-in + ' + ((geoStats.accel_custom_domains || 0) + (geoStats.accel_custom_cidrs || 0)) + ' custom')
+			])
+		]);
+
+		// Custom YAML section with Validate-Before-Import & Automatic Rollback
 		var yamlArea = E('textarea', {
 			'id': 'opengfw-custom-yaml',
 			'rows': '12',
@@ -218,21 +304,37 @@ return view.extend({
 		var yamlBox = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('Custom YAML Rules') + ' (' + CUSTOM_RULES_PATH + ')'),
 			yamlArea,
-			E('div', { 'style': 'margin-top:8px;' }, [
+			E('div', { 'style': 'margin-top:8px; display:flex; gap:8px; flex-wrap:wrap;' }, [
 				E('button', {
 					'class': 'cbi-button cbi-button-save',
 					'click': function() {
 						var text = document.getElementById('opengfw-custom-yaml').value;
-						return fs.write(CUSTOM_RULES_PATH, text).then(function() {
-							ui.addNotification(null, E('p', _('Saved custom YAML rules. Click Hot Reload on Overview to apply.')));
+						return callImportCustomRules(text).then(function(res) {
+							if (res && res.error) {
+								ui.addNotification(null, E('p', { 'style': 'color:#c62828;' }, res.error), 'error');
+							} else {
+								ui.addNotification(null, E('p', _('Validated, saved, and hot-reloaded custom YAML rules.')));
+							}
 						});
 					}
-				}, _('Save Custom YAML'))
+				}, _('Validate, Save & Hot Reload')),
+				E('button', {
+					'class': 'cbi-button cbi-button-reset',
+					'click': function() {
+						return callRollbackCustomRules().then(function(res) {
+							if (res && res.error) {
+								ui.addNotification(null, E('p', res.error), 'warning');
+							} else {
+								ui.addNotification(null, E('p', _('Rolled back to last known-good custom rules and reloaded.')));
+							}
+						});
+					}
+				}, _('Rollback Last Good Rules'))
 			])
 		]);
 
 		return m.render().then(function(mapEl) {
-			return E('div', {}, [mapEl, simBox, yamlBox]);
+			return E('div', {}, [geoBox, mapEl, simBox, yamlBox]);
 		});
 	}
 });

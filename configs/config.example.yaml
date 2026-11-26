@@ -95,6 +95,18 @@ audit:
   log_level: info
   json_logs: false
 
+# Asynchronous bounded alerting to Webhook (Slack/Discord/WeCom/Custom) & RFC 3164 UDP Syslog SIEM
+notify:
+  enabled: false
+  webhook_url: ""                  # e.g. "https://hooks.example.com/opengfw"
+  webhook_secret: ""               # Optional HMAC-SHA256 signature header X-OpenGFW-Signature
+  syslog_addr: ""                  # e.g. "192.168.1.20:514"
+  actions:
+    - block
+    - route
+  cooldown: 60s
+  timeout: 3s
+
 api:
   enabled: true
   unix_socket: /var/run/opengfw.sock

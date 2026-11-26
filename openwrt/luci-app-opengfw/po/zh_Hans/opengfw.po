@@ -407,3 +407,48 @@ msgstr "自定义游戏加速器域名白名单（防误杀）"
 
 msgid "Custom Game Accelerator CIDRs (Anti-FP)"
 msgstr "自定义游戏加速器网段白名单（防误杀）"
+
+msgid "Live Traffic & Enforcement Trend (10s buckets)"
+msgstr "实时流量与拦截/分流趋势图（10秒粒度）"
+
+msgid "Blocked / WAN Routed"
+msgstr "已拦截 / 已分流 WAN"
+
+msgid "Collecting live traffic telemetry..."
+msgstr "正在采集实时流量遥测数据..."
+
+msgid "Enable Async Webhook / Syslog Alerts"
+msgstr "启用异步 Webhook / Syslog 告警推送"
+
+msgid "Webhook URL (HTTP/HTTPS JSON)"
+msgstr "Webhook 推送地址（HTTP/HTTPS JSON）"
+
+msgid "Webhook HMAC-SHA256 Secret (Optional)"
+msgstr "Webhook HMAC-SHA256 签名密钥（可选）"
+
+msgid "Remote Syslog SIEM Server (UDP host:514)"
+msgstr "远端 Syslog SIEM 服务器（UDP host:514）"
+
+msgid "GeoIP / GeoSite & Intelligence Databases"
+msgstr "GeoIP / GeoSite 与情报库状态"
+
+msgid "Hot Reload Databases"
+msgstr "热重载数据库"
+
+msgid "Export Config Backup"
+msgstr "导出配置备份"
+
+msgid "Not loaded"
+msgstr "未加载"
+
+msgid "Offline Lists"
+msgstr "离线名单"
+
+msgid "Game Accelerators"
+msgstr "游戏加速器库"
+
+msgid "Validate, Save & Hot Reload"
+msgstr "校验、保存并热重载"
+
+msgid "Rollback Last Good Rules"
+msgstr "回滚至上次正常规则"
