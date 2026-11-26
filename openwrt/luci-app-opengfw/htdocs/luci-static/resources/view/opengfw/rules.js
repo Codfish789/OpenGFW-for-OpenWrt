@@ -52,6 +52,18 @@ return view.extend({
 		o.datatype = 'range(2,32)';
 		o.default = '4';
 
+		o = g.option(form.Value, 'bypass_ports', _('Global Port / Range Whitelist'),
+			_('Comma-separated ports or ranges to bypass DPI (e.g. 123,500,20000-30000).'));
+		o.placeholder = '123,5060,20000-25000';
+
+		o = g.option(form.Value, 'geoip_file', _('V2Ray GeoIP Database (geoip.dat)'),
+			_('Optional path to V2Ray geoip.dat for geoip(ip.dst, "cn") rules.'));
+		o.placeholder = '/etc/opengfw/geoip.dat';
+
+		o = g.option(form.Value, 'geosite_file', _('V2Ray GeoSite Database (geosite.dat)'),
+			_('Optional path to V2Ray geosite.dat for geosite(tls.sni, "google@cn") and geosite: domain rules.'));
+		o.placeholder = '/etc/opengfw/geosite.dat';
+
 		// Per-device policies
 		var dev = m.section(form.GridSection, 'device_policy', _('LAN Device / Subnet Policies'));
 		dev.addremove = true;
@@ -64,6 +76,15 @@ return view.extend({
 		o = dev.option(form.Value, 'src', _('Client IP or CIDR'));
 		o.placeholder = '192.168.1.50 or 192.168.1.0/24';
 		o.rmempty = false;
+
+		o = dev.option(form.ListValue, 'proto', _('Transport'));
+		o.value('all', _('All'));
+		o.value('tcp', 'TCP');
+		o.value('udp', 'UDP');
+		o.default = 'all';
+
+		o = dev.option(form.Value, 'ports', _('Destination Ports (Optional)'));
+		o.placeholder = '80,443,20000-30000';
 
 		o = dev.option(form.ListValue, 'action', _('Action'));
 		o.value('allow', _('Bypass / Whitelist'));
@@ -84,8 +105,8 @@ return view.extend({
 		o.default = '1';
 		o.editable = true;
 
-		o = dom.option(form.Value, 'domain', _('Domain / Wildcard'));
-		o.placeholder = '*.example.com';
+		o = dom.option(form.Value, 'domain', _('Domain / Wildcard / GeoSite'));
+		o.placeholder = '*.example.com or geosite:openai';
 		o.rmempty = false;
 
 		o = dom.option(form.ListValue, 'action', _('Action'));

@@ -21,12 +21,14 @@
 | **全加密 TCP/UDP 代理** (`fet`, `udp_fet`) | Shadowsocks / SS-2022 / 裸 VMess / 裸 VLESS / AmneziaWG | 比特汉明重（Popcount）+ Shannon 信息熵 + ASCII 分布 + 已知合法协议严格豁免（TLS/HTTP/SSH/DTLS/STUN/QUIC/NTP 等） |
 | **TLS-in-TLS 嵌套代理** (`trojan`) | Trojan / VMess+TLS / WS+TLS | 外层 TLS 握手后应用层双向突发包长序列（Turn Sequence）状态机识别 |
 | **传统 VPN 协议** (`wireguard`, `openvpn`, `ipsec`) | WireGuard、OpenVPN（TCP/UDP）、IPsec（IKEv1/v2 & NAT-T 4500）、L2TP、PPTP | 严格协议握手状态机与 Sender/Receiver Index 关联 |
-| **经典代理与应用协议** (`dns`, `http`, `tls`, `quic`, `socks`, `ssh`) | DNS（UDP/TCP）、HTTP/1.x（含 `CONNECT` / WebSocket）、TLS（含 `ServerHello` / **JA3 / JA4 / JA4S** / ECH）、SOCKS4/5、SSH | 全协议解析 + DNS 响应重写修改器（`dns_rewrite`） + 离线 CIDR/后缀树域名名单（`ip_in_list` / `domain_in_list`） |
+| **经典代理与应用协议** (`dns`, `http`, `tls`, `quic`, `socks`, `ssh`) | DNS（UDP/TCP）、HTTP/1.x（双向请求/响应、`CONNECT` / WebSocket）、TLS（`ServerHello` / **JA3 / JA4 / JA4S** / ECH）、SOCKS4/4a/5（完整状态机含目标地址/端口/用户名/响应码）、SSH（双向客户端/服务端版本解析） | 全协议解析 + DNS 重写修改器（`dns_rewrite`）+ **纯 Go 零依赖 `geoip.dat`/`geosite.dat`（支持 `@attr`/`@!attr`）** + `port_in()` 端口段 + `lookup()` 受保护 DNS 查询 |
 
 ### 2. 命中后的灵活处置：阻断 **或** 动态路由到其他 WAN 口
 每条协议规则或自定义规则均可自由选择处置动作：
-* **`block` / `drop`**：内核层永久阻断当前流（支持 TCP RST 快速断连）。
-* **`route`（多 WAN 策略路由 PBR）**：命中流量/目标端点自动写入内核动态集合（`nftables` set / `ipset`，带 TTL），结合位掩码隔离的 `fwmark` / `ct mark`、`ip rule` 独立路由表、`rp_filter=2` 和可选 **TCP RST 瞬时重连**，将匹配流量无缝分流到备用 WAN / 蜂窝网卡 / 专线隧道接口！
+* **`block` / `drop`**：内核层永久阻断当前流（支持 TCP RST 快速断连），并支持审计界面 **1 键即时动态拉黑 IP（`- Block`）**。
+* **`route`（多 WAN 策略路由 PBR + Pre-Route DNS 预分流）**：
+  * **零重连首包预分流（Pre-Route DNS-to-PBR）**：当域名或 `geosite` / `geoip` 路由规则存在时，引擎在收到 DNS 应答瞬间即通过纯 Netlink 将解析 IP 预先写入目标 WAN 内核集合，客户端首个 TCP SYN 直接走备用 WAN，实现 **0ms 重连延迟**！
+  * **深度协议动态分流**：对 VLESS+REALITY / Hysteria 2 / WireGuard 等协议，命中后通过纯 Netlink（`<50µs`）写入内核 `nftables` set / `ipset`（带 TTL），结合位掩码隔离 `ct mark`、`ip rule` 独立路由表、`rp_filter=2` 与可选 TCP RST 重连，无缝切换出口！
 * **`modify`**：UDP 负载改写（如 DNS 响应重写为 `0.0.0.0` / 自定义 IP）。
 * **`audit` 模式（旁路观察）**：仅在内存中记录审计日志，不阻断也不分流，便于策略上线前灰度验证。
 
@@ -91,12 +93,12 @@ make cross-all
 
 ### 在 OpenWrt / iStoreOS / ImmortalWrt / LEDE 上部署
 
-1. 使用 `openwrt/scripts/build-packages.sh` 构建对应架构的发布包，或将 `openwrt/opengfw` 与 `openwrt/luci-app-opengfw` 加入 OpenWrt Buildroot 编译 `.apk` / `.ipk`。
+1. 使用 `openwrt/scripts/build-packages.sh` 直接生成全部主流架构的 **`.ipk` 安装包**（免 OpenWrt Buildroot / SDK，可直接上传至 iStoreOS / OpenWrt / ImmortalWrt / LEDE 的 LuCI 软件包页面一键安装）及 `.tar.gz` 通用发布包；亦可将 `openwrt/opengfw` 与 `openwrt/luci-app-opengfw` 纳入 OpenWrt Buildroot 编译 `.apk` / `.ipk`。
 2. 或直接上传对应架构的发布包至路由器 `/tmp` 并运行通用安装脚本（自动识别发行版、`apk`/`opkg`、`fw4`/`fw3`）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.1.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.1.0-linux-arm64
+tar -xzf opengfw-for-openwrt-0.4.0-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-0.4.0-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 ```
 

@@ -352,18 +352,58 @@ func TestFETTrojanVPNAndClassicAnalyzers(t *testing.T) {
 		t.Fatalf("DNS analyzer did not populate intel.Hub DNS cache")
 	}
 
-	// SOCKS5, SSH, HTTP CONNECT.
-	socksUpd, _ := (&classic.SOCKSAnalyzer{}).NewTCPStream(pkganalyzer.Context{}).Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x05, 0x01, 0x00})
-	if socksUpd == nil || !socksUpd.Props.Bool("detected") {
-		t.Fatalf("SOCKS5 not detected")
+	// SOCKS5 full state machine (greeting -> user/pass auth -> domain connect -> reply).
+	socksStream := (&classic.SOCKSAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	socksUpd, done := socksStream.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x05, 0x02, 0x00, 0x02})
+	if done || socksUpd == nil || !socksUpd.Props.Bool("detected") {
+		t.Fatalf("SOCKS5 greeting not detected: done=%v upd=%+v", done, socksUpd)
 	}
-	sshUpd, _ := (&classic.SSHAnalyzer{}).NewTCPStream(pkganalyzer.Context{}).Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte("SSH-2.0-OpenSSH_9.6\r\n"))
-	if sshUpd == nil || !sshUpd.Props.Bool("detected") {
-		t.Fatalf("SSH not detected")
+	_, _ = socksStream.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x05, 0x02})
+	_, _ = socksStream.Feed(pkganalyzer.DirClientToServer, false, false, 0, []byte{0x01, 0x05, 'a', 'l', 'i', 'c', 'e', 0x06, 's', 'e', 'c', 'r', 'e', 't'})
+	_, _ = socksStream.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x01, 0x00})
+	reqPkt := append([]byte{0x05, 0x01, 0x00, 0x03, 0x0b}, []byte("example.com")...)
+	reqPkt = append(reqPkt, 0x01, 0xBB) // port 443
+	socksReqUpd, done := socksStream.Feed(pkganalyzer.DirClientToServer, false, false, 0, reqPkt)
+	if done || socksReqUpd == nil {
+		t.Fatalf("SOCKS5 connect request not parsed: done=%v upd=%+v", done, socksReqUpd)
 	}
-	httpUpd, _ := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{}).Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
-	if httpUpd == nil || !httpUpd.Props.Bool("is_connect") {
-		t.Fatalf("HTTP CONNECT not detected")
+	reqMap := socksReqUpd.Props["req"].(protocol.Props)
+	if reqMap.String("addr") != "example.com" || reqMap.Int("port") != 443 || reqMap.String("username") != "alice" || reqMap.String("cmd") != "connect" {
+		t.Fatalf("unexpected SOCKS5 req props: %+v", reqMap)
+	}
+	socksRespUpd, done := socksStream.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	if !done || socksRespUpd == nil || socksRespUpd.Props["resp"].(protocol.Props).Int("rep") != 0 {
+		t.Fatalf("SOCKS5 reply not parsed: done=%v upd=%+v", done, socksRespUpd)
+	}
+
+	// SOCKS4a domain resolution request.
+	s4 := (&classic.SOCKSAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	s4Req := append([]byte{0x04, 0x01, 0x00, 0x50, 0, 0, 0, 1}, []byte("bob\x00proxy.example.net\x00")...)
+	s4Upd, _ := s4.Feed(pkganalyzer.DirClientToServer, true, false, 0, s4Req)
+	if s4Upd == nil || s4Upd.Props["req"].(protocol.Props).String("addr") != "proxy.example.net" {
+		t.Fatalf("SOCKS4a domain parse failed: %+v", s4Upd)
+	}
+
+	// Bidirectional SSH client & server RFC 4253 version exchange.
+	sshSt := (&classic.SSHAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	sshUpd, done := sshSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte("SSH-2.0-OpenSSH_9.6 Ubuntu-1\r\n"))
+	if done || sshUpd == nil || !sshUpd.Props.Bool("detected") || sshUpd.Props["client"].(protocol.Props).String("software") != "OpenSSH_9.6" {
+		t.Fatalf("SSH client banner parse failed: done=%v upd=%+v", done, sshUpd)
+	}
+	sshSrv, done := sshSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte("Welcome\r\nSSH-2.0-dropbear_2024.85\r\n"))
+	if !done || sshSrv == nil || sshSrv.Props["server"].(protocol.Props).String("software") != "dropbear_2024.85" {
+		t.Fatalf("SSH server banner parse failed: done=%v upd=%+v", done, sshSrv)
+	}
+
+	// Bidirectional HTTP request & response parsing.
+	httpSt := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	httpUpd, done := httpSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+	if done || httpUpd == nil || !httpUpd.Props.Bool("is_connect") {
+		t.Fatalf("HTTP CONNECT not detected: done=%v upd=%+v", done, httpUpd)
+	}
+	httpResp, done := httpSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte("HTTP/1.1 200 Connection Established\r\nServer: proxy/1.0\r\n\r\n"))
+	if !done || httpResp == nil || httpResp.Props["resp"].(protocol.Props).Int("status") != 200 {
+		t.Fatalf("HTTP response parse failed: done=%v upd=%+v", done, httpResp)
 	}
 }
 

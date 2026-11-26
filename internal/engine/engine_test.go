@@ -271,3 +271,87 @@ func TestEndToEndWireGuardRouteToWAN2AndAuditMode(t *testing.T) {
 		t.Fatalf("engine shutdown returned error: %v", err)
 	}
 }
+
+func TestDNSPreRouteToWAN2AndDynamicBlocklist(t *testing.T) {
+	io := newMockIO()
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	rec := audit.NewRingRecorder(64)
+	pbr := routing.NewManager(config.RoutingConfig{Enabled: true, MarkMask: 0x00FF0000, DefaultTTL: 5 * time.Minute}, nil, noopPBRBackend{})
+	_ = pbr.ApplyTargets([]protocol.WANTarget{
+		{Name: "wan2", Interface: "eth1", TableID: 201, Mark: 0x00030000, ResetTCPOnReroute: true},
+	})
+
+	specs := []policy.RuleSpec{
+		{
+			Name:        "route-ai-wan2",
+			Action:      "route",
+			RouteTarget: "wan2",
+			Log:         true,
+			Expr:        `tls != nil && domain_match(tls.req.sni, "*.openai.com")`,
+		},
+	}
+	pol, err := policy.Compile(specs, analyzers.DefaultRegistry(), nil, hub, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+
+	eng, err := engine.New(engine.Options{
+		WorkersCfg: config.WorkersConfig{Count: 1, QueueSize: 32},
+		IO:         io,
+		Policy:     pol,
+		Intel:      hub,
+		Router:     pbr,
+		Audit:      rec,
+	})
+	if err != nil {
+		t.Fatalf("engine.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- eng.Run(ctx) }()
+	<-io.ready
+
+	// 1. Inject DNS response for api.openai.com -> 198.51.100.150.
+	//    Engine must pre-populate wan2 PBR set BEFORE any TCP SYN is ever sent!
+	dnsResp := layers.DNS{
+		ID: 0x2222, QR: true, OpCode: layers.DNSOpCodeQuery,
+		Questions: []layers.DNSQuestion{{Name: []byte("api.openai.com"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}},
+		Answers: []layers.DNSResourceRecord{
+			{Name: []byte("api.openai.com"), Type: layers.DNSTypeA, Class: layers.DNSClassIN, TTL: 120, IP: net.ParseIP("198.51.100.150")},
+		},
+	}
+	sb := gopacket.NewSerializeBuffer()
+	_ = dnsResp.SerializeTo(sb, gopacket.SerializeOptions{FixLengths: true})
+	dnsPkt := serializeUDPPacket(net.ParseIP("192.168.1.50"), net.ParseIP("8.8.8.8"), 53001, 53, sb.Bytes())
+	_ = io.inject(301, dnsPkt)
+
+	routes := pbr.ActiveRoutes()
+	if len(routes) != 1 || routes[0].Target != "wan2" || routes[0].Key != "198.51.100.150" {
+		t.Fatalf("expected DNS Pre-Route to pre-populate 198.51.100.150 -> wan2, got %+v", routes)
+	}
+
+	// 2. Dynamic 1-click IP blocklist must immediately drop TCP SYN #1!
+	badIP := net.ParseIP("203.0.113.200")
+	if err := hub.BlockIP(badIP, "manual-1click", time.Hour); err != nil {
+		t.Fatalf("BlockIP failed: %v", err)
+	}
+	synBad := serializeTCPPacket(net.ParseIP("192.168.1.50"), badIP, 41000, 443, 100, true, nil)
+	decBlk := io.inject(302, synBad)
+	if decBlk.Verdict != protocol.VerdictDropStream {
+		t.Fatalf("expected immediate VerdictDropStream on dynamically blocked IP TCP SYN, got %+v", decBlk)
+	}
+
+	// 3. Dynamic 1-click IP blocklist also drops UDP packets immediately!
+	udpBad := serializeUDPPacket(net.ParseIP("192.168.1.50"), badIP, 41001, 443, []byte("hello"))
+	decUDPBlk := io.inject(303, udpBad)
+	if decUDPBlk.Verdict != protocol.VerdictDropStream {
+		t.Fatalf("expected immediate VerdictDropStream on dynamically blocked IP UDP, got %+v", decUDPBlk)
+	}
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("engine shutdown returned error: %v", err)
+	}
+}

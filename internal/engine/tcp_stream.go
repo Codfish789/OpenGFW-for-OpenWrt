@@ -99,6 +99,17 @@ type tcpStream struct {
 }
 
 func (s *tcpStream) Accept(_ *layers.TCP, _ gopacket.CaptureInfo, _ reassembly.TCPFlowDirection, _ reassembly.Sequence, _ *bool, ac reassembly.AssemblerContext) bool {
+	if s.virgin {
+		if vd, final := s.worker.checkDynamicBlock(s.meta, s.policy.Mode()); final {
+			s.virgin = false
+			s.finalized = true
+			s.finalDec = vd
+			s.closeRemaining()
+			ctx := ac.(*tcpContext)
+			ctx.decision = vd
+			return false
+		}
+	}
 	if !s.finalized && (len(s.active) > 0 || s.virgin) {
 		return true
 	}
@@ -116,22 +127,44 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 	avail, _ := sg.Lengths()
 	data := sg.Fetch(avail)
 
+	ctx := ac.(*tcpContext)
+	if s.virgin {
+		if vd, final := s.worker.checkDynamicBlock(s.meta, s.policy.Mode()); final {
+			s.virgin = false
+			ctx.decision = vd
+			s.finalized = true
+			s.finalDec = vd
+			s.closeRemaining()
+			return
+		}
+	}
+
 	updated := false
+	dnsUpdated := false
 	for i := len(s.active) - 1; i >= 0; i-- {
 		entry := s.active[i]
 		upd, closeUpd, done := s.feedEntry(entry, aDir, start, end, skip, data)
 		if applyPropUpdate(s.bag, entry.name, upd) {
 			updated = true
+			if entry.name == "dns" {
+				dnsUpdated = true
+			}
 		}
 		if applyPropUpdate(s.bag, entry.name, closeUpd) {
 			updated = true
+			if entry.name == "dns" {
+				dnsUpdated = true
+			}
 		}
 		if done {
 			s.active = append(s.active[:i], s.active[i+1:]...)
 		}
 	}
 
-	ctx := ac.(*tcpContext)
+	if dnsUpdated {
+		s.worker.preRouteFromDNS(s.meta, s.bag, s.policy)
+	}
+
 	if updated || s.virgin {
 		s.virgin = false
 		res := s.policy.Evaluate(s.meta, s.bag)

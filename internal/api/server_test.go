@@ -12,6 +12,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/audit"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/routing"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
@@ -36,12 +37,14 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 		{Name: "wan2", Interface: "eth1", TableID: 201, Mark: 0x00030000},
 	})
 
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
 	reloaded := false
 	srv := NewServer(config.APIConfig{AuthToken: "secret-token"}, Controller{
-		Version: "0.1.0-test",
+		Version: "0.4.0-test",
 		Backend: "mock",
 		Policy:  func() pkgpolicy.Engine { return pol },
 		Audit:   rec,
+		Intel:   hub,
 		Router:  pbr,
 		ReloadFunc: func() error {
 			reloaded = true
@@ -114,5 +117,38 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on malformed route key, got %d", w.Code)
+	}
+
+	// 8. Dynamic 1-click blocklist add / list / remove + status telemetry check.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/blocklist/add", bytes.NewBufferString(`{"ip":"203.0.113.50","reason":"audit-click"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on blocklist/add, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/blocklist", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("203.0.113.50")) {
+		t.Fatalf("expected 203.0.113.50 in blocklist, got code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if !bytes.Contains(w.Body.Bytes(), []byte(`"pid"`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"heap_alloc_bytes"`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"blocked_ips_count":1`)) {
+		t.Fatalf("expected telemetry fields in /api/v1/status, got %s", w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/blocklist/remove", bytes.NewBufferString(`{"ip":"203.0.113.50"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on blocklist/remove, got %d", w.Code)
 	}
 }

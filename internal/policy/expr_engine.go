@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,24 +56,26 @@ func LoadRulesYAML(path string) ([]RuleSpec, error) {
 }
 
 type compiledRule struct {
-	name        string
-	protocolTag string
-	action      protocol.Action
-	hasAction   bool
-	routeTarget string
-	strictOnly  bool
-	log         bool
-	modifier    pkgmod.UDPModifier
-	program     *vm.Program
+	name             string
+	protocolTag      string
+	action           protocol.Action
+	hasAction        bool
+	routeTarget      string
+	strictOnly       bool
+	log              bool
+	preRouteEligible bool
+	modifier         pkgmod.UDPModifier
+	program          *vm.Program
 }
 
 // ExprEngine implements pkg/policy.Engine using compiled expr-lang bytecode.
 type ExprEngine struct {
-	rules     []compiledRule
-	analyzers []pkganalyzer.Analyzer
-	intel     pkgintel.Hub
-	logger    *slog.Logger
-	mode      atomic.Value // stores protocol.Mode
+	rules       []compiledRule
+	hasPreRoute bool
+	analyzers   []pkganalyzer.Analyzer
+	intel       pkgintel.Hub
+	logger      *slog.Logger
+	mode        atomic.Value // stores protocol.Mode
 }
 
 var _ pkgpolicy.Engine = (*ExprEngine)(nil)
@@ -103,6 +106,7 @@ func Compile(
 	}
 
 	cidrCache := &sync.Map{}
+	portCache := &sync.Map{}
 	builtinOpts := []expr.Option{
 		expr.AsBool(),
 		expr.Function("cidr", func(params ...any) (any, error) {
@@ -144,10 +148,55 @@ func Compile(
 			}
 			return intelHub.DomainInList(dom, listName), nil
 		}, new(func(string, string) bool)),
+		expr.Function("geoip", func(params ...any) (any, error) {
+			ipStr, ok1 := params[0].(string)
+			code, ok2 := params[1].(string)
+			if !ok1 || !ok2 || intelHub == nil {
+				return false, nil
+			}
+			return intelHub.MatchGeoIP(net.ParseIP(ipStr), code), nil
+		}, new(func(string, string) bool)),
+		expr.Function("geosite", func(params ...any) (any, error) {
+			dom, ok1 := params[0].(string)
+			tag, ok2 := params[1].(string)
+			if !ok1 || !ok2 || intelHub == nil {
+				return false, nil
+			}
+			return intelHub.MatchGeoSite(dom, tag), nil
+		}, new(func(string, string) bool)),
+		expr.Function("lookup", func(params ...any) (any, error) {
+			if len(params) < 1 || intelHub == nil {
+				return []string{}, nil
+			}
+			dom, ok := params[0].(string)
+			if !ok {
+				return []string{}, nil
+			}
+			server := ""
+			if len(params) >= 2 {
+				if s, ok := params[1].(string); ok {
+					server = s
+				}
+			}
+			res := intelHub.LookupDNS(dom, server)
+			if res == nil {
+				return []string{}, nil
+			}
+			return res, nil
+		}, new(func(string) []string), new(func(string, string) []string)),
+		expr.Function("port_in", func(params ...any) (any, error) {
+			portVal, ok1 := toIntPort(params[0])
+			spec, ok2 := params[1].(string)
+			if !ok1 || !ok2 {
+				return false, nil
+			}
+			return matchPortSpecCached(portCache, portVal, spec), nil
+		}, new(func(int, string) bool)),
 	}
 
 	neededAnalyzers := make(map[string]pkganalyzer.Analyzer)
 	compiled := make([]compiledRule, 0, len(specs))
+	hasPreRoute := false
 
 	for i, sp := range specs {
 		if sp.Enabled != nil && !*sp.Enabled {
@@ -197,7 +246,10 @@ func Compile(
 			}
 		}
 
-		visitor := &identCollector{ids: make(map[string]struct{})}
+		visitor := &identCollector{
+			ids:     make(map[string]struct{}),
+			members: make(map[string]struct{}),
+		}
 		opts := append([]expr.Option{expr.Patch(visitor)}, builtinOpts...)
 		prog, err := expr.Compile(sp.Expr, opts...)
 		if err != nil {
@@ -213,17 +265,25 @@ func Compile(
 				}
 			}
 		}
+
+		if cr.hasAction && (cr.action == protocol.ActionRoute || cr.action == protocol.ActionAllow) {
+			if isPreRouteEligible(visitor.ids, visitor.members) {
+				cr.preRouteEligible = true
+				if cr.action == protocol.ActionRoute {
+					hasPreRoute = true
+				}
+			}
+		}
+
 		compiled = append(compiled, cr)
 	}
 
-	// Cross-layer guarantee: whenever REALITY or Hysteria 2 detection is active,
-	// always activate the DNS analyzer so live DNS answers populate intel.Hub.
-	if _, needR := neededAnalyzers["reality"]; needR {
-		if dnsA, ok := anMap["dns"]; ok {
-			neededAnalyzers["dns"] = dnsA
-		}
-	}
-	if _, needH := neededAnalyzers["hysteria2"]; needH {
+	// Cross-layer guarantee: whenever REALITY, Hysteria 2, or Pre-Route DNS-to-PBR
+	// is active, always activate the DNS analyzer so live DNS answers populate intel.Hub
+	// and pre-warm kernel multi-WAN PBR sets before TCP SYN #1.
+	_, needR := neededAnalyzers["reality"]
+	_, needH := neededAnalyzers["hysteria2"]
+	if needR || needH || hasPreRoute {
 		if dnsA, ok := anMap["dns"]; ok {
 			neededAnalyzers["dns"] = dnsA
 		}
@@ -237,10 +297,11 @@ func Compile(
 	}
 
 	eng := &ExprEngine{
-		rules:     compiled,
-		analyzers: activeList,
-		intel:     intelHub,
-		logger:    logger,
+		rules:       compiled,
+		hasPreRoute: hasPreRoute,
+		analyzers:   activeList,
+		intel:       intelHub,
+		logger:      logger,
 	}
 	eng.mode.Store(initialMode)
 	return eng, nil
@@ -303,13 +364,67 @@ func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) 
 	return pkgpolicy.Decision{Action: protocol.ActionMaybe, LogMatches: logMatches}
 }
 
+// EvaluatePreRouteDomain checks whether a newly resolved DNS domain + IP matches
+// a domain/geo-scoped multi-WAN route rule so kernel PBR sets can be pre-warmed
+// before the client sends TCP SYN #1.
+func (e *ExprEngine) EvaluatePreRouteDomain(meta protocol.FlowMeta, domain string, resolvedIP net.IP) pkgpolicy.Decision {
+	if !e.hasPreRoute || domain == "" || resolvedIP == nil {
+		return pkgpolicy.Decision{Action: protocol.ActionMaybe}
+	}
+	mode := e.Mode()
+	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	probeMeta := meta
+	probeMeta.DstIP = resolvedIP
+	bag := protocol.PropertyBag{
+		"dns":  protocol.Props{"qname": dom, "qr": true},
+		"tls":  protocol.Props{"sni": dom, "req": protocol.Props{"sni": dom}},
+		"quic": protocol.Props{"sni": dom},
+		"http": protocol.Props{"host": dom, "req": protocol.Props{"host": dom}},
+	}
+	env := buildEvalEnv(probeMeta, bag)
+
+	for _, r := range e.rules {
+		if !r.preRouteEligible {
+			continue
+		}
+		if r.strictOnly && mode != protocol.ModeStrict {
+			continue
+		}
+		out, err := vm.Run(r.program, env)
+		if err != nil {
+			continue
+		}
+		matched, ok := out.(bool)
+		if !ok || !matched {
+			continue
+		}
+		return pkgpolicy.Decision{
+			Action:           r.action,
+			RuleName:         r.name,
+			DetectedProtocol: r.protocolTag,
+			RouteTarget:      r.routeTarget,
+			Detail:           "dns_preroute qname=" + dom,
+			Log:              r.log,
+		}
+	}
+	return pkgpolicy.Decision{Action: protocol.ActionMaybe}
+}
+
 func buildEvalEnv(meta protocol.FlowMeta, bag protocol.PropertyBag) map[string]any {
+	srcIP := ""
+	if meta.SrcIP != nil {
+		srcIP = meta.SrcIP.String()
+	}
+	dstIP := ""
+	if meta.DstIP != nil {
+		dstIP = meta.DstIP.String()
+	}
 	env := map[string]any{
 		"id":    meta.StreamID,
 		"proto": meta.Proto.String(),
 		"ip": map[string]string{
-			"src": meta.SrcIP.String(),
-			"dst": meta.DstIP.String(),
+			"src": srcIP,
+			"dst": dstIP,
 		},
 		"port": map[string]int{
 			"src": int(meta.SrcPort),
@@ -349,13 +464,60 @@ func summarizeDetail(protoTag string, bag protocol.PropertyBag) string {
 }
 
 type identCollector struct {
-	ids map[string]struct{}
+	ids     map[string]struct{}
+	members map[string]struct{}
 }
 
 func (c *identCollector) Visit(node *ast.Node) {
-	if id, ok := (*node).(*ast.IdentifierNode); ok {
-		c.ids[id.Value] = struct{}{}
+	switch n := (*node).(type) {
+	case *ast.IdentifierNode:
+		c.ids[n.Value] = struct{}{}
+	case *ast.BuiltinNode:
+		c.ids[n.Name] = struct{}{}
+	case *ast.MemberNode:
+		if s, ok := n.Property.(*ast.StringNode); ok {
+			c.members[s.Value] = struct{}{}
+		}
 	}
+}
+
+var preRouteDisallowedIDs = map[string]struct{}{
+	"reality": {}, "hysteria2": {}, "fet": {}, "trojan": {},
+	"wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
+	"pptp": {}, "socks": {}, "ssh": {},
+	"port": {}, "port_in": {}, "proto": {},
+}
+
+var preRouteDisallowedMembers = map[string]struct{}{
+	"ech": {}, "ja3": {}, "ja4": {}, "ja4s": {}, "tls13": {},
+	"version": {}, "alpn": {}, "valid": {}, "server_tls13": {},
+	"server_session_echo": {}, "method": {}, "path": {},
+	"is_connect": {}, "is_websocket": {}, "user_agent": {}, "resp": {},
+}
+
+func isPreRouteEligible(ids, members map[string]struct{}) bool {
+	for id := range ids {
+		if _, banned := preRouteDisallowedIDs[id]; banned {
+			return false
+		}
+	}
+	for m := range members {
+		if _, banned := preRouteDisallowedMembers[m]; banned {
+			return false
+		}
+	}
+	// Require at least one domain or destination geo/IP selector.
+	for _, fn := range []string{"domain_match", "domain_in_list", "geosite", "geoip", "ip_in_list"} {
+		if _, ok := ids[fn]; ok {
+			return true
+		}
+	}
+	for _, m := range []string{"sni", "host", "qname"} {
+		if _, ok := members[m]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func matchCIDRCached(cache *sync.Map, ipStr, cidrStr string) bool {
@@ -385,4 +547,66 @@ func matchDomain(host, pattern string) bool {
 		return h == base || strings.HasSuffix(h, "."+base)
 	}
 	return h == p
+}
+
+type portRange struct {
+	min int
+	max int
+}
+
+func toIntPort(v any) (int, bool) {
+	switch p := v.(type) {
+	case int:
+		return p, p >= 0 && p <= 65535
+	case uint16:
+		return int(p), true
+	case int64:
+		return int(p), p >= 0 && p <= 65535
+	default:
+		return 0, false
+	}
+}
+
+func matchPortSpecCached(cache *sync.Map, port int, spec string) bool {
+	if port < 0 || port > 65535 {
+		return false
+	}
+	var ranges []portRange
+	if v, ok := cache.Load(spec); ok {
+		ranges = v.([]portRange)
+	} else {
+		ranges = parsePortSpec(spec)
+		cache.Store(spec, ranges)
+	}
+	for _, r := range ranges {
+		if port >= r.min && port <= r.max {
+			return true
+		}
+	}
+	return false
+}
+
+// parsePortSpec parses comma-separated ports and inclusive ranges (e.g. "80,443,20000-30000").
+func parsePortSpec(spec string) []portRange {
+	parts := strings.Split(spec, ",")
+	out := make([]portRange, 0, len(parts))
+	for _, raw := range parts {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		if loStr, hiStr, ok := strings.Cut(tok, "-"); ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err1 == nil && err2 == nil && lo >= 1 && hi <= 65535 && lo <= hi {
+				out = append(out, portRange{min: lo, max: hi})
+			}
+			continue
+		}
+		p, err := strconv.Atoi(tok)
+		if err == nil && p >= 1 && p <= 65535 {
+			out = append(out, portRange{min: p, max: p})
+		}
+	}
+	return out
 }

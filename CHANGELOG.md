@@ -4,6 +4,20 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-27
+
+### Added & Improved
+- **Pure-Go V2Ray `geoip.dat` & `geosite.dat` Engine + `O(log N)` IPSet** (`internal/intel/geodat.go`, `lists.go`): Zero-dependency clean-room protobuf wire parser with lazy per-country/tag materialization (saves router RAM), `@attr` and `@!attr` attribute filtering, sorted binary-search IPv4/IPv6 CIDR matching, and `FuzzGeoDatParsers` fuzz target.
+- **New `expr-lang` Built-ins**: Added `geoip(ip, code)`, `geosite(domain, tag)`, `lookup(domain [, dnsServer])` (NFQUEUE-bypassed, bounded concurrency & 500ms timeout, negative-cached), and `port_in(port, "80,443,20000-30000")` with cached range parsing.
+- **Pre-Route DNS-to-PBR (Zero-Reconnect First-SYN Multi-WAN Steering)** (`internal/policy/expr_engine.go`, `internal/engine/worker.go`): AST-verified domain/geo `route` rules automatically pre-populate the target WAN's kernel PBR set as soon as a DNS A/AAAA reply arrives, allowing TCP SYN #1 to exit directly over the target WAN with 0ms reconnect latency.
+- **Deepened Classic Protocol Analyzers** (`internal/analyzers/classic/classic.go`):
+  - `socks`: Full bounded bidirectional SOCKS4/4a/5 state machine extracting `req.{cmd,addr,port,username}` (never exposing plaintext passwords) and `resp.rep`.
+  - `ssh`: Bidirectional RFC 4253 client & server banner parsing (`client`/`server` `{banner,protocol,software,comments}`).
+  - `http`: Bidirectional request + server response header parsing (`resp.{version,status,content_type,server,headers}`).
+- **Instant Runtime Dynamic Blocklist (`- Block`) & Telemetry**: Added bounded runtime IP blocklist checked at TCP SYN #1 & UDP packet #1 (`POST /api/v1/blocklist/add|remove`, `opengfwd ctl blocklist|block-add|block-del`, LuCI `audit.js` 1-click `- Block` + active blocklist manager) and process telemetry (`pid`, `heap_alloc_bytes`, `sys_bytes`, `goroutines` in `/api/v1/status`, `/metrics`, and LuCI `overview.js`).
+- **Multi-Port / Port-Range Policies & GeoSite in LuCI/UCI**: Added global `bypass_ports`, `geoip_file`/`geosite_file`, per-device `proto` + `ports` range rules, and `geosite:` domain rule syntax in UCI, `opengfw.init`, `rules.js`, and `zh_Hans` i18n.
+- **Buildroot-Free `.ipk` Package Builder** (`openwrt/scripts/build-ipk.sh`): Generates opkg-compliant `opengfw_<ver>-1_<arch>.ipk` and `luci-app-opengfw_<ver>-1_all.ipk` archives without requiring the OpenWrt SDK, integrated into `build-packages.sh` and `.github/workflows/release.yml`.
+
 ## [0.3.0] - 2026-11-27
 
 ### Added & Improved

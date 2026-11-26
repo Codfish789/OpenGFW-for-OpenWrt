@@ -36,4 +36,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/release-${{ github.ref_name }}/*.tar.gz
+            dist/release-${{ github.ref_name }}/*.ipk
             dist/release-${{ github.ref_name }}/SHA256SUMS

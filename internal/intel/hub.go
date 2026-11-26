@@ -75,13 +75,15 @@ type hopTracker struct {
 }
 
 // Hub implements pkg/intel.Hub with strict memory bounds, concurrency caps,
-// startup warmup grace, and offline IP/Domain list lookups.
+// startup warmup grace, offline IP/Domain lists, V2Ray geoip/geosite databases,
+// and runtime dynamic IP blocklisting.
 type Hub struct {
-	cfg       config.IntelConfig
-	startedAt time.Time
-	resolver  *net.Resolver
-	cdnNets   []*net.IPNet
-	verifySem chan struct{} // caps concurrent upstream lookups to prevent worker-starvation DoS
+	cfg           config.IntelConfig
+	startedAt     time.Time
+	protectedDial DialFunc
+	resolver      *net.Resolver
+	cdnNets       []*net.IPNet
+	verifySem     chan struct{} // caps concurrent upstream lookups to prevent worker-starvation DoS
 
 	dnsMu   sync.RWMutex
 	ipIndex map[string]*ipRecord
@@ -89,12 +91,26 @@ type Hub struct {
 	verifyMu    sync.RWMutex
 	verifyCache map[string]*verifyEntry
 
+	lookupMu    sync.RWMutex
+	lookupCache map[string]*lookupEntry
+
 	hopMu       sync.Mutex
 	hopTrackers map[string]*hopTracker
 
 	listMu      sync.RWMutex
 	ipLists     map[string]*IPSet
 	domainLists map[string]*DomainTrie
+	geoIP       *GeoIPDB
+	geoSite     *GeoSiteDB
+
+	blockMu sync.RWMutex
+	blocked map[string]pkgintel.BlockedEntry
+}
+
+type lookupEntry struct {
+	ips       []string
+	failed    bool
+	expiresAt time.Time
 }
 
 // NewHub constructs a bounded cross-layer intelligence hub.
@@ -148,19 +164,268 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 	}
 
 	h := &Hub{
-		cfg:         cfg,
-		startedAt:   time.Now(),
-		resolver:    res,
-		cdnNets:     cdnNets,
-		verifySem:   make(chan struct{}, 8),
-		ipIndex:     make(map[string]*ipRecord, 256),
-		verifyCache: make(map[string]*verifyEntry, 128),
-		hopTrackers: make(map[string]*hopTracker, 128),
-		ipLists:     make(map[string]*IPSet),
-		domainLists: make(map[string]*DomainTrie),
+		cfg:           cfg,
+		startedAt:     time.Now(),
+		protectedDial: protectedDial,
+		resolver:      res,
+		cdnNets:       cdnNets,
+		verifySem:     make(chan struct{}, 8),
+		ipIndex:       make(map[string]*ipRecord, 256),
+		verifyCache:   make(map[string]*verifyEntry, 128),
+		lookupCache:   make(map[string]*lookupEntry, 64),
+		hopTrackers:   make(map[string]*hopTracker, 128),
+		ipLists:       make(map[string]*IPSet),
+		domainLists:   make(map[string]*DomainTrie),
+		blocked:       make(map[string]pkgintel.BlockedEntry),
 	}
 	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)
+	_ = h.ReloadGeoData(cfg.GeoIPFile, cfg.GeoSiteFile)
 	return h
+}
+
+// ReloadGeoData loads V2Ray geoip.dat and/or geosite.dat files atomically.
+func (h *Hub) ReloadGeoData(geoIPPath, geoSitePath string) error {
+	var nextGeoIP *GeoIPDB
+	var nextGeoSite *GeoSiteDB
+	if p := strings.TrimSpace(geoIPPath); p != "" {
+		db, err := LoadGeoIPFile(p)
+		if err != nil {
+			return err
+		}
+		nextGeoIP = db
+	}
+	if p := strings.TrimSpace(geoSitePath); p != "" {
+		db, err := LoadGeoSiteFile(p)
+		if err != nil {
+			return err
+		}
+		nextGeoSite = db
+	}
+	h.listMu.Lock()
+	h.geoIP = nextGeoIP
+	h.geoSite = nextGeoSite
+	h.listMu.Unlock()
+	return nil
+}
+
+// SetGeoIP replaces the in-memory GeoIP database (useful for tests and custom loaders).
+func (h *Hub) SetGeoIP(db *GeoIPDB) {
+	h.listMu.Lock()
+	h.geoIP = db
+	h.listMu.Unlock()
+}
+
+// SetGeoSite replaces the in-memory GeoSite database (useful for tests and custom loaders).
+func (h *Hub) SetGeoSite(db *GeoSiteDB) {
+	h.listMu.Lock()
+	h.geoSite = db
+	h.listMu.Unlock()
+}
+
+func (h *Hub) MatchGeoIP(ip net.IP, code string) bool {
+	h.listMu.RLock()
+	db := h.geoIP
+	h.listMu.RUnlock()
+	return db.Match(ip, code)
+}
+
+func (h *Hub) MatchGeoSite(domain, tag string) bool {
+	h.listMu.RLock()
+	db := h.geoSite
+	h.listMu.RUnlock()
+	return db.Match(domain, tag)
+}
+
+// LookupDNS performs a concurrency-bounded, NFQUEUE-bypassed DNS lookup for policy rules.
+func (h *Hub) LookupDNS(domain, dnsServer string) []string {
+	dom := normalizeDomain(domain)
+	if dom == "" {
+		return nil
+	}
+	srv := strings.TrimSpace(dnsServer)
+	if srv != "" && !strings.Contains(srv, ":") {
+		srv = net.JoinHostPort(srv, "53")
+	}
+	cacheKey := dom + "|" + srv
+
+	now := time.Now()
+	h.lookupMu.RLock()
+	ent, ok := h.lookupCache[cacheKey]
+	h.lookupMu.RUnlock()
+	if ok && now.Before(ent.expiresAt) {
+		if ent.failed {
+			return nil
+		}
+		cp := make([]string, len(ent.ips))
+		copy(cp, ent.ips)
+		return cp
+	}
+
+	select {
+	case h.verifySem <- struct{}{}:
+		defer func() { <-h.verifySem }()
+	default:
+		return nil
+	}
+
+	timeout := h.cfg.VerifyTimeout
+	if timeout <= 0 || timeout > 500*time.Millisecond {
+		timeout = 500 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	res := h.resolver
+	if srv != "" || res == nil {
+		targetSrv := srv
+		if targetSrv == "" {
+			targetSrv = strings.TrimSpace(h.cfg.UpstreamDNS)
+		}
+		res = &net.Resolver{
+			PreferGo: true,
+			Dial: func(dctx context.Context, network, address string) (net.Conn, error) {
+				dst := address
+				if targetSrv != "" {
+					dst = targetSrv
+				}
+				if h.protectedDial != nil {
+					return h.protectedDial(dctx, network, dst)
+				}
+				var d net.Dialer
+				return d.DialContext(dctx, network, dst)
+			},
+		}
+	}
+
+	addrs, err := res.LookupIPAddr(ctx, dom)
+	if err != nil || len(addrs) == 0 {
+		h.storeLookupEntry(cacheKey, &lookupEntry{failed: true, expiresAt: now.Add(30 * time.Second)}, now)
+		return nil
+	}
+	ips := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP != nil {
+			ips = append(ips, a.IP.String())
+		}
+	}
+	h.storeLookupEntry(cacheKey, &lookupEntry{ips: ips, expiresAt: now.Add(5 * time.Minute)}, now)
+	cp := make([]string, len(ips))
+	copy(cp, ips)
+	return cp
+}
+
+func (h *Hub) storeLookupEntry(key string, entry *lookupEntry, now time.Time) {
+	h.lookupMu.Lock()
+	defer h.lookupMu.Unlock()
+	if len(h.lookupCache) >= 2048 {
+		for k, v := range h.lookupCache {
+			if now.After(v.expiresAt) {
+				delete(h.lookupCache, k)
+			}
+		}
+		if len(h.lookupCache) >= 2048 {
+			dropped := 0
+			for k := range h.lookupCache {
+				delete(h.lookupCache, k)
+				dropped++
+				if dropped >= 512 {
+					break
+				}
+			}
+		}
+	}
+	h.lookupCache[key] = entry
+}
+
+const maxDynamicBlockedIPs = 4096
+
+// BlockIP inserts an IP into the bounded runtime dynamic blocklist.
+func (h *Hub) BlockIP(ip net.IP, reason string, ttl time.Duration) error {
+	if ip == nil {
+		return net.InvalidAddrError("nil ip")
+	}
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	now := time.Now()
+	key := ip.String()
+
+	h.blockMu.Lock()
+	defer h.blockMu.Unlock()
+	for k, e := range h.blocked {
+		if now.After(e.ExpiresAt) {
+			delete(h.blocked, k)
+		}
+	}
+	if len(h.blocked) >= maxDynamicBlockedIPs {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range h.blocked {
+			if oldestKey == "" || e.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.ExpiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(h.blocked, oldestKey)
+		}
+	}
+	if reason == "" {
+		reason = "manual-block"
+	}
+	h.blocked[key] = pkgintel.BlockedEntry{
+		IP:        key,
+		Reason:    reason,
+		AddedAt:   now,
+		ExpiresAt: now.Add(ttl),
+	}
+	return nil
+}
+
+// UnblockIP removes an IP from the runtime dynamic blocklist.
+func (h *Hub) UnblockIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	h.blockMu.Lock()
+	defer h.blockMu.Unlock()
+	key := ip.String()
+	_, ok := h.blocked[key]
+	if ok {
+		delete(h.blocked, key)
+	}
+	return ok
+}
+
+// IsBlockedIP reports whether ip is currently blocked in the runtime dynamic blocklist.
+func (h *Hub) IsBlockedIP(ip net.IP) (bool, string) {
+	if ip == nil {
+		return false, ""
+	}
+	now := time.Now()
+	h.blockMu.RLock()
+	ent, ok := h.blocked[ip.String()]
+	h.blockMu.RUnlock()
+	if !ok || now.After(ent.ExpiresAt) {
+		return false, ""
+	}
+	return true, ent.Reason
+}
+
+// ListBlockedIPs returns all active non-expired runtime blocklist entries.
+func (h *Hub) ListBlockedIPs() []pkgintel.BlockedEntry {
+	now := time.Now()
+	h.blockMu.Lock()
+	defer h.blockMu.Unlock()
+	out := make([]pkgintel.BlockedEntry, 0, len(h.blocked))
+	for k, e := range h.blocked {
+		if now.After(e.ExpiresAt) {
+			delete(h.blocked, k)
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // ReloadLists loads named offline IP/CIDR and domain list files atomically.

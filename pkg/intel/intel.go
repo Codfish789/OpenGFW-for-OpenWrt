@@ -17,9 +17,17 @@ const (
 	SNIUnknown    SNIConsistency = "unknown"    // Insufficient evidence (e.g. verification timed out)
 )
 
+// BlockedEntry represents a dynamically blocked IP address managed via API/CLI/LuCI.
+type BlockedEntry struct {
+	IP        string    `json:"ip"`
+	Reason    string    `json:"reason,omitempty"`
+	AddedAt   time.Time `json:"added_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 // Hub provides thread-safe cross-layer network intelligence shared across
 // analyzers and workers (DNS snooping cache, SNI-IP consistency verifier,
-// and UDP port-hopping detector).
+// UDP port-hopping detector, GeoIP/GeoSite databases, and dynamic IP blocklist).
 type Hub interface {
 	// RecordDNS records a forward DNS resolution (domain -> IPs) with TTL.
 	RecordDNS(domain string, ips []net.IP, ttl time.Duration)
@@ -58,4 +66,25 @@ type Hub interface {
 
 	// DomainInList reports whether domain matches a named offline domain suffix list.
 	DomainInList(domain, listName string) bool
+
+	// MatchGeoIP reports whether ip belongs to a V2Ray geoip.dat country/category code.
+	MatchGeoIP(ip net.IP, code string) bool
+
+	// MatchGeoSite reports whether domain matches a V2Ray geosite.dat tag (supports tag@attr and tag@!attr).
+	MatchGeoSite(domain, tag string) bool
+
+	// LookupDNS performs a bounded, NFQUEUE-bypassed DNS lookup for policy expr rules.
+	LookupDNS(domain, dnsServer string) []string
+
+	// BlockIP inserts an IP into the bounded runtime dynamic blocklist.
+	BlockIP(ip net.IP, reason string, ttl time.Duration) error
+
+	// UnblockIP removes an IP from the runtime dynamic blocklist.
+	UnblockIP(ip net.IP) bool
+
+	// IsBlockedIP reports whether ip is currently dynamically blocked along with its reason.
+	IsBlockedIP(ip net.IP) (bool, string)
+
+	// ListBlockedIPs returns all active non-expired runtime dynamic blocklist entries.
+	ListBlockedIPs() []BlockedEntry
 }

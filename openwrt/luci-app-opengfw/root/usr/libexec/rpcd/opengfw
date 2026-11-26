@@ -28,11 +28,14 @@ case "$1" in
   "audit": { "limit": 100, "protocol": "", "action": "", "query": "" },
   "routes": {},
   "targets": {},
+  "blocklist": {},
   "set_mode": { "mode": "smart" },
   "clear_audit": {},
   "sync_wan": {},
   "route_add": { "target": "wan2", "dst_ip": "" },
   "route_del": { "target": "wan2", "key": "" },
+  "block_add": { "ip": "", "reason": "" },
+  "block_del": { "ip": "" },
   "service_action": { "cmd": "reload" }
 }
 EOF
@@ -72,6 +75,13 @@ EOF
 					"$PROG" ctl -s "$SOCK" targets 2>/dev/null || echo '{"targets":[]}'
 				else
 					echo '{"targets":[]}'
+				fi
+				;;
+			blocklist)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" blocklist 2>/dev/null || echo '{"entries":[]}'
+				else
+					echo '{"entries":[]}'
 				fi
 				;;
 			set_mode)
@@ -123,6 +133,29 @@ EOF
 				json_get_var key key ""
 				if is_running && is_safe_token "$target" && is_safe_token "$key"; then
 					"$PROG" ctl -s "$SOCK" route-del "$target" "$key" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			block_add)
+				read -r input
+				json_load "$input"
+				json_get_var ip ip ""
+				json_get_var reason reason "luci-audit-block"
+				reason="$(printf '%s' "$reason" | tr -cd 'a-zA-Z0-9_.: -')"
+				[ -n "$reason" ] || reason="luci-audit-block"
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" block-add "$ip" "$reason" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			block_del)
+				read -r input
+				json_load "$input"
+				json_get_var ip ip ""
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" block-del "$ip" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi

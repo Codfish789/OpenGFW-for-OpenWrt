@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +68,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/v1/routing/sync", s.handleRoutingSync)
 	mux.HandleFunc("/api/v1/routing/add", s.handleRoutingAdd)
 	mux.HandleFunc("/api/v1/routing/remove", s.handleRoutingRemove)
+	mux.HandleFunc("/api/v1/blocklist", s.handleBlocklist)
+	mux.HandleFunc("/api/v1/blocklist/add", s.handleBlocklistAdd)
+	mux.HandleFunc("/api/v1/blocklist/remove", s.handleBlocklistRemove)
 
 	return s.authMiddleware(mux)
 }
@@ -161,12 +165,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	var dnsCacheSize int
 	var inWarmup bool
+	var blockedCount int
 	if s.ctrl.Intel != nil {
 		dnsCacheSize = s.ctrl.Intel.DNSCacheSize()
 		inWarmup = s.ctrl.Intel.InWarmup()
+		blockedCount = len(s.ctrl.Intel.ListBlockedIPs())
 	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"running":             true,
+		"pid":                 os.Getpid(),
 		"version":             s.ctrl.Version,
 		"backend":             s.ctrl.Backend,
 		"mode":                mode,
@@ -174,7 +183,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"wan_targets":         targets,
 		"active_routes_count": activeCount,
 		"dns_cache_entries":   dnsCacheSize,
+		"blocked_ips_count":   blockedCount,
 		"in_warmup":           inWarmup,
+		"heap_alloc_bytes":    ms.HeapAlloc,
+		"sys_bytes":           ms.Sys,
+		"goroutines":          runtime.NumGoroutine(),
 	})
 }
 
@@ -188,9 +201,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		activeRoutes = len(s.ctrl.Router.ActiveRoutes())
 	}
 	var dnsCacheSize int
+	var blockedCount int
 	if s.ctrl.Intel != nil {
 		dnsCacheSize = s.ctrl.Intel.DNSCacheSize()
+		blockedCount = len(s.ctrl.Intel.ListBlockedIPs())
 	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
 
 	var b strings.Builder
 	b.WriteString("# HELP opengfw_uptime_seconds Daemon uptime in seconds.\n")
@@ -226,6 +243,18 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	b.WriteString("# HELP opengfw_dns_cache_entries Active IP entries in snooped DNS cache.\n")
 	b.WriteString("# TYPE opengfw_dns_cache_entries gauge\n")
 	b.WriteString("opengfw_dns_cache_entries " + strconv.Itoa(dnsCacheSize) + "\n")
+	b.WriteString("# HELP opengfw_dynamic_blocklist_entries Active IPs in runtime dynamic blocklist.\n")
+	b.WriteString("# TYPE opengfw_dynamic_blocklist_entries gauge\n")
+	b.WriteString("opengfw_dynamic_blocklist_entries " + strconv.Itoa(blockedCount) + "\n")
+	b.WriteString("# HELP opengfw_go_heap_alloc_bytes Current Go heap allocation in bytes.\n")
+	b.WriteString("# TYPE opengfw_go_heap_alloc_bytes gauge\n")
+	b.WriteString("opengfw_go_heap_alloc_bytes " + strconv.FormatUint(ms.HeapAlloc, 10) + "\n")
+	b.WriteString("# HELP opengfw_go_sys_bytes Total bytes of memory obtained from the OS.\n")
+	b.WriteString("# TYPE opengfw_go_sys_bytes gauge\n")
+	b.WriteString("opengfw_go_sys_bytes " + strconv.FormatUint(ms.Sys, 10) + "\n")
+	b.WriteString("# HELP opengfw_go_goroutines Number of live goroutines.\n")
+	b.WriteString("# TYPE opengfw_go_goroutines gauge\n")
+	b.WriteString("opengfw_go_goroutines " + strconv.Itoa(runtime.NumGoroutine()) + "\n")
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -404,6 +433,76 @@ func (s *Server) handleRoutingRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+func (s *Server) handleBlocklist(w http.ResponseWriter, _ *http.Request) {
+	var entries []pkgintel.BlockedEntry
+	if s.ctrl.Intel != nil {
+		entries = s.ctrl.Intel.ListBlockedIPs()
+	}
+	if entries == nil {
+		entries = []pkgintel.BlockedEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) handleBlocklistAdd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req struct {
+		IP         string `json:"ip"`
+		Reason     string `json:"reason"`
+		TTLSeconds int    `json:"ttl_seconds"`
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ip := net.ParseIP(strings.TrimSpace(req.IP))
+	if ip == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ip"})
+		return
+	}
+	if s.ctrl.Intel == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "intel hub unavailable"})
+		return
+	}
+	ttl := 24 * time.Hour
+	if req.TTLSeconds > 0 {
+		ttl = time.Duration(req.TTLSeconds) * time.Second
+	}
+	if err := s.ctrl.Intel.BlockIP(ip, strings.TrimSpace(req.Reason), ttl); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "blocked", "ip": ip.String()})
+}
+
+func (s *Server) handleBlocklistRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req struct {
+		IP string `json:"ip"`
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ip := net.ParseIP(strings.TrimSpace(req.IP))
+	if ip == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ip"})
+		return
+	}
+	if s.ctrl.Intel == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "intel hub unavailable"})
+		return
+	}
+	removed := s.ctrl.Intel.UnblockIP(ip)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "unblocked", "removed": removed})
 }
 
 func isValidRouteKey(k string) bool {

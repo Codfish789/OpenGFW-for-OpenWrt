@@ -141,3 +141,22 @@
       aaaa: "::"
       ttl: 60
   expr: domain_match(dns.qname, "*.blocked.example")
+
+# Example: Zero-reconnect Pre-Route DNS-to-PBR using V2Ray geosite.dat / geoip.dat
+# When enabled, resolved IPs are pre-inserted into wan2's kernel set on DNS reply
+# before the client sends TCP SYN #1!
+- name: preroute-geosite-to-wan2
+  enabled: false
+  protocol: tls
+  action: route
+  route_target: wan2
+  log: true
+  expr: tls != nil && geosite(tls.req.sni, "google@!cn")
+
+# Example: Multi-port / port-range whitelist using port_in()
+- name: allow-voice-and-game-ports
+  enabled: false
+  protocol: system
+  action: allow
+  log: false
+  expr: proto == "udp" && port_in(port.dst, "3478-3497,5060,20000-30000")

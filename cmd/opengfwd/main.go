@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	Version   = "0.3.0"
+	Version   = "0.4.0"
 	GitCommit = "dev"
 	BuildDate = "unknown"
 )
@@ -82,7 +82,7 @@ func usage() {
 Usage:
   opengfwd run      -c <config.yaml> [-r <rules.yaml>]
   opengfwd validate -c <config.yaml> [-r <rules.yaml>]
-  opengfwd ctl      [-s /var/run/opengfw.sock] <status|audit|clear-audit|reload|sync-wan|routes|targets|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>>
+  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>>
   opengfwd version
 `, Version)
 }
@@ -155,6 +155,9 @@ func cmdValidate(args []string) error {
 	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
 		return fmt.Errorf("validate offline IP/domain lists: %w", err)
 	}
+	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {
+		return fmt.Errorf("validate geoip/geosite databases: %w", err)
+	}
 	pol, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
 	if err != nil {
 		return err
@@ -195,6 +198,9 @@ func cmdRun(args []string) error {
 	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
 		return fmt.Errorf("load offline IP/domain lists: %w", err)
 	}
+	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {
+		return fmt.Errorf("load geoip/geosite databases: %w", err)
+	}
 	auditRec := audit.NewRingRecorder(cfg.Audit.RingSize)
 	pbr := routing.NewManager(cfg.Routing, logger, nil)
 	if cfg.Routing.Enabled {
@@ -234,6 +240,9 @@ func cmdRun(args []string) error {
 		}
 		if err := hub.ReloadLists(newCfg.Intel.IPLists, newCfg.Intel.DomainLists); err != nil {
 			return fmt.Errorf("reload offline IP/domain lists: %w", err)
+		}
+		if err := hub.ReloadGeoData(newCfg.Intel.GeoIPFile, newCfg.Intel.GeoSiteFile); err != nil {
+			return fmt.Errorf("reload geoip/geosite databases: %w", err)
 		}
 		if newCfg.Routing.Enabled {
 			if err := pbr.ApplyTargets(newCfg.Routing.Targets); err != nil {
@@ -367,6 +376,26 @@ func cmdCtl(args []string) error {
 		method = http.MethodPost
 		endpoint = "/api/v1/routing/remove"
 		body = map[string]string{"target": rem[1], "key": rem[2]}
+	case "blocklist":
+		endpoint = "/api/v1/blocklist"
+	case "block-add":
+		if len(rem) < 2 {
+			return fmt.Errorf("block-add requires <ip> [reason]")
+		}
+		reason := "cli-block"
+		if len(rem) >= 3 {
+			reason = strings.Join(rem[2:], " ")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/blocklist/add"
+		body = map[string]string{"ip": rem[1], "reason": reason}
+	case "block-del":
+		if len(rem) < 2 {
+			return fmt.Errorf("block-del requires <ip>")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/blocklist/remove"
+		body = map[string]string{"ip": rem[1]}
 	default:
 		return fmt.Errorf("unknown ctl command %q", rem[0])
 	}

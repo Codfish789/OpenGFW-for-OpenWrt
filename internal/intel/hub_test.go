@@ -98,3 +98,44 @@ func TestPortHoppingSlidingWindow(t *testing.T) {
 		t.Fatalf("expected expired window reset to n=1 hopping=false, got n=%d hopping=%v", n, hopping)
 	}
 }
+
+func TestDynamicBlocklistAndGeoIntegration(t *testing.T) {
+	hub := NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	geoIP, err := ParseGeoIPData(buildTestGeoIPDat())
+	if err != nil {
+		t.Fatal(err)
+	}
+	geoSite, err := ParseGeoSiteData(buildTestGeoSiteDat())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.SetGeoIP(geoIP)
+	hub.SetGeoSite(geoSite)
+
+	if !hub.MatchGeoIP(net.ParseIP("1.2.4.55"), "cn") {
+		t.Fatalf("expected hub.MatchGeoIP cn hit")
+	}
+	if !hub.MatchGeoSite("dl.google.cn", "google@cn") {
+		t.Fatalf("expected hub.MatchGeoSite google@cn hit")
+	}
+
+	targetIP := net.ParseIP("203.0.113.77")
+	if blocked, _ := hub.IsBlockedIP(targetIP); blocked {
+		t.Fatalf("IP should not be blocked initially")
+	}
+	if err := hub.BlockIP(targetIP, "audit-1click", time.Hour); err != nil {
+		t.Fatalf("BlockIP failed: %v", err)
+	}
+	if blocked, reason := hub.IsBlockedIP(targetIP); !blocked || reason != "audit-1click" {
+		t.Fatalf("expected IP to be blocked with reason audit-1click, got blocked=%v reason=%q", blocked, reason)
+	}
+	if len(hub.ListBlockedIPs()) != 1 {
+		t.Fatalf("expected 1 entry in ListBlockedIPs")
+	}
+	if !hub.UnblockIP(targetIP) {
+		t.Fatalf("expected UnblockIP to return true")
+	}
+	if blocked, _ := hub.IsBlockedIP(targetIP); blocked {
+		t.Fatalf("IP should no longer be blocked after UnblockIP")
+	}
+}

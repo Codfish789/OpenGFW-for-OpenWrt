@@ -13,10 +13,11 @@ flowchart LR
     ROUTE -- "Matched mark 0x30000" --> WAN2["Alternate WAN (table 201)"]
 ```
 
-### Handling TCP vs. UDP Connections
+### Handling TCP vs. UDP Connections (and Zero-Reconnect DNS Pre-Routing)
 
+* **Pre-Route DNS-to-PBR (Zero-Reconnect TCP Steering)**: For domain, `geosite()`, or `geoip()` multi-WAN `route` rules, `opengfwd` inspects live DNS `A`/`AAAA` answers and immediately inserts matching resolved public IPs into the target WAN's kernel set via pure Netlink **before** the client sends TCP `SYN #1`. The very first TCP connection therefore exits directly over **WAN2** with **0 ms reconnect latency** and zero TCP RST.
 * **UDP & First-Packet Matches**: Because inspection runs in `PREROUTING` (before routing), UDP tunnels (WireGuard, OpenVPN-UDP, Hysteria 2, QUIC) can be marked and steered onto the alternate WAN immediately.
-* **Already-Established TCP Flows (e.g., VLESS+REALITY / Trojan / TLS)**:
+* **Already-Established Protocol-Detected TCP Flows (e.g., VLESS+REALITY / Trojan)**:
   1. The TCP 3-way handshake (`SYN`/`SYN-ACK`) completes before the TLS `ClientHello` arrives, so the initial handshake used the primary WAN's NAT IP.
   2. When DPI detects the protocol on `ClientHello`, `internal/routing` inserts the destination (`dst_ip`, `dst_endpoint`, or `src_dst_ip`) into the target WAN's kernel dynamic set (`pbr4_<target>` / `pbr6_<target>`) with a configurable TTL (default `30m`).
   3. With `reset_tcp_on_reroute: true`, the engine issues a single TCP RST for the old primary-WAN socket. The client automatically reconnects within milliseconds—and the **new TCP SYN matches the PREROUTING set**, receives the target WAN `fwmark`, and establishes cleanly over **WAN2**!

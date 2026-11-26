@@ -3,6 +3,8 @@
 package policy
 
 import (
+	"net"
+
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -33,6 +35,10 @@ type Engine interface {
 	ActiveAnalyzers() []analyzer.Analyzer
 	// Evaluate runs compiled rules in priority order against the flow's properties.
 	Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) Decision
+	// EvaluatePreRouteDomain checks whether a snooped DNS answer (domain -> resolvedIP)
+	// matches a domain/geo-scoped multi-WAN route rule so kernel PBR sets can be
+	// pre-populated before the client sends TCP SYN #1.
+	EvaluatePreRouteDomain(meta protocol.FlowMeta, domain string, resolvedIP net.IP) Decision
 	// Mode returns the current operating mode (smart / audit / strict).
 	Mode() protocol.Mode
 	// SetMode switches the operating mode atomically without dropping connections.

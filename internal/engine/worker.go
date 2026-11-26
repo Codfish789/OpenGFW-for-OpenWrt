@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -177,6 +178,101 @@ func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDec
 	}
 }
 
+func (w *worker) checkDynamicBlock(meta protocol.FlowMeta, mode protocol.Mode) (protocol.VerdictDecision, bool) {
+	if w.intel == nil {
+		return protocol.VerdictDecision{}, false
+	}
+	if blocked, reason := w.intel.IsBlockedIP(meta.DstIP); blocked {
+		dec := pkgpolicy.Decision{
+			Action:           protocol.ActionBlock,
+			RuleName:         "dynamic-blocklist",
+			DetectedProtocol: "blocklist",
+			Detail:           "dst=" + meta.DstIP.String() + " reason=" + reason,
+			Log:              true,
+		}
+		return w.resolveDisposition(meta, dec, mode)
+	}
+	if blocked, reason := w.intel.IsBlockedIP(meta.SrcIP); blocked {
+		dec := pkgpolicy.Decision{
+			Action:           protocol.ActionBlock,
+			RuleName:         "dynamic-blocklist",
+			DetectedProtocol: "blocklist",
+			Detail:           "src=" + meta.SrcIP.String() + " reason=" + reason,
+			Log:              true,
+		}
+		return w.resolveDisposition(meta, dec, mode)
+	}
+	return protocol.VerdictDecision{}, false
+}
+
+// preRouteFromDNS inspects decoded DNS responses and pre-populates kernel multi-WAN
+// PBR sets before the client sends TCP SYN #1, eliminating first-connection RST latency.
+func (w *worker) preRouteFromDNS(meta protocol.FlowMeta, bag protocol.PropertyBag, pol pkgpolicy.Engine) {
+	if w.router == nil || pol == nil {
+		return
+	}
+	dnsProps := bag["dns"]
+	if dnsProps == nil || !dnsProps.Bool("qr") {
+		return
+	}
+	qname := dnsProps.String("qname")
+	rawIPs, ok := dnsProps["resolved_ips"].([]string)
+	if qname == "" || !ok || len(rawIPs) == 0 {
+		return
+	}
+
+	mode := pol.Mode()
+	enforced := mode != protocol.ModeAudit
+	limit := len(rawIPs)
+	if limit > 16 {
+		limit = 16
+	}
+
+	for _, ipStr := range rawIPs[:limit] {
+		ip := net.ParseIP(ipStr)
+		if ip == nil || (w.intel != nil && w.intel.IsPrivateOrLocal(ip)) {
+			continue
+		}
+		probeMeta := protocol.FlowMeta{
+			StreamID: meta.StreamID,
+			Proto:    protocol.ProtoTCP,
+			SrcIP:    meta.SrcIP,
+			DstIP:    ip,
+			DstPort:  443,
+		}
+		dec := pol.EvaluatePreRouteDomain(probeMeta, qname, ip)
+		if dec.Action != protocol.ActionRoute || dec.RouteTarget == "" {
+			continue
+		}
+		if enforced {
+			if _, _, err := w.router.RouteFlow(dec.RouteTarget, probeMeta, dec.RuleName+":dns-preroute"); err != nil {
+				w.logger.Warn("dns pre-route failed",
+					slog.String("qname", qname),
+					slog.String("ip", ipStr),
+					slog.String("target", dec.RouteTarget),
+					slog.Any("err", err))
+				continue
+			}
+		}
+		if w.audit != nil {
+			w.audit.Record(pkgaudit.Event{
+				Timestamp:        time.Now(),
+				Transport:        "dns",
+				SrcIP:            meta.SrcIP.String(),
+				DstIP:            ipStr,
+				DetectedProtocol: "dns_preroute",
+				RuleName:         dec.RuleName,
+				Action:           "preroute",
+				Enforced:         enforced,
+				RouteTarget:      dec.RouteTarget,
+				Detail:           dec.Detail,
+				Mode:             mode,
+			})
+			w.audit.IncDisposition(protocol.ActionRoute, "dns_preroute", dec.RouteTarget, enforced)
+		}
+	}
+}
+
 func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.LogMatch, logged map[string]struct{}, mode protocol.Mode) {
 	if w.audit == nil || len(matches) == 0 {
 		return
@@ -253,6 +349,11 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 			w.logger.Warn("route action matched without configured router/target; allowing flow",
 				slog.String("rule", dec.RuleName), slog.String("target", dec.RouteTarget))
 			return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}, true
+		}
+		// Never steer a local LAN DNS resolver IP into a WAN PBR set on a dns.qname rule;
+		// preRouteFromDNS already steers the resolved public IPs cleanly.
+		if dec.DetectedProtocol == "dns" && meta.DstPort == 53 && w.intel != nil && w.intel.IsPrivateOrLocal(meta.DstIP) {
+			return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}, false
 		}
 		mark, resetTCP, err := w.router.RouteFlow(dec.RouteTarget, meta, dec.RuleName)
 		if err != nil {

@@ -78,6 +78,8 @@ type IntelConfig struct {
 	SharedCDNCIDRs       []string          `yaml:"shared_cdn_cidrs,omitempty" json:"shared_cdn_cidrs,omitempty"`
 	IPLists              map[string]string `yaml:"ip_lists,omitempty" json:"ip_lists,omitempty"`
 	DomainLists          map[string]string `yaml:"domain_lists,omitempty" json:"domain_lists,omitempty"`
+	GeoIPFile            string            `yaml:"geoip_file,omitempty" json:"geoip_file,omitempty"`
+	GeoSiteFile          string            `yaml:"geosite_file,omitempty" json:"geosite_file,omitempty"`
 }
 
 // RoutingConfig configures multi-WAN Policy-Based Routing (PBR).

@@ -4,20 +4,67 @@ package intel
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 )
 
-// IPSet matches IPv4/IPv6 addresses against exact IPs and CIDR prefixes with zero external dependencies.
-type IPSet struct {
-	exact    map[netip.Addr]struct{}
-	prefixes []netip.Prefix
+type v4Range struct {
+	start uint32
+	end   uint32
 }
 
-// NewIPSet parses a slice of IP or CIDR strings into an IPSet.
+type u128 struct {
+	hi uint64
+	lo uint64
+}
+
+func (a u128) cmp(b u128) int {
+	if a.hi < b.hi {
+		return -1
+	}
+	if a.hi > b.hi {
+		return 1
+	}
+	if a.lo < b.lo {
+		return -1
+	}
+	if a.lo > b.lo {
+		return 1
+	}
+	return 0
+}
+
+func (a u128) addOne() (u128, bool) {
+	if a.lo == ^uint64(0) {
+		if a.hi == ^uint64(0) {
+			return a, false
+		}
+		return u128{hi: a.hi + 1, lo: 0}, true
+	}
+	return u128{hi: a.hi, lo: a.lo + 1}, true
+}
+
+type v6Range struct {
+	start u128
+	end   u128
+}
+
+// IPSet matches IPv4/IPv6 addresses against exact IPs and CIDR prefixes with zero
+// external dependencies. Once finalized via Finalize (done automatically by NewIPSet
+// and LoadIPSetFile), lookups run in O(log N) binary search with zero allocations.
+type IPSet struct {
+	exact    map[netip.Addr]struct{}
+	v4Ranges []v4Range
+	v6Ranges []v6Range
+	sorted   bool
+}
+
+// NewIPSet parses a slice of IP or CIDR strings into a finalized IPSet.
 func NewIPSet(entries []string) (*IPSet, error) {
 	s := &IPSet{exact: make(map[netip.Addr]struct{})}
 	for _, line := range entries {
@@ -25,6 +72,7 @@ func NewIPSet(entries []string) (*IPSet, error) {
 			return nil, err
 		}
 	}
+	s.Finalize()
 	return s, nil
 }
 
@@ -49,7 +97,11 @@ func LoadIPSetFile(path string) (*IPSet, error) {
 			return nil, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 		}
 	}
-	return s, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	s.Finalize()
+	return s, nil
 }
 
 // Add inserts a single IP address or CIDR block.
@@ -63,15 +115,119 @@ func (s *IPSet) Add(raw string) error {
 		if err != nil {
 			return fmt.Errorf("invalid CIDR %q: %w", raw, err)
 		}
-		s.prefixes = append(s.prefixes, p.Masked())
+		s.AddPrefix(p)
 		return nil
 	}
 	a, err := netip.ParseAddr(raw)
 	if err != nil {
 		return fmt.Errorf("invalid IP %q: %w", raw, err)
 	}
+	if s.exact == nil {
+		s.exact = make(map[netip.Addr]struct{})
+	}
 	s.exact[a.Unmap()] = struct{}{}
 	return nil
+}
+
+// AddPrefix inserts a validated netip.Prefix directly into the IPSet without string formatting.
+func (s *IPSet) AddPrefix(p netip.Prefix) {
+	if !p.IsValid() {
+		return
+	}
+	p = p.Masked()
+	addr := p.Addr().Unmap()
+	bits := p.Bits()
+	if addr.Is4() {
+		if bits > 32 {
+			bits = 32
+		}
+		b4 := addr.As4()
+		start := binary.BigEndian.Uint32(b4[:])
+		var mask uint32
+		if bits == 0 {
+			mask = 0
+		} else {
+			mask = ^uint32(0) << (32 - bits)
+		}
+		start &= mask
+		end := start | ^mask
+		s.v4Ranges = append(s.v4Ranges, v4Range{start: start, end: end})
+		s.sorted = false
+		return
+	}
+	if addr.Is6() {
+		if bits > 128 {
+			bits = 128
+		}
+		b16 := addr.As16()
+		hi := binary.BigEndian.Uint64(b16[0:8])
+		lo := binary.BigEndian.Uint64(b16[8:16])
+		var maskHi, maskLo uint64
+		switch {
+		case bits == 0:
+			maskHi, maskLo = 0, 0
+		case bits <= 64:
+			maskHi = ^uint64(0) << (64 - bits)
+			maskLo = 0
+		default:
+			maskHi = ^uint64(0)
+			maskLo = ^uint64(0) << (128 - bits)
+		}
+		start := u128{hi: hi & maskHi, lo: lo & maskLo}
+		end := u128{hi: start.hi | ^maskHi, lo: start.lo | ^maskLo}
+		s.v6Ranges = append(s.v6Ranges, v6Range{start: start, end: end})
+		s.sorted = false
+	}
+}
+
+// Finalize sorts and merges overlapping or adjacent CIDR ranges so subsequent
+// concurrent Contains calls execute in O(log N) binary search without locks.
+func (s *IPSet) Finalize() {
+	if s == nil {
+		return
+	}
+	if len(s.v4Ranges) > 1 {
+		sort.Slice(s.v4Ranges, func(i, j int) bool {
+			if s.v4Ranges[i].start != s.v4Ranges[j].start {
+				return s.v4Ranges[i].start < s.v4Ranges[j].start
+			}
+			return s.v4Ranges[i].end < s.v4Ranges[j].end
+		})
+		merged := s.v4Ranges[:1]
+		for _, cur := range s.v4Ranges[1:] {
+			last := &merged[len(merged)-1]
+			if cur.start <= last.end || (last.end < ^uint32(0) && cur.start == last.end+1) {
+				if cur.end > last.end {
+					last.end = cur.end
+				}
+			} else {
+				merged = append(merged, cur)
+			}
+		}
+		s.v4Ranges = merged
+	}
+	if len(s.v6Ranges) > 1 {
+		sort.Slice(s.v6Ranges, func(i, j int) bool {
+			if c := s.v6Ranges[i].start.cmp(s.v6Ranges[j].start); c != 0 {
+				return c < 0
+			}
+			return s.v6Ranges[i].end.cmp(s.v6Ranges[j].end) < 0
+		})
+		merged := s.v6Ranges[:1]
+		for _, cur := range s.v6Ranges[1:] {
+			last := &merged[len(merged)-1]
+			nextEnd, ok := last.end.addOne()
+			if cur.start.cmp(last.end) <= 0 || (ok && cur.start.cmp(nextEnd) == 0) {
+				if cur.end.cmp(last.end) > 0 {
+					last.end = cur.end
+				}
+			} else {
+				merged = append(merged, cur)
+			}
+		}
+		s.v6Ranges = merged
+	}
+	s.sorted = true
 }
 
 // Contains reports whether ip is covered by any exact IP or CIDR in the set.
@@ -84,11 +240,46 @@ func (s *IPSet) Contains(ip net.IP) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	if _, found := s.exact[addr]; found {
-		return true
+	if len(s.exact) > 0 {
+		if _, found := s.exact[addr]; found {
+			return true
+		}
 	}
-	for _, p := range s.prefixes {
-		if p.Contains(addr) {
+	if addr.Is4() {
+		if len(s.v4Ranges) == 0 {
+			return false
+		}
+		b4 := addr.As4()
+		val := binary.BigEndian.Uint32(b4[:])
+		if s.sorted {
+			idx := sort.Search(len(s.v4Ranges), func(i int) bool {
+				return s.v4Ranges[i].end >= val
+			})
+			return idx < len(s.v4Ranges) && s.v4Ranges[idx].start <= val
+		}
+		for _, r := range s.v4Ranges {
+			if val >= r.start && val <= r.end {
+				return true
+			}
+		}
+		return false
+	}
+	if len(s.v6Ranges) == 0 {
+		return false
+	}
+	b16 := addr.As16()
+	val := u128{
+		hi: binary.BigEndian.Uint64(b16[0:8]),
+		lo: binary.BigEndian.Uint64(b16[8:16]),
+	}
+	if s.sorted {
+		idx := sort.Search(len(s.v6Ranges), func(i int) bool {
+			return s.v6Ranges[i].end.cmp(val) >= 0
+		})
+		return idx < len(s.v6Ranges) && s.v6Ranges[idx].start.cmp(val) <= 0
+	}
+	for _, r := range s.v6Ranges {
+		if val.cmp(r.start) >= 0 && val.cmp(r.end) <= 0 {
 			return true
 		}
 	}

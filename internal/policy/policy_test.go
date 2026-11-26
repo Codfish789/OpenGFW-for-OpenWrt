@@ -119,3 +119,103 @@ func TestLogOnlyAuditShieldRule(t *testing.T) {
 		t.Fatalf("expected ActionMaybe + 1 LogMatch for audit-ssh, got %+v", dec)
 	}
 }
+
+func TestGeoPortInLookupAndPreRouteDomain(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	geoIP, err := intel.ParseGeoIPData([]byte{
+		// GeoIPList{entry: GeoIP{country_code:"US", cidr: CIDR{ip: 8.8.8.0, prefix: 24}}}
+		0x0A, 0x0E,
+		0x0A, 0x02, 'U', 'S',
+		0x12, 0x08, 0x0A, 0x04, 8, 8, 8, 0, 0x10, 24,
+	})
+	if err != nil {
+		t.Fatalf("ParseGeoIPData: %v", err)
+	}
+	geoSite, err := intel.ParseGeoSiteData([]byte{
+		// GeoSiteList{entry: GeoSite{country_code:"ai", domain: Domain{type:2(Root), value:"openai.com"}}}
+		0x0A, 0x14,
+		0x0A, 0x02, 'a', 'i',
+		0x12, 0x0E, 0x08, 0x02, 0x12, 0x0A, 'o', 'p', 'e', 'n', 'a', 'i', '.', 'c', 'o', 'm',
+	})
+	if err != nil {
+		t.Fatalf("ParseGeoSiteData: %v", err)
+	}
+	hub.SetGeoIP(geoIP)
+	hub.SetGeoSite(geoSite)
+
+	specs := []RuleSpec{
+		{
+			Name:   "bypass-port-range",
+			Action: "allow",
+			Expr:   `port_in(port.dst, "80,443,20000-30000") && ip.src == "192.168.1.99"`,
+		},
+		{
+			Name:   "allow-direct-openai",
+			Action: "allow",
+			Expr:   `tls != nil && domain_match(tls.sni, "direct.openai.com")`,
+		},
+		{
+			Name:        "route-ai-wan2",
+			Action:      "route",
+			RouteTarget: "wan2",
+			Log:         true,
+			Expr:        `tls != nil && geosite(tls.req.sni, "ai")`,
+		},
+		{
+			Name:        "route-us-wan3",
+			Action:      "route",
+			RouteTarget: "wan3",
+			Expr:        `geoip(ip.dst, "us")`,
+		},
+		{
+			Name:   "lookup-compile-check",
+			Action: "allow",
+			Expr:   `len(lookup("nonexistent.invalid")) > 100 && len(lookup("nonexistent.invalid", "127.0.0.1:53")) > 100`,
+		},
+	}
+
+	eng, err := Compile(specs, analyzers.DefaultRegistry(), nil, hub, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+
+	// DNS analyzer must auto-activate because Pre-Route DNS-to-PBR rules exist.
+	hasDNS := false
+	for _, a := range eng.ActiveAnalyzers() {
+		if a.Name() == "dns" {
+			hasDNS = true
+		}
+	}
+	if !hasDNS {
+		t.Fatalf("expected dns analyzer auto-activated for pre-route rules")
+	}
+
+	// 1. port_in() range matching.
+	decPort := eng.Evaluate(protocol.FlowMeta{
+		Proto: protocol.ProtoUDP, SrcIP: net.ParseIP("192.168.1.99"), DstIP: net.ParseIP("198.51.100.1"), DstPort: 25000,
+	}, protocol.PropertyBag{})
+	if decPort.Action != protocol.ActionAllow || decPort.RuleName != "bypass-port-range" {
+		t.Fatalf("expected port_in range allow, got %+v", decPort)
+	}
+	decPortMiss := eng.Evaluate(protocol.FlowMeta{
+		Proto: protocol.ProtoUDP, SrcIP: net.ParseIP("192.168.1.99"), DstIP: net.ParseIP("198.51.100.1"), DstPort: 30001,
+	}, protocol.PropertyBag{})
+	if decPortMiss.Action != protocol.ActionMaybe {
+		t.Fatalf("port 30001 must not match 20000-30000, got %+v", decPortMiss)
+	}
+
+	// 2. Pre-Route DNS-to-PBR matches geosite("ai") -> wan2, and respects earlier allow rule!
+	baseMeta := protocol.FlowMeta{SrcIP: net.ParseIP("192.168.1.10")}
+	preRoute := eng.EvaluatePreRouteDomain(baseMeta, "api.openai.com", net.ParseIP("104.18.7.192"))
+	if preRoute.Action != protocol.ActionRoute || preRoute.RouteTarget != "wan2" {
+		t.Fatalf("expected pre-route -> wan2 for api.openai.com, got %+v", preRoute)
+	}
+	preAllow := eng.EvaluatePreRouteDomain(baseMeta, "direct.openai.com", net.ParseIP("104.18.7.192"))
+	if preAllow.Action != protocol.ActionAllow {
+		t.Fatalf("expected earlier allow rule to exempt direct.openai.com from pre-route, got %+v", preAllow)
+	}
+	preGeoIP := eng.EvaluatePreRouteDomain(baseMeta, "dns.google", net.ParseIP("8.8.8.8"))
+	if preGeoIP.Action != protocol.ActionRoute || preGeoIP.RouteTarget != "wan3" {
+		t.Fatalf("expected geoip pre-route -> wan3 for 8.8.8.8, got %+v", preGeoIP)
+	}
+}

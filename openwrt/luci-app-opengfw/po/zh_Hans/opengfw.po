@@ -314,3 +314,51 @@ msgstr "智能过滤"
 
 msgid "Strict"
 msgstr "严格防御"
+
+msgid "DNS Warmup"
+msgstr "DNS 预热期"
+
+msgid "Dyn Blocklist"
+msgstr "动态黑名单"
+
+msgid "Global Port / Range Whitelist"
+msgstr "全局端口 / 端口段放行白名单"
+
+msgid "V2Ray GeoIP Database (geoip.dat)"
+msgstr "V2Ray GeoIP 数据库（geoip.dat）"
+
+msgid "V2Ray GeoSite Database (geosite.dat)"
+msgstr "V2Ray GeoSite 数据库（geosite.dat）"
+
+msgid "Transport"
+msgstr "传输协议"
+
+msgid "All"
+msgstr "全部"
+
+msgid "Destination Ports (Optional)"
+msgstr "目标端口 / 端口段（可选）"
+
+msgid "Domain / Wildcard / GeoSite"
+msgstr "域名 / 泛域名 / GeoSite 标签"
+
+msgid "Dynamic Blocklist"
+msgstr "动态黑名单"
+
+msgid "DNS Pre-Route"
+msgstr "DNS 预分流"
+
+msgid "Active Runtime Dynamic Blocklist"
+msgstr "当前生效的实时动态黑名单"
+
+msgid "Blocked IP"
+msgstr "已阻断 IP"
+
+msgid "Reason"
+msgstr "阻断原因"
+
+msgid "Unblock"
+msgstr "解除阻断"
+
+msgid "No active IPs in dynamic blocklist."
+msgstr "当前动态黑名单中无生效条目。"

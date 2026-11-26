@@ -63,6 +63,9 @@ intel:
   #   vps_hosts: "/etc/opengfw/lists/vps_cidrs.txt"
   # domain_lists:
   #   route_wan2: "/etc/opengfw/lists/wan2_domains.txt"
+  # Optional V2Ray geoip.dat / geosite.dat files usable via geoip() / geosite() (pure-Go lazy loader):
+  # geoip_file: "/etc/opengfw/geoip.dat"
+  # geosite_file: "/etc/opengfw/geosite.dat"
 
 # Multi-WAN Policy-Based Routing (PBR)
 # Matched rules with `action: route` steer endpoints to these WAN/tunnel interfaces.

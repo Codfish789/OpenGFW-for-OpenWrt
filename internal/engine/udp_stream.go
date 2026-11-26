@@ -157,7 +157,18 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.Ver
 		return s.finalDec
 	}
 
+	if s.virgin {
+		if vd, final := s.worker.checkDynamicBlock(s.meta, s.policy.Mode()); final {
+			s.virgin = false
+			s.finalized = true
+			s.finalDec = vd
+			s.closeRemaining()
+			return vd
+		}
+	}
+
 	updated := false
+	dnsUpdated := false
 	for i := len(s.active) - 1; i >= 0; i-- {
 		entry := s.active[i]
 		upd, done := entry.stream.Feed(dir, payload)
@@ -171,13 +182,23 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.Ver
 		}
 		if applyPropUpdate(s.bag, entry.name, upd) {
 			updated = true
+			if entry.name == "dns" {
+				dnsUpdated = true
+			}
 		}
 		if applyPropUpdate(s.bag, entry.name, closeUpd) {
 			updated = true
+			if entry.name == "dns" {
+				dnsUpdated = true
+			}
 		}
 		if done {
 			s.active = append(s.active[:i], s.active[i+1:]...)
 		}
+	}
+
+	if dnsUpdated {
+		s.worker.preRouteFromDNS(s.meta, s.bag, s.policy)
 	}
 
 	if updated || s.virgin {

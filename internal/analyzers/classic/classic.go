@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,11 +17,12 @@ import (
 )
 
 // ============================================================================
-// DNS Analyzer (UDP & TCP) — ALSO feeds shared intel.Hub DNS Cache!
+// DNS Analyzer (UDP & TCP) — ALSO feeds shared intel.Hub DNS Cache & Pre-Route PBR
 // ============================================================================
 
 // DNSAnalyzer decodes DNS queries/responses and feeds observed A/AAAA answers
-// into the shared intelligence hub to power REALITY & Hysteria 2 SNI checks.
+// into the shared intelligence hub to power REALITY & Hysteria 2 SNI checks
+// as well as zero-reconnect Pre-Route DNS-to-PBR.
 type DNSAnalyzer struct{}
 
 var (
@@ -149,6 +151,7 @@ func decodeDNSAndFeedIntel(raw []byte, ctx pkganalyzer.Context) (props protocol.
 	}
 
 	var resolvedIPs []net.IP
+	var resolvedIPStrs []string
 	var minTTL uint32 = 300
 	answers := make([]protocol.Props, 0, len(msg.Answers))
 	for _, rr := range msg.Answers {
@@ -161,8 +164,10 @@ func decodeDNSAndFeedIntel(raw []byte, ctx pkganalyzer.Context) (props protocol.
 		switch rr.Type {
 		case layers.DNSTypeA, layers.DNSTypeAAAA:
 			if rr.IP != nil {
-				ap["ip"] = rr.IP.String()
+				ipStr := rr.IP.String()
+				ap["ip"] = ipStr
 				resolvedIPs = append(resolvedIPs, append(net.IP(nil), rr.IP...))
+				resolvedIPStrs = append(resolvedIPStrs, ipStr)
 				if rr.TTL > 0 && rr.TTL < minTTL {
 					minTTL = rr.TTL
 				}
@@ -181,17 +186,21 @@ func decodeDNSAndFeedIntel(raw []byte, ctx pkganalyzer.Context) (props protocol.
 		ctx.Intel.RecordDNS(qname, resolvedIPs, time.Duration(minTTL)*time.Second)
 	}
 
-	return protocol.Props{
+	out := protocol.Props{
 		"id":        msg.ID,
 		"qr":        msg.QR,
 		"qname":     qname,
 		"questions": questions,
 		"answers":   answers,
 	}
+	if len(resolvedIPStrs) > 0 {
+		out["resolved_ips"] = resolvedIPStrs
+	}
+	return out
 }
 
 // ============================================================================
-// HTTP/1.x Analyzer (detects Host, CONNECT proxies, and WebSocket upgrades)
+// HTTP/1.x Analyzer (Request Host/CONNECT/WebSocket + Response Status/Headers)
 // ============================================================================
 
 type HTTPAnalyzer struct{}
@@ -199,14 +208,17 @@ type HTTPAnalyzer struct{}
 var _ pkganalyzer.TCPAnalyzer = (*HTTPAnalyzer)(nil)
 
 func (a *HTTPAnalyzer) Name() string   { return "http" }
-func (a *HTTPAnalyzer) ByteLimit() int { return 8192 }
+func (a *HTTPAnalyzer) ByteLimit() int { return 16384 }
 
 func (a *HTTPAnalyzer) NewTCPStream(_ pkganalyzer.Context) pkganalyzer.TCPStream {
 	return &httpStream{}
 }
 
 type httpStream struct {
-	buf []byte
+	cBuf    []byte
+	sBuf    []byte
+	reqDone bool
+	resDone bool
 }
 
 var httpMethods = [][]byte{
@@ -215,85 +227,161 @@ var httpMethods = [][]byte{
 }
 
 func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
-	if skip != 0 || dir != pkganalyzer.DirClientToServer || len(data) == 0 {
-		return nil, skip != 0
-	}
-	if len(s.buf) == 0 {
-		matched := false
-		for _, m := range httpMethods {
-			if len(data) >= len(m) && bytes.HasPrefix(data, m) {
-				matched = true
-				break
-			}
-			if len(data) < len(m) && bytes.HasPrefix(m, data) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return nil, true
-		}
-	}
-	if len(s.buf)+len(data) > 8192 {
+	if skip != 0 {
 		return nil, true
 	}
-	s.buf = append(s.buf, data...)
-
-	idx := bytes.Index(s.buf, []byte("\r\n\r\n"))
-	if idx < 0 {
+	if len(data) == 0 {
 		return nil, false
 	}
 
-	lines := strings.Split(string(s.buf[:idx]), "\r\n")
-	if len(lines) == 0 {
-		return nil, true
+	if dir == pkganalyzer.DirClientToServer {
+		if s.reqDone {
+			return nil, s.resDone
+		}
+		if len(s.cBuf) == 0 {
+			matched := false
+			for _, m := range httpMethods {
+				if len(data) >= len(m) && bytes.HasPrefix(data, m) {
+					matched = true
+					break
+				}
+				if len(data) < len(m) && bytes.HasPrefix(m, data) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil, true
+			}
+		}
+		if len(s.cBuf)+len(data) > 8192 {
+			return nil, true
+		}
+		s.cBuf = append(s.cBuf, data...)
+		idx := bytes.Index(s.cBuf, []byte("\r\n\r\n"))
+		if idx < 0 {
+			return nil, false
+		}
+		lines := strings.Split(string(s.cBuf[:idx]), "\r\n")
+		if len(lines) == 0 {
+			return nil, true
+		}
+		parts := strings.SplitN(lines[0], " ", 3)
+		if len(parts) < 2 {
+			return nil, true
+		}
+		method, path := parts[0], parts[1]
+		version := ""
+		if len(parts) == 3 {
+			version = parts[2]
+		}
+		headers := parseHTTPHeaders(lines[1:])
+		host := strings.ToLower(headers["host"])
+		if h, _, ok := strings.Cut(host, ":"); ok {
+			host = h
+		}
+		upgrade := strings.ToLower(headers["upgrade"])
+		isWS := upgrade == "websocket"
+		isConnect := method == "CONNECT"
+
+		s.reqDone = true
+		s.cBuf = nil
+		return &protocol.PropUpdate{
+			Op: protocol.UpdateMerge,
+			Props: protocol.Props{
+				"valid":        true,
+				"method":       method,
+				"path":         path,
+				"host":         host,
+				"user_agent":   headers["user-agent"],
+				"is_websocket": isWS,
+				"is_connect":   isConnect,
+				"req": protocol.Props{
+					"method":  method,
+					"path":    path,
+					"version": version,
+					"host":    host,
+					"headers": headers,
+				},
+			},
+		}, s.resDone
 	}
-	parts := strings.SplitN(lines[0], " ", 3)
-	if len(parts) < 2 {
-		return nil, true
+
+	// Server-to-Client HTTP response header inspection.
+	if s.resDone {
+		return nil, s.reqDone
 	}
-	method, path := parts[0], parts[1]
-	headers := make(map[string]string, len(lines))
-	for _, line := range lines[1:] {
-		if k, v, ok := strings.Cut(line, ":"); ok {
-			headers[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	if len(s.sBuf) == 0 {
+		prefix := []byte("HTTP/")
+		if (len(data) >= len(prefix) && !bytes.HasPrefix(data, prefix)) ||
+			(len(data) < len(prefix) && !bytes.HasPrefix(prefix, data)) {
+			s.resDone = true
+			return nil, s.reqDone
 		}
 	}
-
-	host := strings.ToLower(headers["host"])
-	if h, _, ok := strings.Cut(host, ":"); ok {
-		host = h
+	if len(s.sBuf)+len(data) > 8192 {
+		s.resDone = true
+		s.sBuf = nil
+		return nil, s.reqDone
 	}
-	upgrade := strings.ToLower(headers["upgrade"])
-	isWS := upgrade == "websocket"
-	isConnect := method == "CONNECT"
-
+	s.sBuf = append(s.sBuf, data...)
+	idx := bytes.Index(s.sBuf, []byte("\r\n\r\n"))
+	if idx < 0 {
+		return nil, false
+	}
+	lines := strings.Split(string(s.sBuf[:idx]), "\r\n")
+	if len(lines) == 0 {
+		s.resDone = true
+		return nil, s.reqDone
+	}
+	parts := strings.SplitN(lines[0], " ", 3)
+	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+		s.resDone = true
+		return nil, s.reqDone
+	}
+	statusCode, err := strconv.Atoi(parts[1])
+	if err != nil || statusCode < 100 || statusCode > 599 {
+		s.resDone = true
+		return nil, s.reqDone
+	}
+	headers := parseHTTPHeaders(lines[1:])
+	s.resDone = true
+	s.sBuf = nil
 	return &protocol.PropUpdate{
-		Op: protocol.UpdateReplace,
+		Op: protocol.UpdateMerge,
 		Props: protocol.Props{
-			"valid":        true,
-			"method":       method,
-			"path":         path,
-			"host":         host,
-			"user_agent":   headers["user-agent"],
-			"is_websocket": isWS,
-			"is_connect":   isConnect,
-			"req": protocol.Props{
-				"method": method,
-				"path":   path,
-				"host":   host,
+			"resp": protocol.Props{
+				"version":      parts[0],
+				"status":       statusCode,
+				"content_type": headers["content-type"],
+				"server":       headers["server"],
+				"headers":      headers,
 			},
 		},
-	}, true
+	}, s.reqDone
+}
+
+func parseHTTPHeaders(lines []string) map[string]string {
+	headers := make(map[string]string, len(lines))
+	for _, line := range lines {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk != "" && len(headers) < 64 {
+				headers[lk] = strings.TrimSpace(v)
+			}
+		}
+	}
+	return headers
 }
 
 func (s *httpStream) Close(_ bool) *protocol.PropUpdate {
-	s.buf = nil
+	s.cBuf = nil
+	s.sBuf = nil
 	return nil
 }
 
 // ============================================================================
-// SSH Analyzer (TCP)
+// SSH Analyzer (Bidirectional RFC 4253 Client & Server Version Exchange)
 // ============================================================================
 
 type SSHAnalyzer struct{}
@@ -301,47 +389,123 @@ type SSHAnalyzer struct{}
 var _ pkganalyzer.TCPAnalyzer = (*SSHAnalyzer)(nil)
 
 func (a *SSHAnalyzer) Name() string   { return "ssh" }
-func (a *SSHAnalyzer) ByteLimit() int { return 512 }
+func (a *SSHAnalyzer) ByteLimit() int { return 1024 }
 
 func (a *SSHAnalyzer) NewTCPStream(_ pkganalyzer.Context) pkganalyzer.TCPStream {
 	return &sshStream{}
 }
 
 type sshStream struct {
-	buf []byte
+	cBuf       []byte
+	sBuf       []byte
+	clientDone bool
+	serverDone bool
+	sPreLines  int
 }
 
 func (s *sshStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
-	if skip != 0 || dir != pkganalyzer.DirClientToServer || len(data) == 0 {
-		return nil, skip != 0
-	}
-	if len(s.buf)+len(data) > 512 {
+	if skip != 0 {
 		return nil, true
 	}
-	s.buf = append(s.buf, data...)
-	if len(s.buf) >= 4 && !bytes.HasPrefix(s.buf, []byte("SSH-")) {
-		return nil, true
+	if len(data) == 0 {
+		return nil, false
 	}
-	if idx := bytes.IndexByte(s.buf, '\n'); idx >= 0 {
-		banner := strings.TrimSpace(string(s.buf[:idx]))
-		if strings.HasPrefix(banner, "SSH-1.") || strings.HasPrefix(banner, "SSH-2.") {
-			return &protocol.PropUpdate{
-				Op:    protocol.UpdateReplace,
-				Props: protocol.Props{"detected": true, "banner": banner},
-			}, true
+
+	if dir == pkganalyzer.DirClientToServer {
+		if s.clientDone {
+			return nil, s.serverDone
 		}
-		return nil, true
+		if len(s.cBuf)+len(data) > 512 {
+			return nil, true
+		}
+		s.cBuf = append(s.cBuf, data...)
+		if len(s.cBuf) >= 4 && !bytes.HasPrefix(s.cBuf, []byte("SSH-")) {
+			return nil, true
+		}
+		idx := bytes.IndexByte(s.cBuf, '\n')
+		if idx < 0 {
+			return nil, false
+		}
+		banner := strings.TrimSpace(string(s.cBuf[:idx]))
+		parsed, ok := parseSSHBanner(banner)
+		if !ok {
+			return nil, true
+		}
+		s.clientDone = true
+		s.cBuf = nil
+		return &protocol.PropUpdate{
+			Op: protocol.UpdateMerge,
+			Props: protocol.Props{
+				"detected": true,
+				"banner":   banner,
+				"client":   parsed,
+			},
+		}, s.serverDone
 	}
-	return nil, false
+
+	// Server-to-Client SSH banner (RFC 4253 §4.2 allows up to a few optional lines before "SSH-").
+	if s.serverDone {
+		return nil, s.clientDone
+	}
+	if len(s.sBuf)+len(data) > 512 {
+		s.serverDone = true
+		s.sBuf = nil
+		return nil, s.clientDone
+	}
+	s.sBuf = append(s.sBuf, data...)
+	for {
+		idx := bytes.IndexByte(s.sBuf, '\n')
+		if idx < 0 {
+			return nil, false
+		}
+		line := strings.TrimSpace(string(s.sBuf[:idx]))
+		s.sBuf = s.sBuf[idx+1:]
+		if parsed, ok := parseSSHBanner(line); ok {
+			s.serverDone = true
+			s.sBuf = nil
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateMerge,
+				Props: protocol.Props{
+					"detected": true,
+					"server":   parsed,
+				},
+			}, s.clientDone
+		}
+		s.sPreLines++
+		if s.sPreLines >= 4 {
+			s.serverDone = true
+			s.sBuf = nil
+			return nil, s.clientDone
+		}
+	}
+}
+
+func parseSSHBanner(banner string) (protocol.Props, bool) {
+	if !strings.HasPrefix(banner, "SSH-1.") && !strings.HasPrefix(banner, "SSH-2.") {
+		return nil, false
+	}
+	rest := banner[len("SSH-"):]
+	protoVer, tail, ok := strings.Cut(rest, "-")
+	if !ok || protoVer == "" {
+		return nil, false
+	}
+	software, comments, _ := strings.Cut(tail, " ")
+	return protocol.Props{
+		"banner":   banner,
+		"protocol": protoVer,
+		"software": software,
+		"comments": strings.TrimSpace(comments),
+	}, true
 }
 
 func (s *sshStream) Close(_ bool) *protocol.PropUpdate {
-	s.buf = nil
+	s.cBuf = nil
+	s.sBuf = nil
 	return nil
 }
 
 // ============================================================================
-// SOCKS4 / SOCKS4a / SOCKS5 Analyzer (TCP)
+// SOCKS4 / SOCKS4a / SOCKS5 Bidirectional State-Machine Analyzer (TCP)
 // ============================================================================
 
 type SOCKSAnalyzer struct{}
@@ -349,70 +513,324 @@ type SOCKSAnalyzer struct{}
 var _ pkganalyzer.TCPAnalyzer = (*SOCKSAnalyzer)(nil)
 
 func (a *SOCKSAnalyzer) Name() string   { return "socks" }
-func (a *SOCKSAnalyzer) ByteLimit() int { return 512 }
+func (a *SOCKSAnalyzer) ByteLimit() int { return 2048 }
 
 func (a *SOCKSAnalyzer) NewTCPStream(_ pkganalyzer.Context) pkganalyzer.TCPStream {
 	return &socksStream{}
 }
 
+type socksState uint8
+
+const (
+	socksInit socksState = iota
+	socks4WaitResp
+	socks5WaitMethod
+	socks5WaitAuthReq
+	socks5WaitAuthResp
+	socks5WaitReq
+	socks5WaitResp
+	socksDone
+)
+
 type socksStream struct {
-	buf []byte
+	state    socksState
+	cBuf     []byte
+	sBuf     []byte
+	username string
 }
 
 func (s *socksStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
-	if skip != 0 || dir != pkganalyzer.DirClientToServer || len(data) == 0 {
-		return nil, skip != 0
-	}
-	if len(s.buf)+len(data) > 512 {
+	if skip != 0 || s.state == socksDone {
 		return nil, true
 	}
-	s.buf = append(s.buf, data...)
-
-	// SOCKS5 client greeting: VER=0x05, NMETHODS (1..8), METHODS...
-	if s.buf[0] == 0x05 {
-		if len(s.buf) < 2 {
-			return nil, false
-		}
-		nMethods := int(s.buf[1])
-		if nMethods == 0 || nMethods > 8 {
-			return nil, true
-		}
-		if len(s.buf) < 2+nMethods {
-			return nil, false
-		}
-		// Standard SOCKS5 methods are 0x00 (no auth), 0x01 (GSSAPI), 0x02 (user/pass).
-		for _, m := range s.buf[2 : 2+nMethods] {
-			if m > 0x09 && m != 0x80 {
-				return nil, true
-			}
-		}
-		return &protocol.PropUpdate{
-			Op:    protocol.UpdateReplace,
-			Props: protocol.Props{"detected": true, "version": 5},
-		}, true
+	if len(data) == 0 {
+		return nil, false
 	}
 
-	// SOCKS4/4a connect/bind: VER=0x04, CMD=0x01|0x02, DSTPORT(2), DSTIP(4), USERID, 0x00.
-	if s.buf[0] == 0x04 {
-		if len(s.buf) < 9 {
-			return nil, false
-		}
-		if s.buf[1] != 0x01 && s.buf[1] != 0x02 {
+	if dir == pkganalyzer.DirClientToServer {
+		if len(s.cBuf)+len(data) > 1024 {
 			return nil, true
 		}
-		if bytes.IndexByte(s.buf[8:], 0x00) >= 0 {
+		s.cBuf = append(s.cBuf, data...)
+	} else {
+		if len(s.sBuf)+len(data) > 1024 {
+			return nil, true
+		}
+		s.sBuf = append(s.sBuf, data...)
+	}
+
+	switch s.state {
+	case socksInit:
+		if dir != pkganalyzer.DirClientToServer {
+			return nil, false
+		}
+		switch s.cBuf[0] {
+		case 0x05:
+			if len(s.cBuf) < 2 {
+				return nil, false
+			}
+			nMethods := int(s.cBuf[1])
+			if nMethods == 0 || nMethods > 8 {
+				return nil, true
+			}
+			if len(s.cBuf) < 2+nMethods {
+				return nil, false
+			}
+			for _, m := range s.cBuf[2 : 2+nMethods] {
+				if m > 0x09 && m != 0x80 {
+					return nil, true
+				}
+			}
+			s.cBuf = s.cBuf[2+nMethods:]
+			s.state = socks5WaitMethod
+			// Emit immediate detection on greeting so blocking/routing rules fire with zero latency.
 			return &protocol.PropUpdate{
-				Op:    protocol.UpdateReplace,
-				Props: protocol.Props{"detected": true, "version": 4},
+				Op:    protocol.UpdateMerge,
+				Props: protocol.Props{"detected": true, "version": 5},
+			}, false
+		case 0x04:
+			return s.parseSOCKS4Req()
+		default:
+			return nil, true
+		}
+
+	case socks4WaitResp:
+		if dir != pkganalyzer.DirServerToClient {
+			return nil, false
+		}
+		if len(s.sBuf) < 8 {
+			return nil, false
+		}
+		if s.sBuf[0] != 0x00 {
+			return nil, true
+		}
+		rep := int(s.sBuf[1])
+		s.state = socksDone
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateMerge,
+			Props: protocol.Props{"resp": protocol.Props{"rep": rep}},
+		}, true
+
+	case socks5WaitMethod:
+		if dir != pkganalyzer.DirServerToClient {
+			return nil, false
+		}
+		if len(s.sBuf) < 2 {
+			return nil, false
+		}
+		if s.sBuf[0] != 0x05 {
+			return nil, true
+		}
+		method := s.sBuf[1]
+		s.sBuf = s.sBuf[2:]
+		switch method {
+		case 0x00:
+			s.state = socks5WaitReq
+			return s.tryParseSOCKS5Req()
+		case 0x02:
+			s.state = socks5WaitAuthReq
+			return s.tryParseSOCKS5AuthReq()
+		default:
+			s.state = socksDone
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateMerge,
+				Props: protocol.Props{"auth_method": int(method)},
 			}, true
 		}
-		return nil, false
+
+	case socks5WaitAuthReq:
+		if dir != pkganalyzer.DirClientToServer {
+			return nil, false
+		}
+		return s.tryParseSOCKS5AuthReq()
+
+	case socks5WaitAuthResp:
+		if dir != pkganalyzer.DirServerToClient {
+			return nil, false
+		}
+		if len(s.sBuf) < 2 {
+			return nil, false
+		}
+		if s.sBuf[0] != 0x01 {
+			return nil, true
+		}
+		status := s.sBuf[1]
+		s.sBuf = s.sBuf[2:]
+		if status != 0x00 {
+			s.state = socksDone
+			return nil, true
+		}
+		s.state = socks5WaitReq
+		return s.tryParseSOCKS5Req()
+
+	case socks5WaitReq:
+		if dir != pkganalyzer.DirClientToServer {
+			return nil, false
+		}
+		return s.tryParseSOCKS5Req()
+
+	case socks5WaitResp:
+		if dir != pkganalyzer.DirServerToClient {
+			return nil, false
+		}
+		if len(s.sBuf) < 4 {
+			return nil, false
+		}
+		if s.sBuf[0] != 0x05 || s.sBuf[2] != 0x00 {
+			return nil, true
+		}
+		rep := int(s.sBuf[1])
+		s.state = socksDone
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateMerge,
+			Props: protocol.Props{"resp": protocol.Props{"rep": rep}},
+		}, true
 	}
 
 	return nil, true
 }
 
+func (s *socksStream) parseSOCKS4Req() (*protocol.PropUpdate, bool) {
+	if len(s.cBuf) < 9 {
+		return nil, false
+	}
+	cmdCode := s.cBuf[1]
+	if cmdCode != 0x01 && cmdCode != 0x02 {
+		return nil, true
+	}
+	port := binary.BigEndian.Uint16(s.cBuf[2:4])
+	ipBytes := s.cBuf[4:8]
+	nul1 := bytes.IndexByte(s.cBuf[8:], 0x00)
+	if nul1 < 0 {
+		return nil, false
+	}
+	userID := string(s.cBuf[8 : 8+nul1])
+	pos := 8 + nul1 + 1
+
+	addr := net.IP(ipBytes).String()
+	// SOCKS4a domain extension: DSTIP == 0.0.0.x (x != 0)
+	if ipBytes[0] == 0 && ipBytes[1] == 0 && ipBytes[2] == 0 && ipBytes[3] != 0 {
+		if pos >= len(s.cBuf) {
+			return nil, false
+		}
+		nul2 := bytes.IndexByte(s.cBuf[pos:], 0x00)
+		if nul2 < 0 {
+			return nil, false
+		}
+		addr = strings.ToLower(string(s.cBuf[pos : pos+nul2]))
+		pos += nul2 + 1
+	}
+	s.cBuf = s.cBuf[pos:]
+	s.state = socks4WaitResp
+	cmdName := "connect"
+	if cmdCode == 0x02 {
+		cmdName = "bind"
+	}
+	return &protocol.PropUpdate{
+		Op: protocol.UpdateMerge,
+		Props: protocol.Props{
+			"detected": true,
+			"version":  4,
+			"req": protocol.Props{
+				"cmd":      cmdName,
+				"addr":     addr,
+				"port":     int(port),
+				"username": userID,
+			},
+		},
+	}, false
+}
+
+func (s *socksStream) tryParseSOCKS5AuthReq() (*protocol.PropUpdate, bool) {
+	if len(s.cBuf) < 2 {
+		return nil, false
+	}
+	if s.cBuf[0] != 0x01 {
+		return nil, true
+	}
+	uLen := int(s.cBuf[1])
+	if len(s.cBuf) < 2+uLen+1 {
+		return nil, false
+	}
+	pLen := int(s.cBuf[2+uLen])
+	total := 2 + uLen + 1 + pLen
+	if len(s.cBuf) < total {
+		return nil, false
+	}
+	// Never capture or expose the plaintext password in properties or audit logs.
+	s.username = string(s.cBuf[2 : 2+uLen])
+	s.cBuf = s.cBuf[total:]
+	s.state = socks5WaitAuthResp
+	return nil, false
+}
+
+func (s *socksStream) tryParseSOCKS5Req() (*protocol.PropUpdate, bool) {
+	if len(s.cBuf) < 4 {
+		return nil, false
+	}
+	if s.cBuf[0] != 0x05 || s.cBuf[2] != 0x00 {
+		return nil, true
+	}
+	var cmdName string
+	switch s.cBuf[1] {
+	case 0x01:
+		cmdName = "connect"
+	case 0x02:
+		cmdName = "bind"
+	case 0x03:
+		cmdName = "udp_associate"
+	default:
+		return nil, true
+	}
+
+	var addr string
+	var need int
+	switch s.cBuf[3] {
+	case 0x01: // IPv4
+		need = 4 + 4 + 2
+		if len(s.cBuf) < need {
+			return nil, false
+		}
+		addr = net.IP(s.cBuf[4:8]).String()
+	case 0x03: // Domain name
+		if len(s.cBuf) < 5 {
+			return nil, false
+		}
+		dLen := int(s.cBuf[4])
+		need = 5 + dLen + 2
+		if len(s.cBuf) < need {
+			return nil, false
+		}
+		addr = strings.ToLower(string(s.cBuf[5 : 5+dLen]))
+	case 0x04: // IPv6
+		need = 4 + 16 + 2
+		if len(s.cBuf) < need {
+			return nil, false
+		}
+		addr = net.IP(s.cBuf[4:20]).String()
+	default:
+		return nil, true
+	}
+	port := binary.BigEndian.Uint16(s.cBuf[need-2 : need])
+	s.cBuf = s.cBuf[need:]
+	s.state = socks5WaitResp
+
+	reqProps := protocol.Props{
+		"cmd":  cmdName,
+		"addr": addr,
+		"port": int(port),
+	}
+	if s.username != "" {
+		reqProps["username"] = s.username
+	}
+	return &protocol.PropUpdate{
+		Op:    protocol.UpdateMerge,
+		Props: protocol.Props{"req": reqProps},
+	}, false
+}
+
 func (s *socksStream) Close(_ bool) *protocol.PropUpdate {
-	s.buf = nil
+	s.cBuf = nil
+	s.sBuf = nil
 	return nil
 }

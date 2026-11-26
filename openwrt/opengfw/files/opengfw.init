@@ -55,13 +55,17 @@ EOF
 
 append_device_rule() {
 	local cfg="$1"
-	local enabled src action target
+	local enabled src proto ports action target
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 	config_get src "$cfg" src ""
+	config_get proto "$cfg" proto "all"
+	config_get ports "$cfg" ports ""
 	config_get action "$cfg" action "allow"
 	config_get target "$cfg" route_target ""
 	src="$(sanitize_val "$src")"
+	proto="$(sanitize_val "$proto")"
+	ports="$(sanitize_val "$ports")"
 	action="$(sanitize_val "$action")"
 	target="$(sanitize_val "$target")"
 	[ -n "$src" ] || return 0
@@ -70,6 +74,12 @@ append_device_rule() {
 	case "$src" in
 		*/*) expr_str="cidr(ip.src, \"${src}\")" ;;
 	esac
+	case "$proto" in
+		tcp|udp) expr_str="${expr_str} && proto == \"${proto}\"" ;;
+	esac
+	if [ -n "$ports" ]; then
+		expr_str="${expr_str} && port_in(port.dst, \"${ports}\")"
+	fi
 
 	cat >> "$RULES_FILE" <<EOF
 - name: "device-${cfg}"
@@ -98,7 +108,18 @@ append_domain_rule() {
 	sinkhole="$(sanitize_val "$sinkhole")"
 	[ -n "$pattern" ] || return 0
 
+	local is_geosite=0
+	local geosite_tag=""
+	case "$pattern" in
+		geosite:*)
+			is_geosite=1
+			geosite_tag="${pattern#geosite:}"
+			;;
+	esac
+
 	if [ "$action" = "dns_sinkhole" ]; then
+		local dns_expr="domain_match(dns.qname, \"${pattern}\")"
+		[ "$is_geosite" -eq 1 ] && dns_expr="geosite(dns.qname, \"${geosite_tag}\")"
 		cat >> "$RULES_FILE" <<EOF
 - name: "domain-sinkhole-${cfg}"
   protocol: dns
@@ -110,9 +131,14 @@ append_domain_rule() {
       a: "${sinkhole}"
       aaaa: "::"
       ttl: 60
-  expr: 'domain_match(dns.qname, "${pattern}")'
+  expr: '${dns_expr}'
 EOF
 		return 0
+	fi
+
+	local dom_expr="(tls != nil && domain_match(tls.sni, \"${pattern}\")) || (quic != nil && domain_match(quic.sni, \"${pattern}\")) || (http != nil && domain_match(http.host, \"${pattern}\"))"
+	if [ "$is_geosite" -eq 1 ]; then
+		dom_expr="(tls != nil && geosite(tls.sni, \"${geosite_tag}\")) || (quic != nil && geosite(quic.sni, \"${geosite_tag}\")) || (http != nil && geosite(http.host, \"${geosite_tag}\"))"
 	fi
 
 	cat >> "$RULES_FILE" <<EOF
@@ -123,7 +149,7 @@ EOF
 	[ "$action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
 	cat >> "$RULES_FILE" <<EOF
   log: true
-  expr: '(tls != nil && domain_match(tls.sni, "${pattern}")) || (quic != nil && domain_match(quic.sni, "${pattern}")) || (http != nil && domain_match(http.host, "${pattern}"))'
+  expr: '${dom_expr}'
 EOF
 }
 
@@ -172,7 +198,8 @@ EOF
 
 generate_runtime_configs() {
 	local mode hook_mode fw_backend dns_snoop rst qnum qsize ring_size log_level
-	local upstream_verify upstream_dns hop_thresh routing_enabled loose_rp custom_rules
+	local upstream_verify upstream_dns hop_thresh bypass_ports geoip_file geosite_file
+	local routing_enabled loose_rp custom_rules
 
 	mkdir -p "$RUN_DIR"
 
@@ -189,9 +216,16 @@ generate_runtime_configs() {
 	config_get_bool upstream_verify main enable_upstream_verify 1
 	config_get upstream_dns main upstream_dns "127.0.0.1:53"
 	config_get hop_thresh main port_hop_threshold "4"
+	config_get bypass_ports main bypass_ports ""
+	config_get geoip_file main geoip_file ""
+	config_get geosite_file main geosite_file ""
 	config_get_bool routing_enabled main routing_enabled 1
 	config_get_bool loose_rp main loose_rp_filter 1
 	config_get custom_rules main custom_rules_file "/etc/opengfw/custom-rules.yaml"
+
+	bypass_ports="$(sanitize_val "$bypass_ports")"
+	geoip_file="$(sanitize_val "$geoip_file")"
+	geosite_file="$(sanitize_val "$geosite_file")"
 
 	cat > "$CFG_FILE" <<EOF
 # Auto-generated in RAM by /etc/init.d/opengfw (zero flash wear)
@@ -227,6 +261,8 @@ intel:
   port_hop_window: "60s"
   port_hop_threshold: ${hop_thresh}
   port_hop_max_tracked: 4096
+  geoip_file: "${geoip_file}"
+  geosite_file: "${geosite_file}"
 routing:
   enabled: $(bool_yaml "$routing_enabled")
   firewall_backend: "${fw_backend}"
@@ -256,6 +292,16 @@ EOF
   log: false
   expr: 'is_private(ip.dst) && port.src != 53 && port.dst != 53'
 EOF
+
+	if [ -n "$bypass_ports" ]; then
+		cat >> "$RULES_FILE" <<EOF
+- name: "allow-global-bypass-ports"
+  protocol: system
+  action: allow
+  log: false
+  expr: 'port_in(port.dst, "${bypass_ports}") || port_in(port.src, "${bypass_ports}")'
+EOF
+	fi
 
 	config_foreach append_device_rule device_policy
 	config_foreach append_domain_rule domain_rule

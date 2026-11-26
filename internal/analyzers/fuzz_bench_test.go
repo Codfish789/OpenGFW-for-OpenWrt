@@ -63,6 +63,15 @@ func FuzzDNSAndVPNAnalyzers(f *testing.F) {
 		_, _ = ips.Feed(pkganalyzer.DirClientToServer, data)
 		trs := (&trojan.Analyzer{}).NewTCPStream(ctx)
 		_, _ = trs.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
+		sks := (&classic.SOCKSAnalyzer{}).NewTCPStream(ctx)
+		_, _ = sks.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
+		_, _ = sks.Feed(pkganalyzer.DirServerToClient, false, false, 0, data)
+		shs := (&classic.SSHAnalyzer{}).NewTCPStream(ctx)
+		_, _ = shs.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
+		_, _ = shs.Feed(pkganalyzer.DirServerToClient, false, false, 0, data)
+		hts := (&classic.HTTPAnalyzer{}).NewTCPStream(ctx)
+		_, _ = hts.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
+		_, _ = hts.Feed(pkganalyzer.DirServerToClient, false, false, 0, data)
 	})
 }
 

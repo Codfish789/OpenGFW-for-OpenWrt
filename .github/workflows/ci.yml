@@ -40,6 +40,7 @@ jobs:
           go test -run=^$ -fuzz=^FuzzQUICDecryptInitial$ -fuzztime=2s ./internal/analyzers
           go test -run=^$ -fuzz=^FuzzFETAnalyze$ -fuzztime=2s ./internal/analyzers
           go test -run=^$ -fuzz=^FuzzDNSAndVPNAnalyzers$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzGeoDatParsers$ -fuzztime=2s ./internal/intel
 
       - name: Run analyzer benchmark sanity check
         run: go test -run=^$ -bench=. -benchtime=50ms ./internal/analyzers
@@ -56,6 +57,7 @@ jobs:
           sh -n openwrt/opengfw/files/opengfw-fw.sh
           sh -n openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw
           sh -n openwrt/scripts/install.sh
+          sh -n openwrt/scripts/build-ipk.sh
           sh -n openwrt/scripts/build-packages.sh
 
       - name: Validate JSON descriptors

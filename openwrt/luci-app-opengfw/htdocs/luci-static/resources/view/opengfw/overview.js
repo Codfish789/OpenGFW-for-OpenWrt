@@ -40,11 +40,19 @@ var SHIELDS = [
 	['ssh',          'Outbound SSH Tunnel',         'SSH protocol banner detection', false]
 ];
 
+function formatBytesMB(b) {
+	if (!b || b <= 0) return '0.0 MB';
+	return (b / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
 function renderStatusCard(st) {
 	var running = !!st.running;
 	var stats = st.stats || {};
 	var badgeColor = running ? '#2e7d32' : '#c62828';
 	var badgeText = running ? _('RUNNING') : _('STOPPED');
+	var procMeta = running && st.pid
+		? ('PID ' + st.pid + ' · ' + formatBytesMB(st.heap_alloc_bytes) + ' (' + (st.goroutines || 0) + ' gr)')
+		: '';
 
 	return E('div', { 'class': 'cbi-section', 'style': 'padding: 12px 16px;' }, [
 		E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;' }, [
@@ -54,7 +62,9 @@ function renderStatusCard(st) {
 				}, badgeText),
 				E('span', { 'style': 'margin-left:10px;font-weight:600;' },
 					'OpenGFW-for-OpenWrt ' + (st.version || '')),
-				st.backend ? E('span', { 'style': 'margin-left:10px;color:#666;' }, '[' + st.backend + ']') : ''
+				st.backend ? E('span', { 'style': 'margin-left:8px;color:#666;' }, '[' + st.backend + ']') : '',
+				procMeta ? E('span', { 'style': 'margin-left:10px;color:#555;font-size:12px;' }, procMeta) : '',
+				st.in_warmup ? E('span', { 'style': 'margin-left:8px;padding:2px 6px;border-radius:4px;background:#fff3cd;color:#856404;font-size:11px;' }, _('DNS Warmup')) : ''
 			]),
 			E('div', { 'style': 'display:flex; gap:6px; flex-wrap:wrap;' }, [
 				E('button', {
@@ -95,7 +105,8 @@ function renderStatusCard(st) {
 			statBox(_('WAN Routed'), stats.routed_total || 0),
 			statBox(_('Audit Only'), stats.audit_only_total || 0),
 			statBox(_('Active PBR'), st.active_routes_count || 0),
-			statBox(_('DNS Cache'), st.dns_cache_entries || 0)
+			statBox(_('DNS Cache'), st.dns_cache_entries || 0),
+			statBox(_('Dyn Blocklist'), st.blocked_ips_count || 0)
 		]),
 		renderProtocolHits(stats.protocol_hits || {})
 	]);
