@@ -91,6 +91,43 @@ func TestDNSCacheAndSNIConsistency(t *testing.T) {
 			t.Fatalf("expected P2P fan-out trigger on 5th distinct /16 peer subnet")
 		}
 	}
+
+	// 8. Anti-bypass: VLESS+REALITY borrowing a game CDN SNI (e.g. fastcdn.hoyoverse.com / uu.163.com)
+	//    on a non-game VPS IP must NEVER be exempted by ClassifyGameAccelerator!
+	spoofVPS := net.ParseIP("198.51.100.77")
+	if matched, vendor := hub.ClassifyGameAccelerator(spoofVPS, "fastcdn.hoyoverse.com"); matched {
+		t.Fatalf("SECURITY BYPASS: spoofed game SNI on VPS IP was falsely exempted as %s", vendor)
+	}
+	// Legitimate game CDN IP (DNS-resolved) MUST still be exempted.
+	realGameIP := net.ParseIP("13.35.58.97")
+	hub.RecordDNS("fastcdn.hoyoverse.com", []net.IP{realGameIP}, 5*time.Minute)
+	if matched, vendor := hub.ClassifyGameAccelerator(realGameIP, "fastcdn.hoyoverse.com"); !matched || vendor != "hoyoverse" {
+		t.Fatalf("expected DNS-verified hoyoverse IP to be exempted, got matched=%v vendor=%q", matched, vendor)
+	}
+
+	// 9. Same-provider Cloud/CDN GeoDNS correlation (Microsoft Azure vs non-CloudFront VPS).
+	msEntry := &verifyEntry{
+		ips:       map[string]struct{}{"20.184.175.6": {}},
+		prefixes:  map[string]struct{}{"20.184.0.0/16": {}},
+		providers: map[string]struct{}{"microsoft": {}},
+	}
+	if !matchVerifyEntry(msEntry, net.ParseIP("52.123.128.14")) {
+		t.Fatalf("expected same-provider Microsoft Azure IP 52.123.128.14 to match ecs.office.com")
+	}
+	if !matchVerifyEntry(msEntry, net.ParseIP("172.215.188.225")) {
+		t.Fatalf("expected same-provider Microsoft Azure IP 172.215.188.225 to match")
+	}
+	cfEntry := &verifyEntry{
+		ips:       map[string]struct{}{"13.35.58.97": {}},
+		prefixes:  map[string]struct{}{"13.35.0.0/16": {}},
+		providers: map[string]struct{}{"cloudfront": {}},
+	}
+	if !matchVerifyEntry(cfEntry, net.ParseIP("18.154.10.20")) {
+		t.Fatalf("expected sibling CloudFront IP to match CloudFront entry")
+	}
+	if matchVerifyEntry(cfEntry, net.ParseIP("198.51.100.77")) {
+		t.Fatalf("VPS IP must NEVER match CloudFront provider entry")
+	}
 }
 
 func TestPortHoppingSlidingWindow(t *testing.T) {

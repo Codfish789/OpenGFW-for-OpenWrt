@@ -5,6 +5,8 @@ package intel
 import (
 	"net"
 	"strings"
+
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 )
 
 type accelVendorEntry struct {
@@ -159,6 +161,12 @@ func (c *gameAccelClassifier) matchCustomCIDR(ip net.IP) bool {
 // ClassifyGameAccelerator correlates dstIP and domain against known commercial
 // game accelerators, verified gaming networks, snooped DNS answers for accelerator
 // relays, and user-configured accelerator CIDRs/domains.
+//
+// Security invariant (Anti-SNI-Spoofing): A client-supplied TLS/QUIC SNI matching a
+// game or accelerator domain (e.g. fastcdn.hoyoverse.com, uu.163.com, steampowered.com)
+// is NEVER blindly trusted to exempt an arbitrary VPS IP! It must either match an
+// explicit accelerator CIDR, a locally snooped DNS mapping for dstIP, or pass
+// VerifySNIConsistency == SNIConsistent.
 func (h *Hub) ClassifyGameAccelerator(dstIP net.IP, domain string) (bool, string) {
 	if h == nil || h.accel == nil {
 		return false, ""
@@ -167,17 +175,24 @@ func (h *Hub) ClassifyGameAccelerator(dstIP net.IP, domain string) (bool, string
 	if dstIP != nil && h.accel.matchCustomCIDR(dstIP) {
 		return true, "custom_accelerator"
 	}
-	// 2. Direct domain / TLS SNI / QUIC SNI / HTTP Host match.
-	if dom := strings.TrimSpace(domain); dom != "" {
-		if ok, vendor := h.accel.matchDomain(dom); ok {
-			return true, vendor
-		}
-	}
-	// 3. Cross-layer DNS cache lookup: if dstIP was resolved from an accelerator/game domain
-	//    (e.g., node12.uu.163.com -> 114.x.x.x), automatically exempt subsequent raw UDP/KCP flows!
+	// 2. Trusted cross-layer DNS cache lookup: dstIP was resolved by the router's DNS
+	//    from a legitimate game/accelerator domain (covers subsequent raw UDP/KCP flows).
 	if dstIP != nil {
 		for _, resolvedDom := range h.LookupIPDomains(dstIP) {
 			if ok, vendor := h.accel.matchDomain(resolvedDom); ok {
+				return true, vendor
+			}
+		}
+	}
+	// 3. Direct domain / TLS SNI / QUIC SNI / HTTP Host match — strictly gated by
+	//    DNS-SNI-IP consistency so VLESS+REALITY borrowing a game CDN SNI cannot bypass DPI!
+	if dom := strings.TrimSpace(domain); dom != "" {
+		if ok, vendor := h.accel.matchDomain(dom); ok {
+			if dstIP == nil {
+				return true, vendor
+			}
+			cons, _ := h.VerifySNIConsistency(dom, dstIP)
+			if cons == pkgintel.SNIConsistent {
 				return true, vendor
 			}
 		}

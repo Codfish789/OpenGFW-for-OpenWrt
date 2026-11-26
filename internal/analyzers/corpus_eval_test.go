@@ -359,16 +359,29 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 
 	// ======================== PROXY CORPUS (250 flows) ========================
 
-	// 1. 40 VLESS + REALITY (spoofed SNI + bare-IP TLS 1.3 ServerHello echo)
-	for i := 0; i < 40; i++ {
-		ch := buildTLS13ClientHello("www.microsoft.com", []string{"h2"}, true)
+	// 1. 60 VLESS + REALITY (spoofed SNI, spoofed game-CDN SNI anti-bypass, bare-IP TLS 1.3 ServerHello echo)
+	for i := 0; i < 60; i++ {
 		if i < 25 {
+			ch := buildTLS13ClientHello("www.microsoft.com", []string{"h2"}, true)
 			corpus = append(corpus, corpusFlow{
 				name: "proxy_vless_reality_sni_mismatch", isProxy: true, proto: protocol.ProtoTCP,
 				srcIP: clientIP, dstIP: vpsIP, dstPort: 443,
 				packets: []corpusPacket{{pkganalyzer.DirClientToServer, ch}},
 			})
+		} else if i < 45 {
+			// Real-world evasion attempt: VLESS+REALITY borrowing a game/accelerator SNI on a VPS IP!
+			spoofSNI := "fastcdn.hoyoverse.com"
+			if i%2 == 1 {
+				spoofSNI = "uu.163.com"
+			}
+			ch := buildTLS13ClientHello(spoofSNI, []string{"h2"}, true)
+			corpus = append(corpus, corpusFlow{
+				name: "proxy_vless_reality_spoofed_game_sni", isProxy: true, proto: protocol.ProtoTCP,
+				srcIP: clientIP, dstIP: vpsIP, dstPort: 443,
+				packets: []corpusPacket{{pkganalyzer.DirClientToServer, ch}},
+			})
 		} else {
+			ch := buildTLS13ClientHello("www.microsoft.com", []string{"h2"}, true)
 			sid := ch[5+4+2+32+1 : 5+4+2+32+1+32]
 			corpus = append(corpus, corpusFlow{
 				name: "proxy_vless_reality_bare_echo", isProxy: true, proto: protocol.ProtoTCP,

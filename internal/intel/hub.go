@@ -60,7 +60,7 @@ type ipRecord struct {
 type verifyEntry struct {
 	ips       map[string]struct{}
 	prefixes  map[string]struct{} // /16 for IPv4 GeoDNS clusters, /48 for IPv6
-	isCDN     bool                // upstream CNAME resolves into a known multi-tenant CDN
+	providers map[string]struct{} // major cloud/CDN providers of the real upstream IPs
 	failed    bool                // negative cache entry to prevent repeat DoS queries
 	expiresAt time.Time
 }
@@ -102,8 +102,9 @@ type Hub struct {
 	cdnNets       []*net.IPNet
 	verifySem     chan struct{} // caps concurrent upstream lookups to prevent worker-starvation DoS
 
-	dnsMu   sync.RWMutex
-	ipIndex map[string]*ipRecord
+	dnsMu         sync.RWMutex
+	ipIndex       map[string]*ipRecord
+	dynCDNPrefix  map[string]time.Time // /16 (IPv4) or /48 (IPv6) prefixes learned from local multi-tenant CDN DNS
 
 	verifyMu    sync.RWMutex
 	verifyCache map[string]*verifyEntry
@@ -195,8 +196,9 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		protectedDial: protectedDial,
 		resolver:      res,
 		cdnNets:       cdnNets,
-		verifySem:     make(chan struct{}, 8),
-		ipIndex:       make(map[string]*ipRecord, 256),
+		verifySem:      make(chan struct{}, 8),
+		ipIndex:        make(map[string]*ipRecord, 256),
+		dynCDNPrefix:   make(map[string]time.Time, 64),
 		verifyCache:   make(map[string]*verifyEntry, 128),
 		lookupCache:   make(map[string]*lookupEntry, 64),
 		hopTrackers:    make(map[string]*hopTracker, 128),
@@ -584,6 +586,7 @@ func (h *Hub) RecordDNS(domain string, ips []net.IP, ttl time.Duration) {
 		h.evictDNSEntriesLocked(now)
 	}
 
+	isCDN := isSharedCDNSuffix(dom)
 	for _, ip := range ips {
 		if ip == nil {
 			continue
@@ -596,6 +599,11 @@ func (h *Hub) RecordDNS(domain string, ips []net.IP, ttl time.Duration) {
 		}
 		rec.domains[dom] = exp
 		rec.lastTouch = now
+		if isCDN {
+			if p := coarsePrefix(ip); p != "" && len(h.dynCDNPrefix) < 1024 {
+				h.dynCDNPrefix[p] = now.Add(6 * time.Hour)
+			}
+		}
 	}
 }
 
@@ -683,13 +691,10 @@ func (h *Hub) VerifySNIConsistency(sni string, dstIP net.IP) (pkgintel.SNIConsis
 		}
 	}
 
-	// Fast path 2: shared CDN pool (static CIDRs OR dynamically learned multi-tenant CDN IP
-	// whose DNS records include a CDN CNAME suffix or >=2 unrelated base zones).
+	// Fast path 2: shared CDN pool (static Cloudflare/Fastly anycast OR dynamically learned
+	// multi-tenant CDN dstIP/prefix from local DNS — NEVER blindly trusting borrowed SNI!).
 	if h.IsKnownCDN(dstIP) {
 		return pkgintel.SNIConsistent, "known_shared_cdn"
-	}
-	if isSharedCDNSuffix(dom) {
-		return pkgintel.SNIConsistent, "cdn_domain_suffix"
 	}
 
 	// Fast path 3: destination IP WAS resolved locally, but for a DIFFERENT domain!
@@ -760,16 +765,10 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 		h.storeVerifyEntry(dom, &verifyEntry{failed: true, expiresAt: now.Add(30 * time.Second)}, now)
 		return false, false
 	}
-	isCDN := isSharedCDNSuffix(dom)
-	if !isCDN {
-		if cname, cerr := h.resolver.LookupCNAME(ctx, dom); cerr == nil && isSharedCDNSuffix(normalizeDomain(cname)) {
-			isCDN = true
-		}
-	}
 	entry = &verifyEntry{
 		ips:       make(map[string]struct{}, len(addrs)),
 		prefixes:  make(map[string]struct{}, len(addrs)),
-		isCDN:     isCDN,
+		providers: make(map[string]struct{}, 2),
 		expiresAt: now.Add(5 * time.Minute),
 	}
 	for _, a := range addrs {
@@ -779,6 +778,9 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 		entry.ips[a.IP.String()] = struct{}{}
 		if p := coarsePrefix(a.IP); p != "" {
 			entry.prefixes[p] = struct{}{}
+		}
+		if prov := ipCloudProvider(a.IP); prov != "" {
+			entry.providers[prov] = struct{}{}
 		}
 	}
 	h.storeVerifyEntry(dom, entry, now)
@@ -809,14 +811,19 @@ func (h *Hub) storeVerifyEntry(dom string, entry *verifyEntry, now time.Time) {
 }
 
 func matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
-	if entry.isCDN {
-		return true
-	}
 	if _, ok := entry.ips[dstIP.String()]; ok {
 		return true
 	}
 	if p := coarsePrefix(dstIP); p != "" {
 		if _, ok := entry.prefixes[p]; ok {
+			return true
+		}
+	}
+	// Same-provider GeoDNS rotation (e.g. ecs.office.com resolving 20.x while client hits 52.123.x
+	// or 172.215.x — BOTH belong to Microsoft Azure). A VPS IP (provider=="") borrowing
+	// fastcdn.hoyoverse.com (CloudFront) or www.microsoft.com (Akamai/Microsoft) will NEVER match!
+	if dstProv := ipCloudProvider(dstIP); dstProv != "" {
+		if _, ok := entry.providers[dstProv]; ok {
 			return true
 		}
 	}
@@ -1009,12 +1016,83 @@ func isSharedCDNSuffix(dom string) bool {
 	return false
 }
 
+type cloudProviderNet struct {
+	provider string
+	net      *net.IPNet
+}
+
+var majorCloudProviders []cloudProviderNet
+
+func init() {
+	spec := []struct {
+		name  string
+		cidrs []string
+	}{
+		{"cloudflare", []string{
+			"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+			"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+			"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+			"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2606:4700::/32",
+		}},
+		{"fastly", []string{
+			"23.235.32.0/20", "151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/17", "2a04:4e40::/32",
+		}},
+		{"cloudfront", []string{
+			"13.32.0.0/15", "13.224.0.0/14", "18.154.0.0/15", "18.160.0.0/12",
+			"52.84.0.0/15", "54.192.0.0/16", "65.8.0.0/14", "99.84.0.0/16",
+			"108.156.0.0/14", "130.176.0.0/16", "143.204.0.0/16", "144.220.0.0/16",
+			"205.251.192.0/19", "2600:9000::/28",
+		}},
+		{"akamai", []string{
+			"2.16.0.0/13", "23.0.0.0/12", "23.32.0.0/11", "23.64.0.0/14",
+			"23.192.0.0/11", "104.64.0.0/10", "184.24.0.0/13", "184.50.0.0/15", "184.84.0.0/14",
+		}},
+		{"microsoft", []string{
+			"13.64.0.0/11", "13.96.0.0/13", "13.104.0.0/14", "20.0.0.0/8",
+			"40.64.0.0/10", "52.96.0.0/11", "52.120.0.0/14", "52.160.0.0/11",
+			"172.160.0.0/11", "172.192.0.0/12", "172.208.0.0/13", "204.79.197.0/24",
+		}},
+		{"google", []string{
+			"142.250.0.0/15", "172.217.0.0/16", "216.58.192.0/19", "216.239.32.0/19", "2607:f8b0::/32",
+		}},
+	}
+	for _, s := range spec {
+		for _, c := range s.cidrs {
+			if _, ipNet, err := net.ParseCIDR(c); err == nil {
+				majorCloudProviders = append(majorCloudProviders, cloudProviderNet{provider: s.name, net: ipNet})
+			}
+		}
+	}
+}
+
+func ipCloudProvider(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	for _, entry := range majorCloudProviders {
+		if entry.net.Contains(ip) {
+			return entry.provider
+		}
+	}
+	return ""
+}
+
 func (h *Hub) IsKnownCDN(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
 	for _, n := range h.cdnNets {
 		if n.Contains(ip) {
+			return true
+		}
+	}
+	// Check locally learned regional multi-tenant CDN /16 prefixes (e.g. Alikunlun/Wangsu/ByteDance PoPs).
+	if p := coarsePrefix(ip); p != "" {
+		now := time.Now()
+		h.dnsMu.RLock()
+		exp, ok := h.dynCDNPrefix[p]
+		h.dnsMu.RUnlock()
+		if ok && now.Before(exp) {
 			return true
 		}
 	}
