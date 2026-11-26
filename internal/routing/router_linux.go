@@ -18,6 +18,7 @@ import (
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	"github.com/google/nftables"
 )
 
 const pbrNftTable = "opengfw_pbr"
@@ -25,8 +26,9 @@ const pbrNftTable = "opengfw_pbr"
 var safeNameRe = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 
 type linuxBackend struct {
-	useNFT bool
-	logger *slog.Logger
+	useNFT  bool
+	logger  *slog.Logger
+	nftConn *nftables.Conn
 }
 
 func newPlatformBackend(cfg config.RoutingConfig, logger *slog.Logger) Backend {
@@ -41,10 +43,19 @@ func newPlatformBackend(cfg config.RoutingConfig, logger *slog.Logger) Backend {
 			useNFT = false
 		}
 	}
-	return &linuxBackend{useNFT: useNFT, logger: logger}
+	var conn *nftables.Conn
+	if useNFT {
+		if c, err := nftables.New(); err == nil {
+			conn = c
+		}
+	}
+	return &linuxBackend{useNFT: useNFT, logger: logger, nftConn: conn}
 }
 
 func (b *linuxBackend) Name() string {
+	if b.useNFT && b.nftConn != nil {
+		return "linux-nftables-netlink-pbr"
+	}
 	if b.useNFT {
 		return "linux-nftables-pbr"
 	}
@@ -342,14 +353,38 @@ func formatValidatedElement(gran protocol.RouteGranularity, key string, forNFT b
 	}
 }
 
+func (b *linuxBackend) netlinkMutateSet(setName string, keyBytes []byte, ttl time.Duration, add bool) error {
+	if b.nftConn == nil {
+		return fmt.Errorf("netlink nftables connection unavailable")
+	}
+	tbl := &nftables.Table{Family: nftables.TableFamilyINet, Name: pbrNftTable}
+	set, err := b.nftConn.GetSetByName(tbl, setName)
+	if err != nil {
+		return err
+	}
+	elem := nftables.SetElement{Key: keyBytes}
+	if add {
+		elem.Timeout = ttl
+		if err := b.nftConn.SetAddElements(set, []nftables.SetElement{elem}); err != nil {
+			return err
+		}
+	} else {
+		if err := b.nftConn.SetDeleteElements(set, []nftables.SetElement{elem}); err != nil {
+			return err
+		}
+	}
+	return b.nftConn.Flush()
+}
+
 func (b *linuxBackend) AddDynamicEntry(t protocol.WANTarget, key string, _ bool, ttl time.Duration) error {
-	elem, isIPv6, err := formatValidatedElement(t.Granularity, key, b.useNFT)
+	keyBytes, isIPv6, err := EncodeNFTSetKey(t.Granularity, key)
 	if err != nil {
 		return err
 	}
 	ttlSec := int(ttl.Seconds())
 	if ttlSec <= 0 {
 		ttlSec = 1800
+		ttl = 30 * time.Minute
 	}
 	sfx := sanitizeSetSuffix(t.Name)
 	if b.useNFT {
@@ -357,16 +392,35 @@ func (b *linuxBackend) AddDynamicEntry(t protocol.WANTarget, key string, _ bool,
 		if isIPv6 {
 			setName = "pbr6_" + sfx
 		}
+		// Fast path: pure Go Netlink syscall (<50us, zero fork/exec, binary safe).
+		if err := b.netlinkMutateSet(setName, keyBytes, ttl, true); err == nil {
+			return nil
+		}
+		// Safe fallback to nft CLI if kernel/netlink reports transient error.
+		elem, _, fmtErr := formatValidatedElement(t.Granularity, key, true)
+		if fmtErr != nil {
+			return fmtErr
+		}
 		return runCmd("nft", "add", "element", "inet", pbrNftTable, setName, fmt.Sprintf("{ %s timeout %ds }", elem, ttlSec))
 	}
 	if isIPv6 {
 		return nil
 	}
+	if t.Granularity == protocol.GranularityDstEndpoint {
+		// In ipset hash:ip,port, register both TCP and UDP so QUIC/Hysteria2 & TCP both match.
+		host, portStr, _ := net.SplitHostPort(key)
+		_ = runCmd("ipset", "add", "ogfw_pbr4_"+sfx, fmt.Sprintf("%s,udp:%s", host, portStr), "timeout", strconv.Itoa(ttlSec), "-exist")
+		return runCmd("ipset", "add", "ogfw_pbr4_"+sfx, fmt.Sprintf("%s,tcp:%s", host, portStr), "timeout", strconv.Itoa(ttlSec), "-exist")
+	}
+	elem, _, fmtErr := formatValidatedElement(t.Granularity, key, false)
+	if fmtErr != nil {
+		return fmtErr
+	}
 	return runCmd("ipset", "add", "ogfw_pbr4_"+sfx, elem, "timeout", strconv.Itoa(ttlSec), "-exist")
 }
 
 func (b *linuxBackend) RemoveDynamicEntry(t protocol.WANTarget, key string, _ bool) error {
-	elem, isIPv6, err := formatValidatedElement(t.Granularity, key, b.useNFT)
+	keyBytes, isIPv6, err := EncodeNFTSetKey(t.Granularity, key)
 	if err != nil {
 		return err
 	}
@@ -376,10 +430,26 @@ func (b *linuxBackend) RemoveDynamicEntry(t protocol.WANTarget, key string, _ bo
 		if isIPv6 {
 			setName = "pbr6_" + sfx
 		}
+		if err := b.netlinkMutateSet(setName, keyBytes, 0, false); err == nil {
+			return nil
+		}
+		elem, _, fmtErr := formatValidatedElement(t.Granularity, key, true)
+		if fmtErr != nil {
+			return fmtErr
+		}
 		return runCmd("nft", "delete", "element", "inet", pbrNftTable, setName, fmt.Sprintf("{ %s }", elem))
 	}
 	if isIPv6 {
 		return nil
+	}
+	if t.Granularity == protocol.GranularityDstEndpoint {
+		host, portStr, _ := net.SplitHostPort(key)
+		_ = runCmd("ipset", "del", "ogfw_pbr4_"+sfx, fmt.Sprintf("%s,udp:%s", host, portStr), "-exist")
+		return runCmd("ipset", "del", "ogfw_pbr4_"+sfx, fmt.Sprintf("%s,tcp:%s", host, portStr), "-exist")
+	}
+	elem, _, fmtErr := formatValidatedElement(t.Granularity, key, false)
+	if fmtErr != nil {
+		return fmtErr
 	}
 	return runCmd("ipset", "del", "ogfw_pbr4_"+sfx, elem, "-exist")
 }

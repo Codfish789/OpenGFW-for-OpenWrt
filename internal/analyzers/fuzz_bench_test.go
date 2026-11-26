@@ -7,10 +7,14 @@ import (
 	"net"
 	"testing"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/classic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/trojan"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/vpn"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 )
 
 func FuzzTLSClientHello(f *testing.F) {
@@ -41,6 +45,24 @@ func FuzzFETAnalyze(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, data []byte) {
 		_ = fet.AnalyzeTCP(data)
 		_ = fet.AnalyzeUDP(data)
+	})
+}
+
+func FuzzDNSAndVPNAnalyzers(f *testing.F) {
+	f.Add(make([]byte, 148))
+	f.Add([]byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		ctx := pkganalyzer.Context{}
+		ds := (&classic.DNSAnalyzer{}).NewUDPStream(ctx)
+		_, _ = ds.Feed(pkganalyzer.DirClientToServer, data)
+		wgs := (&vpn.WireGuardAnalyzer{}).NewUDPStream(ctx)
+		_, _ = wgs.Feed(pkganalyzer.DirClientToServer, data)
+		ovs := (&vpn.OpenVPNAnalyzer{}).NewUDPStream(ctx)
+		_, _ = ovs.Feed(pkganalyzer.DirClientToServer, data)
+		ips := (&vpn.IPsecAnalyzer{}).NewUDPStream(ctx)
+		_, _ = ips.Feed(pkganalyzer.DirClientToServer, data)
+		trs := (&trojan.Analyzer{}).NewTCPStream(ctx)
+		_, _ = trs.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
 	})
 }
 

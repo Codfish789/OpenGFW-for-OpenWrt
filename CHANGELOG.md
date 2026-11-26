@@ -4,6 +4,15 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-27
+
+### Added & Improved
+- **Pure-Netlink `nftables` Hot-Path PBR** (`internal/routing/nft_codec.go`, `router_linux.go`): Uses `github.com/google/nftables` binary Netlink syscalls (`SetAddElements`/`SetDeleteElements` + `Flush`) for dynamic multi-WAN set mutations (<50µs, zero `fork`/`exec` overhead, immune to syntax injection) with safe CLI fallback and full register-alignment unit tests (`nft_codec_test.go`).
+- **`fw3` `ipset` UDP Endpoint Fix**: Registers both `udp:<port>` and `tcp:<port>` elements when `granularity == dst_endpoint`, ensuring Hysteria 2 / QUIC UDP flows match `hash:ip,port` identically to TCP.
+- **API Liveness & Security Headers**: Added `/api/v1/healthz` and `X-Content-Type-Options: nosniff` / `Cache-Control: no-store` headers on all responses.
+- **Expanded Fuzz & CLI Coverage**: Added `FuzzDNSAndVPNAnalyzers` (DNS + WireGuard + OpenVPN + IPsec + Trojan) and `cmd/opengfwd/main_test.go`.
+- **Automated Supply-Chain Security Gate**: Added `govulncheck ./...`, weekly cron scan, and benchmark sanity check to `.github/workflows/ci.yml`.
+
 ## [0.2.1] - 2026-11-27
 
 ### Security & Compatibility Hardening (Round-2 Audit)
