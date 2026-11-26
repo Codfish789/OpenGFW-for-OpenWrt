@@ -620,8 +620,8 @@ var _ pkganalyzer.TCPAnalyzer = (*SOCKSAnalyzer)(nil)
 func (a *SOCKSAnalyzer) Name() string   { return "socks" }
 func (a *SOCKSAnalyzer) ByteLimit() int { return 2048 }
 
-func (a *SOCKSAnalyzer) NewTCPStream(_ pkganalyzer.Context) pkganalyzer.TCPStream {
-	return &socksStream{}
+func (a *SOCKSAnalyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
+	return &socksStream{ctx: ctx}
 }
 
 type socksState uint8
@@ -638,10 +638,12 @@ const (
 )
 
 type socksStream struct {
-	state    socksState
-	cBuf     []byte
-	sBuf     []byte
-	username string
+	ctx            pkganalyzer.Context
+	state          socksState
+	offeredMethods []byte
+	cBuf           []byte
+	sBuf           []byte
+	username       string
 }
 
 func (s *socksStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -650,6 +652,17 @@ func (s *socksStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data 
 	}
 	if len(data) == 0 {
 		return nil, false
+	}
+	if s.ctx.Intel != nil {
+		if s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
+			return nil, true
+		}
+		if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return nil, true
+		}
+		if matched, _ := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			return nil, true
+		}
 	}
 
 	if dir == pkganalyzer.DirClientToServer {
@@ -681,18 +694,24 @@ func (s *socksStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data 
 			if len(s.cBuf) < 2+nMethods {
 				return nil, false
 			}
+			// RFC 1928 client greeting is strictly 2+nMethods bytes before server reply;
+			// binary game/P2P protocols (e.g. Leigod :5438, BitTorrent) often begin with
+			// 0x05 0x01 0x00 followed immediately by arbitrary binary framing.
+			if len(s.cBuf) > 2+nMethods && s.cBuf[2+nMethods] != 0x05 && s.cBuf[2+nMethods] != 0x01 {
+				return nil, true
+			}
 			for _, m := range s.cBuf[2 : 2+nMethods] {
 				if m > 0x09 && m != 0x80 {
 					return nil, true
 				}
 			}
+			s.offeredMethods = append(s.offeredMethods[:0], s.cBuf[2:2+nMethods]...)
 			s.cBuf = s.cBuf[2+nMethods:]
 			s.state = socks5WaitMethod
-			// Emit immediate detection on greeting so blocking/routing rules fire with zero latency.
-			return &protocol.PropUpdate{
-				Op:    protocol.UpdateMerge,
-				Props: protocol.Props{"detected": true, "version": 5},
-			}, false
+			// Wait for the server's 2-byte RFC 1928 method selection reply (0x05 <method>)
+			// before declaring SOCKS5 detected — eliminates binary protocol false positives
+			// while still blocking/routing before any proxied application payload flows.
+			return nil, false
 		case 0x04:
 			return s.parseSOCKS4Req()
 		default:
@@ -723,24 +742,44 @@ func (s *socksStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data 
 		if len(s.sBuf) < 2 {
 			return nil, false
 		}
-		if s.sBuf[0] != 0x05 {
+		// RFC 1928 server method selection is strictly 2 bytes: VER=0x05 + selected METHOD.
+		if len(s.sBuf) != 2 || s.sBuf[0] != 0x05 {
 			return nil, true
 		}
 		method := s.sBuf[1]
+		offered := false
+		for _, m := range s.offeredMethods {
+			if m == method {
+				offered = true
+				break
+			}
+		}
+		if !offered {
+			return nil, true
+		}
 		s.sBuf = s.sBuf[2:]
+		baseProps := protocol.Props{
+			"detected":    true,
+			"version":     5,
+			"auth_method": int(method),
+		}
 		switch method {
 		case 0x00:
 			s.state = socks5WaitReq
-			return s.tryParseSOCKS5Req()
+			if upd, done := s.tryParseSOCKS5Req(); upd != nil {
+				for k, v := range upd.Props {
+					baseProps[k] = v
+				}
+				return &protocol.PropUpdate{Op: protocol.UpdateMerge, Props: baseProps}, done
+			}
+			return &protocol.PropUpdate{Op: protocol.UpdateMerge, Props: baseProps}, false
 		case 0x02:
 			s.state = socks5WaitAuthReq
-			return s.tryParseSOCKS5AuthReq()
+			_, _ = s.tryParseSOCKS5AuthReq()
+			return &protocol.PropUpdate{Op: protocol.UpdateMerge, Props: baseProps}, false
 		default:
 			s.state = socksDone
-			return &protocol.PropUpdate{
-				Op:    protocol.UpdateMerge,
-				Props: protocol.Props{"auth_method": int(method)},
-			}, true
+			return &protocol.PropUpdate{Op: protocol.UpdateMerge, Props: baseProps}, true
 		}
 
 	case socks5WaitAuthReq:

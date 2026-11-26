@@ -78,6 +78,9 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 	if m.worker.audit != nil {
 		m.worker.audit.IncStream()
 	}
+	if m.worker.intel != nil && meta.SrcPort > 1024 && meta.DstPort > 1024 {
+		m.worker.intel.RecordUDPSocketPeer(meta.SrcIP, meta.SrcPort, meta.DstIP, meta.FirstSeen)
+	}
 
 	pol := m.worker.getPolicy()
 	ctx := pkganalyzer.Context{

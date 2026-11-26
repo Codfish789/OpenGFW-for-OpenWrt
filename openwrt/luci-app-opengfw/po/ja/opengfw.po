@@ -764,3 +764,21 @@ msgstr "前回正常動作したカスタムルールへロールバックし再
 
 msgid "Rollback Last Good Rules"
 msgstr "前回の正常ルールへ戻す"
+
+msgid "Allow / Bypass"
+msgstr "許可 / バイパス"
+
+msgid "Detection & Device Policy Rules"
+msgstr "検出一致・デバイスポリシールール"
+
+msgid "Match detected DPI protocols and/or LAN clients/subnets in order to Allow, Block, Route to a target WAN, or Audit before global Protocol Shields."
+msgstr "検出された DPI プロトコルや LAN クライアント/サブネットを順に一致させ、グローバルプロトコルシールドより前に許可・ブロック・指定 WAN ルーティング・監査を実行します。"
+
+msgid "Any LAN Client (All)"
+msgstr "すべての LAN クライアント"
+
+msgid "Detected Protocol"
+msgstr "検出されたプロトコル"
+
+msgid "Any / Transport Only"
+msgstr "任意 / トランスポートのみ"

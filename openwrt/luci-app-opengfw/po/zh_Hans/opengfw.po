@@ -764,3 +764,21 @@ msgstr "已回滚至上次正常运行的自定义规则并重载。"
 
 msgid "Rollback Last Good Rules"
 msgstr "回滚至上次正常规则"
+
+msgid "Allow / Bypass"
+msgstr "放行 / 豁免"
+
+msgid "Detection & Device Policy Rules"
+msgstr "检测匹配与设备策略规则"
+
+msgid "Match detected DPI protocols and/or LAN clients/subnets in order to Allow, Block, Route to a target WAN, or Audit before global Protocol Shields."
+msgstr "按顺序匹配已检测到的 DPI 协议与/或局域网终端/网段，在全局协议防护之前执行放行、阻断、分流至目标 WAN 或仅审计。"
+
+msgid "Any LAN Client (All)"
+msgstr "所有局域网终端 (全部)"
+
+msgid "Detected Protocol"
+msgstr "检测到的协议"
+
+msgid "Any / Transport Only"
+msgstr "任意 / 仅按传输层"

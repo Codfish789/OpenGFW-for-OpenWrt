@@ -684,6 +684,8 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 		switch pHint {
 		case "fet", "udp_fet":
 			bag[pHint] = protocol.Props{"yes": true}
+		case "xhttp":
+			bag["http"] = protocol.Props{"valid": true, "is_xhttp": true, "host": dom}
 		case "http_connect":
 			bag["http"] = protocol.Props{"valid": true, "is_connect": true, "host": dom}
 		default:

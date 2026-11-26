@@ -4,6 +4,7 @@ package anytls
 
 import (
 	"encoding/binary"
+	"time"
 
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
@@ -90,6 +91,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 
 		if s.ctx.Intel != nil {
 			if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, s.sni); matched {
+				s.ctx.Intel.RecordClientAccelerator(s.ctx.Flow.SrcIP, vendor, time.Now())
 				s.emitted = true
 				return &protocol.PropUpdate{
 					Op: protocol.UpdateReplace,

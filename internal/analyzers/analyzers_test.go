@@ -3,6 +3,7 @@
 package analyzers_test
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -355,13 +356,16 @@ func TestFETTrojanVPNAndClassicAnalyzers(t *testing.T) {
 		t.Fatalf("DNS analyzer did not populate intel.Hub DNS cache")
 	}
 
-	// SOCKS5 full state machine (greeting -> user/pass auth -> domain connect -> reply).
+	// SOCKS5 full state machine (greeting -> server method reply -> user/pass auth -> domain connect -> reply).
 	socksStream := (&classic.SOCKSAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
-	socksUpd, done := socksStream.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x05, 0x02, 0x00, 0x02})
-	if done || socksUpd == nil || !socksUpd.Props.Bool("detected") {
-		t.Fatalf("SOCKS5 greeting not detected: done=%v upd=%+v", done, socksUpd)
+	socksGreetUpd, done := socksStream.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x05, 0x02, 0x00, 0x02})
+	if done || socksGreetUpd != nil {
+		t.Fatalf("SOCKS5 should wait for 2-byte server method reply before emitting detected: done=%v upd=%+v", done, socksGreetUpd)
 	}
-	_, _ = socksStream.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x05, 0x02})
+	socksUpd, done := socksStream.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x05, 0x02})
+	if done || socksUpd == nil || !socksUpd.Props.Bool("detected") || socksUpd.Props.Int("version") != 5 {
+		t.Fatalf("SOCKS5 server method confirmation not detected: done=%v upd=%+v", done, socksUpd)
+	}
 	_, _ = socksStream.Feed(pkganalyzer.DirClientToServer, false, false, 0, []byte{0x01, 0x05, 'a', 'l', 'i', 'c', 'e', 0x06, 's', 'e', 'c', 'r', 'e', 't'})
 	_, _ = socksStream.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x01, 0x00})
 	reqPkt := append([]byte{0x05, 0x01, 0x00, 0x03, 0x0b}, []byte("example.com")...)
@@ -652,5 +656,77 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 	awgUpd, doneAWG := awg.Feed(pkganalyzer.DirServerToClient, awgResp)
 	if !doneAWG || awgUpd == nil || !awgUpd.Props.Bool("detected") || awgUpd.Props.String("variant") != "amneziawg" {
 		t.Fatalf("AmneziaWG handshake not detected: done=%v upd=%+v", doneAWG, awgUpd)
+	}
+
+	// 11. Anti-FP: Binary game accelerator / P2P packet starting with 0x05 0x01 0x00 must NOT trip SOCKS5.
+	fakeSocks := (&classic.SOCKSAnalyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow: protocol.FlowMeta{SrcIP: net.ParseIP("192.168.1.50"), DstIP: net.ParseIP("120.46.10.10"), DstPort: 5438},
+	})
+	if u, d := fakeSocks.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x05, 0x01, 0x00, 0xde, 0xad, 0xbe, 0xef}); !d || u != nil {
+		t.Fatalf("Binary payload with trailing junk falsely tripped SOCKS5: done=%v upd=%+v", d, u)
+	}
+	fakeSocks2 := (&classic.SOCKSAnalyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow: protocol.FlowMeta{SrcIP: net.ParseIP("192.168.1.50"), DstIP: net.ParseIP("120.46.10.10"), DstPort: 5438},
+	})
+	_, _ = fakeSocks2.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x05, 0x01, 0x00})
+	if u, d := fakeSocks2.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x05, 0x02, 0x99, 0x88}); !d || u != nil {
+		t.Fatalf("Non-RFC1928 server reply falsely tripped SOCKS5: done=%v upd=%+v", d, u)
+	}
+
+	// 12. Anti-FP: 2-factor commercial game accelerator domestic relay correlation (Leigod/UU)
+	//     exempts domestic CN relays while keeping overseas REALITY VPS 100% detected!
+	gamerIP := net.ParseIP("192.168.1.60")
+	hub.RecordClientAccelerator(gamerIP, "leigod", time.Now())
+	cnRelayIP := net.ParseIP("157.148.10.10")
+	gaRelay := (&gameaccel.Analyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: gamerIP, DstIP: cnRelayIP, DstPort: 7694},
+		Intel: hub,
+	})
+	salPkt := make([]byte, 1250)
+	_, _ = rand.Read(salPkt)
+	salPkt[0] = 0xAA
+	if u, _ := gaRelay.Feed(pkganalyzer.DirClientToServer, salPkt); u == nil || !u.Props.Bool("detected") || u.Props.String("vendor") != "leigod_relay" {
+		t.Fatalf("Expected leigod_relay classification in game_accel, got %+v", u)
+	}
+	hyRelay := (&hysteria2.Analyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: gamerIP, DstIP: cnRelayIP, DstPort: 7694},
+		Intel: hub,
+	})
+	if u, d := hyRelay.Feed(pkganalyzer.DirClientToServer, salPkt); !d || u == nil || u.Props.Bool("detected") {
+		t.Fatalf("Leigod domestic CN relay falsely triggered Hysteria2: done=%v upd=%+v", d, u)
+	}
+	ufetRelay := (&fet.UDPAnalyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: gamerIP, DstIP: net.ParseIP("182.50.10.10"), DstPort: 8081},
+		Intel: hub,
+	})
+	if u, d := ufetRelay.Feed(pkganalyzer.DirClientToServer, salPkt); !d || u == nil || u.Props.Bool("yes") {
+		t.Fatalf("UU domestic CN relay falsely triggered UDP-FET: done=%v upd=%+v", d, u)
+	}
+	// Security invariant: overseas VPS REALITY MUST remain 100% detected even during active Leigod/UU session!
+	realSt := (&reality.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: gamerIP, DstIP: vpsIP, DstPort: 443},
+		Intel: hub,
+	})
+	if u, _ := realSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, buildTLS13ClientHello("fastcdn.hoyoverse.com", []string{"h2"}, true)); u == nil || !u.Props.Bool("detected") {
+		t.Fatalf("Security regression: REALITY on overseas VPS bypassed while game accelerator active: %+v", u)
+	}
+
+	// 13. Anti-FP: BGP (:179 & 16x 0xFF), BitTorrent TCP, BEP-15 UDP tracker, and BitTorrent DHT.
+	bgpPkt := append(bytes.Repeat([]byte{0xff}, 16), make([]byte, 64)...)
+	if m := fet.AnalyzeTCP(bgpPkt); m.IsFullyEncrypted {
+		t.Fatalf("BGP marker falsely flagged as TCP FET: %+v", m)
+	}
+	btTCP := append([]byte{19}, []byte("BitTorrent protocol")...)
+	btTCP = append(btTCP, make([]byte, 48)...)
+	if m := fet.AnalyzeTCP(btTCP); m.IsFullyEncrypted {
+		t.Fatalf("BitTorrent TCP handshake falsely flagged as TCP FET: %+v", m)
+	}
+	bep15 := append([]byte{0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80}, make([]byte, 48)...)
+	if m := fet.AnalyzeUDP(bep15); m.IsFullyEncrypted {
+		t.Fatalf("BitTorrent BEP-15 UDP tracker falsely flagged as UDP FET: %+v", m)
+	}
+	dht := append([]byte("d1:ad2:id20:"), make([]byte, 48)...)
+	if m := fet.AnalyzeUDP(dht); m.IsFullyEncrypted {
+		t.Fatalf("BitTorrent DHT KRPC falsely flagged as UDP FET: %+v", m)
 	}
 }

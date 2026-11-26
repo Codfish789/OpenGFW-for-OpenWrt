@@ -5,6 +5,7 @@ package gameaccel
 import (
 	"bytes"
 	"encoding/binary"
+	"time"
 
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
@@ -101,6 +102,7 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	// 1. Cross-layer DNS/CIDR accelerator classification (highest confidence, zero FP).
 	if s.ctx.Intel != nil {
 		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			s.ctx.Intel.RecordClientAccelerator(s.ctx.Flow.SrcIP, vendor, time.Now())
 			return &protocol.PropUpdate{
 				Op: protocol.UpdateReplace,
 				Props: protocol.Props{
@@ -108,6 +110,17 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 					"vendor":   vendor,
 					"category": "commercial_accelerator",
 					"reason":   "dns_vendor_" + vendor,
+				},
+			}, true
+		}
+		if matched, vendor := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateReplace,
+				Props: protocol.Props{
+					"detected": true,
+					"vendor":   vendor,
+					"category": "commercial_accelerator_relay",
+					"reason":   "active_accel_cn_relay_" + vendor,
 				},
 			}, true
 		}
@@ -201,9 +214,10 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
 		return nil, true
 	}
-	// Check DNS/CIDR immediately on first packet.
+	// Check DNS/CIDR and active commercial accelerator domestic relays immediately on first packet.
 	if s.ctx.Intel != nil {
 		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			s.ctx.Intel.RecordClientAccelerator(s.ctx.Flow.SrcIP, vendor, time.Now())
 			return &protocol.PropUpdate{
 				Op: protocol.UpdateReplace,
 				Props: protocol.Props{
@@ -211,6 +225,17 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 					"vendor":   vendor,
 					"category": "commercial_accelerator",
 					"reason":   "dns_vendor_" + vendor,
+				},
+			}, true
+		}
+		if matched, vendor := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateReplace,
+				Props: protocol.Props{
+					"detected": true,
+					"vendor":   vendor,
+					"category": "commercial_accelerator_relay",
+					"reason":   "active_accel_cn_relay_" + vendor,
 				},
 			}, true
 		}
@@ -236,6 +261,7 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	}
 	if s.ctx.Intel != nil && ch.SNI != "" {
 		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ch.SNI); matched {
+			s.ctx.Intel.RecordClientAccelerator(s.ctx.Flow.SrcIP, vendor, time.Now())
 			return &protocol.PropUpdate{
 				Op: protocol.UpdateReplace,
 				Props: protocol.Props{

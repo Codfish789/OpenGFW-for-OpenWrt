@@ -313,9 +313,7 @@ return view.extend({
 			var act = ps.option(form.ListValue, 'action', _('Disposition'));
 			act.value('off', _('Disabled'));
 			act.value('audit', _('Audit Only'));
-			if (allowOption) {
-				act.value('allow', _('Exempt / Allow (Anti-FP)'));
-			}
+			act.value('allow', allowOption ? _('Exempt / Allow (Anti-FP)') : _('Allow / Bypass'));
 			act.value('block', _('Block Connection'));
 			act.value('route', _('Route to Alternate WAN'));
 			act.default = allowOption ? 'allow' : 'block';

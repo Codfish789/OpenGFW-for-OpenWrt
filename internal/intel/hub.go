@@ -5,6 +5,7 @@ package intel
 import (
 	"context"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,7 +62,19 @@ type verifyEntry struct {
 	ips       map[string]struct{}
 	prefixes  map[string]struct{} // /16 for IPv4 GeoDNS clusters, /48 for IPv6
 	providers map[string]struct{} // major cloud/CDN providers of the real upstream IPs
+	hasV4     bool                // upstream returned at least one IPv4 A record
+	hasV6     bool                // upstream returned at least one IPv6 AAAA record
 	failed    bool                // negative cache entry to prevent repeat DoS queries
+	expiresAt time.Time
+}
+
+type ptrEntry struct {
+	provider  string
+	expiresAt time.Time
+}
+
+type akamaiPoPEntry struct {
+	zones     map[string]struct{}
 	expiresAt time.Time
 }
 
@@ -109,6 +122,15 @@ type Hub struct {
 	verifyMu    sync.RWMutex
 	verifyCache map[string]*verifyEntry
 
+	ptrMu    sync.RWMutex
+	ptrCache map[string]*ptrEntry
+
+	akamaiPoPMu    sync.RWMutex
+	akamaiPoPZones map[string]*akamaiPoPEntry
+
+	accelSessMu   sync.RWMutex
+	accelSessions map[string]accelSession
+
 	lookupMu    sync.RWMutex
 	lookupCache map[string]*lookupEntry
 
@@ -120,6 +142,9 @@ type Hub struct {
 
 	fanoutMu       sync.Mutex
 	fanoutTrackers map[string]*fanoutTracker
+
+	udpSockMu       sync.Mutex
+	udpSockTrackers map[string]*fanoutTracker
 
 	listMu      sync.RWMutex
 	ipLists     map[string]*IPSet
@@ -201,11 +226,15 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		verifySem:      make(chan struct{}, 8),
 		ipIndex:        make(map[string]*ipRecord, 256),
 		dynCDNPrefix:   make(map[string]time.Time, 64),
-		verifyCache:   make(map[string]*verifyEntry, 128),
-		lookupCache:   make(map[string]*lookupEntry, 64),
+		verifyCache:    make(map[string]*verifyEntry, 128),
+		ptrCache:       make(map[string]*ptrEntry, 128),
+		akamaiPoPZones: make(map[string]*akamaiPoPEntry, 64),
+		accelSessions:  make(map[string]accelSession, 32),
+		lookupCache:    make(map[string]*lookupEntry, 64),
 		hopTrackers:    make(map[string]*hopTracker, 128),
-		splitPairs:     make(map[string]splitPairObs, 64),
-		fanoutTrackers: make(map[string]*fanoutTracker, 64),
+		splitPairs:      make(map[string]splitPairObs, 64),
+		fanoutTrackers:  make(map[string]*fanoutTracker, 64),
+		udpSockTrackers: make(map[string]*fanoutTracker, 64),
 		ipLists:       make(map[string]*IPSet),
 		domainLists:   make(map[string]*DomainTrie),
 		whitelist:     newEmptyAccessList(),
@@ -769,15 +798,56 @@ func (h *Hub) verifyAgainstUpstream(dom string, dstIP net.IP) bool {
 
 func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, verified bool) {
 	now := time.Now()
+	entry, ok := h.resolveVerifyEntry(dom, now)
+	if !ok || entry == nil || entry.failed {
+		return false, false
+	}
+	if matchVerifyEntry(entry, dstIP) {
+		return true, true
+	}
+
+	// Track Akamai ISP-embedded PoP nodes: Akamai deploys thousands of cache servers
+	// inside local ISP ASNs (outside Akamai's own 23.x/104.64.x prefixes). If >= 2
+	// distinct Akamai-backed base zones (e.g. gamepass.com + intel.com) hit the exact
+	// same dstIP, recognize it as a multi-tenant Akamai ISP-embedded PoP.
+	// Single-SNI REALITY spoofers (or non-Akamai CloudFront spoofers) never satisfy this.
+	if _, isAkamai := entry.providers["akamai"]; isAkamai {
+		if h.recordAkamaiPoPZone(dstIP, dom, now) {
+			return true, true
+		}
+	}
+
+	// IP-family guard: if the client connected over IPv4 but upstream DNS returned ONLY
+	// IPv6 AAAA records (or vice versa), do not falsely declare SNIMismatch against a
+	// different address family — leave unverified (SNIBareIP) instead.
+	isV4 := dstIP.To4() != nil
+	if (isV4 && !entry.hasV4) || (!isV4 && !entry.hasV6) {
+		return false, false
+	}
+
+	// Unforgeable destination PTR fallback: if upstream proved the SNI is hosted on a
+	// major cloud/CDN (e.g. CloudFront/Akamai/Microsoft/Fastly/Google) and the destination
+	// IP's reverse PTR belongs to that exact same CDN provider (e.g. *.r.cloudfront.net),
+	// treat it as consistent even if the CDN recently allocated a new edge prefix.
+	// Private/VPS REALITY servers lack valid CDN PTRs and remain SNIMismatch.
+	if len(entry.providers) > 0 {
+		if ptrProv := h.lookupPTRProvider(dstIP, now); ptrProv != "" {
+			if _, same := entry.providers[ptrProv]; same {
+				return true, true
+			}
+		}
+	}
+
+	return false, true
+}
+
+func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool) {
 	h.verifyMu.RLock()
 	entry, ok := h.verifyCache[dom]
 	h.verifyMu.RUnlock()
 
 	if ok && now.Before(entry.expiresAt) {
-		if entry.failed {
-			return false, false
-		}
-		return matchVerifyEntry(entry, dstIP), true
+		return entry, true
 	}
 
 	// Non-blocking concurrency cap: if 8 upstream lookups are already in flight
@@ -787,7 +857,7 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 	case h.verifySem <- struct{}{}:
 		defer func() { <-h.verifySem }()
 	default:
-		return false, false
+		return nil, false
 	}
 
 	timeout := h.cfg.VerifyTimeout
@@ -799,8 +869,9 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 	defer cancel()
 	addrs, err := h.resolver.LookupIPAddr(ctx, dom)
 	if err != nil || len(addrs) == 0 {
-		h.storeVerifyEntry(dom, &verifyEntry{failed: true, expiresAt: now.Add(30 * time.Second)}, now)
-		return false, false
+		neg := &verifyEntry{failed: true, expiresAt: now.Add(30 * time.Second)}
+		h.storeVerifyEntry(dom, neg, now)
+		return neg, true
 	}
 	entry = &verifyEntry{
 		ips:       make(map[string]struct{}, len(addrs)),
@@ -812,6 +883,11 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 		if a.IP == nil {
 			continue
 		}
+		if a.IP.To4() != nil {
+			entry.hasV4 = true
+		} else {
+			entry.hasV6 = true
+		}
 		entry.ips[a.IP.String()] = struct{}{}
 		if p := coarsePrefix(a.IP); p != "" {
 			entry.prefixes[p] = struct{}{}
@@ -821,7 +897,137 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 		}
 	}
 	h.storeVerifyEntry(dom, entry, now)
-	return matchVerifyEntry(entry, dstIP), true
+	return entry, true
+}
+
+func (h *Hub) recordAkamaiPoPZone(dstIP net.IP, dom string, now time.Time) bool {
+	zone := baseZone(dom)
+	if dstIP == nil || zone == "" {
+		return false
+	}
+	key := dstIP.String()
+	exp := now.Add(6 * time.Hour)
+
+	h.akamaiPoPMu.Lock()
+	defer h.akamaiPoPMu.Unlock()
+	if len(h.akamaiPoPZones) >= 2048 {
+		for k, v := range h.akamaiPoPZones {
+			if now.After(v.expiresAt) {
+				delete(h.akamaiPoPZones, k)
+			}
+		}
+		if len(h.akamaiPoPZones) >= 2048 {
+			dropped := 0
+			for k := range h.akamaiPoPZones {
+				delete(h.akamaiPoPZones, k)
+				dropped++
+				if dropped >= 256 {
+					break
+				}
+			}
+		}
+	}
+	ent, ok := h.akamaiPoPZones[key]
+	if !ok || now.After(ent.expiresAt) {
+		ent = &akamaiPoPEntry{zones: make(map[string]struct{}, 4)}
+		h.akamaiPoPZones[key] = ent
+	}
+	ent.zones[zone] = struct{}{}
+	ent.expiresAt = exp
+	return len(ent.zones) >= 2
+}
+
+func (h *Hub) lookupPTRProvider(dstIP net.IP, now time.Time) string {
+	if dstIP == nil || h.resolver == nil {
+		return ""
+	}
+	key := dstIP.String()
+	h.ptrMu.RLock()
+	ent, ok := h.ptrCache[key]
+	h.ptrMu.RUnlock()
+	if ok && now.Before(ent.expiresAt) {
+		return ent.provider
+	}
+
+	select {
+	case h.verifySem <- struct{}{}:
+		defer func() { <-h.verifySem }()
+	default:
+		return ""
+	}
+
+	timeout := h.cfg.VerifyTimeout
+	if timeout <= 0 || timeout > 250*time.Millisecond {
+		timeout = 250 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	names, err := h.resolver.LookupAddr(ctx, key)
+	prov := ""
+	if err == nil {
+		for _, raw := range names {
+			if p := ptrCloudProvider(raw); p != "" {
+				prov = p
+				break
+			}
+		}
+	}
+	ttl := 30 * time.Minute
+	if err != nil {
+		ttl = 5 * time.Minute
+	}
+	h.ptrMu.Lock()
+	if len(h.ptrCache) >= 2048 {
+		for k, v := range h.ptrCache {
+			if now.After(v.expiresAt) {
+				delete(h.ptrCache, k)
+			}
+		}
+		if len(h.ptrCache) >= 2048 {
+			dropped := 0
+			for k := range h.ptrCache {
+				delete(h.ptrCache, k)
+				dropped++
+				if dropped >= 256 {
+					break
+				}
+			}
+		}
+	}
+	h.ptrCache[key] = &ptrEntry{provider: prov, expiresAt: now.Add(ttl)}
+	h.ptrMu.Unlock()
+	return prov
+}
+
+func ptrCloudProvider(ptr string) string {
+	d := normalizeDomain(ptr)
+	if d == "" {
+		return ""
+	}
+	switch {
+	case strings.HasSuffix(d, ".cloudfront.net"):
+		return "cloudfront"
+	case strings.HasSuffix(d, ".akamaitechnologies.com"),
+		strings.HasSuffix(d, ".akamaiedge.net"),
+		strings.HasSuffix(d, ".akamai.net"):
+		return "akamai"
+	case strings.HasSuffix(d, ".fastly.net"):
+		return "fastly"
+	case strings.HasSuffix(d, ".cloudflare.net"),
+		strings.HasSuffix(d, ".cloudflare.com"):
+		return "cloudflare"
+	case strings.HasSuffix(d, ".msedge.net"),
+		strings.HasSuffix(d, ".azureedge.net"),
+		strings.HasSuffix(d, ".msn.com"),
+		strings.HasSuffix(d, ".microsoft.com"):
+		return "microsoft"
+	case strings.HasSuffix(d, ".1e100.net"),
+		strings.HasSuffix(d, ".googleusercontent.com"):
+		return "google"
+	default:
+		return ""
+	}
 }
 
 func (h *Hub) storeVerifyEntry(dom string, entry *verifyEntry, now time.Time) {
@@ -976,21 +1182,22 @@ func (h *Hub) RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, no
 	return obs.sawGET && obs.sawPOST
 }
 
-// RecordP2PFanout detects high-port (>1024) P2P/PCDN/BitTorrent MSE fan-out bursts
-// where a single LAN client contacts >= 5 distinct /16 peer prefixes within 15 seconds.
-// Dedicated Shadowsocks/VMess proxy clients talk to 1-3 VPS IPs and never trip this guard.
+// RecordP2PFanout detects high-port (>1024) P2P/PCDN/BitTorrent MSE/uTP fan-out bursts
+// where a single LAN client contacts >= 5 distinct /24 peer prefixes (or /56 IPv6) within
+// 30 seconds. Dedicated Shadowsocks/VMess/Hysteria2/Mieru proxy clients talk to 1-3 VPS
+// IPs and never trip this guard.
 func (h *Hub) RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time) bool {
 	if srcIP == nil || dstIP == nil || dstPort <= 1024 || h.IsPrivateOrLocal(dstIP) {
 		return false
 	}
-	prefix := coarsePrefix(dstIP)
+	prefix := peerPrefix24(dstIP)
 	if prefix == "" {
 		return false
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	cutoff := now.Add(-15 * time.Second)
+	cutoff := now.Add(-30 * time.Second)
 	key := srcIP.String()
 
 	h.fanoutMu.Lock()
@@ -1028,6 +1235,80 @@ func (h *Hub) RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time
 	}
 	tr.obs = kept
 	return len(tr.obs) >= 5
+}
+
+func peerPrefix24(ip net.IP) string {
+	if v4 := ip.To4(); v4 != nil {
+		masked := v4.Mask(net.CIDRMask(24, 32))
+		return masked.String() + "/24"
+	}
+	if v6 := ip.To16(); v6 != nil {
+		masked := v6.Mask(net.CIDRMask(56, 128))
+		return masked.String() + "/56"
+	}
+	return ""
+}
+
+// RecordUDPSocketPeer tracks distinct public dstIPs contacted from one local UDP socket
+// (srcIP:srcPort) over a 60s sliding window. Returns true once >= 3 distinct remote public
+// IPs share the exact same local UDP source port (characteristic of BitTorrent uTP/DHT and
+// PCDN swarm sockets, never a single-VPS Hysteria 2 / Shadowsocks-UDP / Mieru client).
+func (h *Hub) RecordUDPSocketPeer(srcIP net.IP, srcPort uint16, dstIP net.IP, now time.Time) bool {
+	if h == nil || srcIP == nil || dstIP == nil || srcPort <= 1024 || h.IsPrivateOrLocal(dstIP) {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-60 * time.Second)
+	sockKey := srcIP.String() + ":" + strconv.Itoa(int(srcPort))
+	dstKey := dstIP.String()
+
+	h.udpSockMu.Lock()
+	defer h.udpSockMu.Unlock()
+	if len(h.udpSockTrackers) >= 2048 {
+		for k, tr := range h.udpSockTrackers {
+			if tr.lastTouch.Before(cutoff) {
+				delete(h.udpSockTrackers, k)
+			}
+		}
+		if len(h.udpSockTrackers) >= 2048 {
+			dropped := 0
+			for k := range h.udpSockTrackers {
+				delete(h.udpSockTrackers, k)
+				dropped++
+				if dropped >= 256 {
+					break
+				}
+			}
+		}
+	}
+	tr, ok := h.udpSockTrackers[sockKey]
+	if !ok {
+		tr = &fanoutTracker{obs: make([]peerObs, 0, 6)}
+		h.udpSockTrackers[sockKey] = tr
+	}
+	tr.lastTouch = now
+	kept := tr.obs[:0]
+	found := false
+	for _, o := range tr.obs {
+		if o.ts.Before(cutoff) {
+			continue
+		}
+		if o.prefix == dstKey {
+			o.ts = now
+			found = true
+		}
+		kept = append(kept, o)
+	}
+	if !found {
+		kept = append(kept, peerObs{prefix: dstKey, ts: now})
+	}
+	if len(kept) > 32 {
+		kept = kept[len(kept)-32:]
+	}
+	tr.obs = kept
+	return len(tr.obs) >= 3
 }
 
 // Well-known global and regional multi-tenant CDN / cloud front-door CNAME suffixes.
@@ -1075,19 +1356,25 @@ func init() {
 			"23.235.32.0/20", "151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/17", "2a04:4e40::/32",
 		}},
 		{"cloudfront", []string{
-			"13.32.0.0/15", "13.224.0.0/14", "18.154.0.0/15", "18.160.0.0/12",
-			"52.84.0.0/15", "54.192.0.0/16", "65.8.0.0/14", "99.84.0.0/16",
-			"108.156.0.0/14", "130.176.0.0/16", "143.204.0.0/16", "144.220.0.0/16",
-			"205.251.192.0/19", "2600:9000::/28",
+			"3.160.0.0/12", "13.32.0.0/15", "13.224.0.0/14", "18.64.0.0/14", "18.154.0.0/15",
+			"18.160.0.0/12", "18.172.0.0/14", "18.238.0.0/15", "18.244.0.0/15",
+			"52.84.0.0/15", "52.222.128.0/17", "54.182.0.0/16", "54.192.0.0/16",
+			"54.230.0.0/16", "54.239.128.0/18", "64.252.64.0/18", "65.8.0.0/14",
+			"70.132.0.0/18", "99.84.0.0/16", "99.86.0.0/16", "108.138.0.0/15",
+			"108.156.0.0/14", "116.129.224.0/19", "130.176.0.0/16", "143.204.0.0/16",
+			"144.220.0.0/16", "204.246.164.0/22", "204.246.168.0/22", "205.251.192.0/19",
+			"205.251.249.0/24", "2600:9000::/28",
 		}},
 		{"akamai", []string{
 			"2.16.0.0/13", "23.0.0.0/12", "23.32.0.0/11", "23.64.0.0/14",
 			"23.192.0.0/11", "104.64.0.0/10", "184.24.0.0/13", "184.50.0.0/15", "184.84.0.0/14",
+			"2600:1400::/24", "2a02:26f0::/32",
 		}},
 		{"microsoft", []string{
 			"13.64.0.0/11", "13.96.0.0/13", "13.104.0.0/14", "20.0.0.0/8",
 			"40.64.0.0/10", "52.96.0.0/11", "52.120.0.0/14", "52.160.0.0/11",
-			"172.160.0.0/11", "172.192.0.0/12", "172.208.0.0/13", "204.79.197.0/24",
+			"131.253.0.0/16", "150.171.0.0/16", "172.160.0.0/11", "172.192.0.0/12",
+			"172.208.0.0/13", "204.79.197.0/24", "216.220.208.0/20", "2620:1ec::/32",
 		}},
 		{"google", []string{
 			"142.250.0.0/15", "172.217.0.0/16", "216.58.192.0/19", "216.239.32.0/19", "2607:f8b0::/32",
@@ -1110,6 +1397,12 @@ func ipCloudProvider(ip net.IP) string {
 		if entry.net.Contains(ip) {
 			return entry.provider
 		}
+	}
+	// Mainland China multi-CDN GSLB pool (Bilibili/Douyin/WeChat/Taobao/Baidu/Wangsu
+	// rotate seamlessly across China Telecom/Unicom/Mobile/Alibaba/Tencent/Huawei/Baidu CN).
+	// Overseas proxy VPS servers never satisfy this, nor do domestic IPs spoofing foreign CDNs.
+	if isDomesticChinaRelayIP(ip) {
+		return "china_domestic"
 	}
 	return ""
 }

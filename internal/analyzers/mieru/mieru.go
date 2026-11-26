@@ -55,11 +55,17 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	if len(data) == 0 {
 		return nil, false
 	}
+	if s.ctx.Flow.DstPort == 179 || s.ctx.Flow.SrcPort == 179 {
+		return nil, true
+	}
 	if s.ctx.Intel != nil {
 		if s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
 			return nil, true
 		}
 		if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return nil, true
+		}
+		if matched, _ := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
 			return nil, true
 		}
 	}
@@ -159,6 +165,12 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "exempt_game_accel_" + vendor},
 			}, true
 		}
+		if matched, vendor := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
 	}
 	switch s.ctx.Flow.DstPort {
 	case 53, 67, 68, 123, 161, 443, 500, 4500, 5353:
@@ -201,6 +213,14 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			score += 45
 			if reason == "normal" {
 				reason = "mieru_udp_encrypted_mtu"
+			}
+		}
+		if !s.portHopping && s.ctx.Intel != nil {
+			now := time.Now()
+			if s.ctx.Intel.RecordUDPSocketPeer(s.ctx.Flow.SrcIP, s.ctx.Flow.SrcPort, s.ctx.Flow.DstIP, now) ||
+				s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now) {
+				score = suspectThreshold
+				reason = "p2p_pcdn_fanout"
 			}
 		}
 		if score > 100 {

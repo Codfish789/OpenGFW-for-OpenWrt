@@ -5,9 +5,83 @@ package intel
 import (
 	"net"
 	"strings"
+	"time"
 
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 )
+
+const (
+	clientAccelSessionTTL = 15 * time.Minute
+	maxClientAccelTracked = 1024
+)
+
+type accelSession struct {
+	vendor    string
+	expiresAt time.Time
+}
+
+// Curated Mainland China domestic ISP/IDC prefixes used by commercial game accelerators
+// (Leigod, NetEase UU, Qiyou, XunYou, Biubiu, Tencent) for their local domestic ingress
+// relay nodes. Strictly excludes overseas VPS ranges so cross-border proxy servers can
+// NEVER bypass detection even while a LAN client is actively running a game accelerator.
+var domesticChinaRelayNets []*net.IPNet
+
+func init() {
+	cidrs := []string{
+		// China Telecom domestic backbone & provincial pools
+		"58.32.0.0/12", "58.192.0.0/10", "59.32.0.0/11", "60.160.0.0/11", "61.128.0.0/10",
+		"111.120.0.0/13", "112.80.0.0/12", "113.64.0.0/10", "114.80.0.0/12", "114.216.0.0/13",
+		"115.192.0.0/10", "116.16.0.0/12", "117.64.0.0/10", "118.112.0.0/12", "119.120.0.0/13",
+		"121.8.0.0/13", "121.224.0.0/12", "122.96.0.0/12", "122.192.0.0/12", "123.112.0.0/12",
+		"124.64.0.0/10", "125.64.0.0/10", "157.148.0.0/16", "171.8.0.0/13", "175.0.0.0/11",
+		"180.96.0.0/11", "182.32.0.0/11", "182.48.0.0/12", "183.0.0.0/10", "202.96.0.0/12",
+		"218.0.0.0/10", "219.128.0.0/11", "220.160.0.0/11", "221.224.0.0/12", "222.64.0.0/10",
+		// China Unicom / China Mobile domestic pools & CDN edge networks
+		"36.0.0.0/10", "39.128.0.0/10", "42.56.0.0/13", "42.80.0.0/12", "110.16.0.0/12",
+		"111.0.0.0/10", "112.0.0.0/10", "117.128.0.0/10", "120.192.0.0/10", "123.128.0.0/10",
+		"183.192.0.0/10", "221.128.0.0/10", "223.64.0.0/10",
+		// Domestic China Cloud IDCs (Huawei Cloud CN, Alibaba Cloud CN, Tencent Cloud CN, Baidu Cloud CN, NetEase CN)
+		"120.46.0.0/16", "121.36.0.0/15", "124.70.0.0/15", "114.115.0.0/16", "114.116.0.0/16",
+		"119.3.0.0/16", "122.112.0.0/16",
+		"47.92.0.0/14", "47.96.0.0/12", "47.112.0.0/12", "101.132.0.0/15", "106.14.0.0/15",
+		"112.124.0.0/15", "118.178.0.0/16", "120.24.0.0/14", "121.40.0.0/14", "139.196.0.0/15",
+		"49.232.0.0/14", "81.68.0.0/14", "82.156.0.0/15", "106.52.0.0/14", "111.229.0.0/16",
+		"118.24.0.0/15", "119.45.0.0/16", "121.4.0.0/15", "129.204.0.0/16", "132.232.0.0/16",
+		"150.158.0.0/16", "152.136.0.0/16", "175.24.0.0/15",
+		"106.12.0.0/15", "180.76.0.0/16",
+		"59.111.0.0/16", "115.236.0.0/16", "115.238.0.0/16", "123.58.160.0/19", "182.50.0.0/16",
+	}
+	for _, c := range cidrs {
+		if _, ipNet, err := net.ParseCIDR(c); err == nil {
+			domesticChinaRelayNets = append(domesticChinaRelayNets, ipNet)
+		}
+	}
+}
+
+func isDomesticChinaRelayIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, n := range domesticChinaRelayNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCommercialAcceleratorVendor returns true only for dedicated commercial game booster
+// vendors (not ordinary game publishers), ensuring visiting a game website never activates
+// domestic relay correlation.
+func isCommercialAcceleratorVendor(vendor string) bool {
+	switch vendor {
+	case "netease_uu", "leigod", "qiyou", "xunyou", "biubiu",
+		"tencent_jiasu", "gearup", "exitlag", "mudfish", "custom_accelerator":
+		return true
+	default:
+		return false
+	}
+}
 
 type accelVendorEntry struct {
 	vendor string
@@ -196,6 +270,60 @@ func (h *Hub) ClassifyGameAccelerator(dstIP net.IP, domain string) (bool, string
 				return true, vendor
 			}
 		}
+	}
+	return false, ""
+}
+
+// RecordClientAccelerator binds a LAN client IP to an active commercial game accelerator
+// session (15-minute sliding TTL) once its control plane is verified via DNS/TLS/CIDR.
+func (h *Hub) RecordClientAccelerator(srcIP net.IP, vendor string, now time.Time) {
+	if h == nil || srcIP == nil || !isCommercialAcceleratorVendor(vendor) {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	key := srcIP.String()
+	exp := now.Add(clientAccelSessionTTL)
+
+	h.accelSessMu.Lock()
+	defer h.accelSessMu.Unlock()
+	if len(h.accelSessions) >= maxClientAccelTracked {
+		for k, s := range h.accelSessions {
+			if now.After(s.expiresAt) {
+				delete(h.accelSessions, k)
+			}
+		}
+		if len(h.accelSessions) >= maxClientAccelTracked {
+			for k := range h.accelSessions {
+				delete(h.accelSessions, k)
+				break
+			}
+		}
+	}
+	h.accelSessions[key] = accelSession{vendor: vendor, expiresAt: exp}
+}
+
+// ClassifyClientAcceleratorRelay applies strict 2-factor correlation to identify raw
+// bare-IP domestic relay tunnels opened by commercial game accelerators (e.g. Leigod
+// TCP/UDP nodes, NetEase UU domestic relays):
+//   - Factor A: srcIP has a verified active commercial accelerator session within 15m.
+//   - Factor B: dstIP is a domestic China ISP/IDC relay (or GeoIP "cn") on port > 1024.
+//
+// Security invariant: Overseas proxy VPS servers fail Factor B and are NEVER exempted.
+func (h *Hub) ClassifyClientAcceleratorRelay(srcIP, dstIP net.IP, dstPort uint16) (bool, string) {
+	if h == nil || srcIP == nil || dstIP == nil || dstPort <= 1024 || h.IsPrivateOrLocal(dstIP) {
+		return false, ""
+	}
+	now := time.Now()
+	h.accelSessMu.RLock()
+	sess, ok := h.accelSessions[srcIP.String()]
+	h.accelSessMu.RUnlock()
+	if !ok || now.After(sess.expiresAt) {
+		return false, ""
+	}
+	if isDomesticChinaRelayIP(dstIP) || h.MatchGeoIP(dstIP, "cn") {
+		return true, sess.vendor + "_relay"
 	}
 	return false, ""
 }

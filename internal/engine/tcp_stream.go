@@ -54,18 +54,27 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reass
 		Intel:  f.worker.intel,
 	}
 
+	// Mid-stream TCP guard: if the first packet we observe for a TCP flow does NOT carry
+	// the SYN flag (e.g. an already-established long-lived BGP/HTTP/TLS connection picked up
+	// after daemon restart or the 2-minute idle stream sweep), skip first-packet DPI/FET
+	// analyzers so arbitrary mid-stream ciphertext is never misclassified as Shadowsocks,
+	// Mieru, or SOCKS5. Global Whitelist/Blacklist and IP/port policy rules still run via virgin.
+	midStream := tcp != nil && !tcp.SYN
+
 	var entries []*tcpAnalyzerEntry
-	for _, a := range pol.ActiveAnalyzers() {
-		ta, ok := a.(pkganalyzer.TCPAnalyzer)
-		if !ok {
-			continue
+	if !midStream {
+		for _, a := range pol.ActiveAnalyzers() {
+			ta, ok := a.(pkganalyzer.TCPAnalyzer)
+			if !ok {
+				continue
+			}
+			entries = append(entries, &tcpAnalyzerEntry{
+				name:     ta.Name(),
+				stream:   ta.NewTCPStream(ctx),
+				hasLimit: ta.ByteLimit() > 0,
+				quota:    ta.ByteLimit(),
+			})
 		}
-		entries = append(entries, &tcpAnalyzerEntry{
-			name:     ta.Name(),
-			stream:   ta.NewTCPStream(ctx),
-			hasLimit: ta.ByteLimit() > 0,
-			quota:    ta.ByteLimit(),
-		})
 	}
 
 	return &tcpStream{

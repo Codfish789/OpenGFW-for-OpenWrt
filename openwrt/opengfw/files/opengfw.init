@@ -72,12 +72,46 @@ append_schedule_clause() {
 	printf '%s' "$expr"
 }
 
+protocol_match_expr() {
+	case "$1" in
+		game_accel)   echo "game_accel.detected == true" ;;
+		reality)      echo "reality.detected == true" ;;
+		hysteria2)    echo "hysteria2.detected == true" ;;
+		tuic)         echo "tuic.detected == true" ;;
+		anytls)       echo "anytls.detected == true" ;;
+		xhttp)        echo "(http.is_xhttp == true || http.is_naive_proxy == true)" ;;
+		mieru)        echo "mieru.detected == true" ;;
+		fet)          echo "fet.yes == true" ;;
+		udp_fet)      echo "udp_fet.yes == true" ;;
+		trojan)       echo "trojan.detected == true" ;;
+		wireguard)    echo "wireguard.detected == true" ;;
+		openvpn)      echo "openvpn.detected == true" ;;
+		ipsec)        echo "ipsec.detected == true" ;;
+		socks)        echo "socks.detected == true" ;;
+		http_connect) echo "http.is_connect == true" ;;
+		ssh)          echo "ssh.detected == true" ;;
+		*)            echo "" ;;
+	esac
+}
+
+append_expr_clause() {
+	local base="$1"
+	local clause="$2"
+	[ -n "$clause" ] || { printf '%s' "$base"; return 0; }
+	if [ -n "$base" ]; then
+		printf '%s && %s' "$base" "$clause"
+	else
+		printf '%s' "$clause"
+	fi
+}
+
 append_device_rule() {
 	local cfg="$1"
-	local enabled src proto ports sched days action target
+	local enabled src det_proto proto ports sched days action target
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" -eq 1 ] || return 0
-	config_get src "$cfg" src ""
+	config_get src "$cfg" src "any"
+	config_get det_proto "$cfg" detected_protocol "all"
 	config_get proto "$cfg" proto "all"
 	config_get ports "$cfg" ports ""
 	config_get sched "$cfg" schedule ""
@@ -85,34 +119,57 @@ append_device_rule() {
 	config_get action "$cfg" action "allow"
 	config_get target "$cfg" route_target ""
 	src="$(sanitize_val "$src")"
+	det_proto="$(sanitize_val "$det_proto")"
 	proto="$(sanitize_val "$proto")"
 	ports="$(sanitize_val "$ports")"
 	sched="$(sanitize_val "$sched")"
 	days="$(sanitize_val "$days")"
 	action="$(sanitize_val "$action")"
 	target="$(sanitize_val "$target")"
-	[ -n "$src" ] || return 0
 
-	local expr_str="ip.src == \"${src}\""
-	case "$src" in
-		*/*) expr_str="cidr(ip.src, \"${src}\")" ;;
-	esac
+	local expr_str=""
+	if [ -n "$src" ] && [ "$src" != "any" ] && [ "$src" != "*" ]; then
+		case "$src" in
+			*/*) expr_str="$(append_expr_clause "$expr_str" "cidr(ip.src, \"${src}\")")" ;;
+			*)   expr_str="$(append_expr_clause "$expr_str" "ip.src == \"${src}\"")" ;;
+		esac
+	fi
+
+	local proto_expr=""
+	local rule_proto="device"
+	if [ -n "$det_proto" ] && [ "$det_proto" != "all" ]; then
+		proto_expr="$(protocol_match_expr "$det_proto")"
+		if [ -n "$proto_expr" ]; then
+			expr_str="$(append_expr_clause "$expr_str" "$proto_expr")"
+			rule_proto="$det_proto"
+		fi
+	fi
+
 	case "$proto" in
-		tcp|udp) expr_str="${expr_str} && proto == \"${proto}\"" ;;
+		tcp|udp) expr_str="$(append_expr_clause "$expr_str" "proto == \"${proto}\"")" ;;
 	esac
 	if [ -n "$ports" ]; then
-		expr_str="${expr_str} && port_in(port.dst, \"${ports}\")"
+		expr_str="$(append_expr_clause "$expr_str" "port_in(port.dst, \"${ports}\")")"
 	fi
+	[ -n "$expr_str" ] || return 0
 	expr_str="$(append_schedule_clause "$expr_str" "$sched" "$days")"
 
+	local yaml_action="$action"
+	local rule_log="true"
+	if [ "$action" = "audit" ]; then
+		yaml_action=""
+	elif [ "$action" = "allow" ]; then
+		rule_log="false"
+	fi
+
 	cat >> "$RULES_FILE" <<EOF
-- name: "device-${cfg}"
-  protocol: device
-  action: "${action}"
+- name: "policy-${cfg}"
+  protocol: "${rule_proto}"
 EOF
-	[ "$action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
+	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
 	cat >> "$RULES_FILE" <<EOF
-  log: true
+  log: ${rule_log}
   expr: '${expr_str}'
 EOF
 }

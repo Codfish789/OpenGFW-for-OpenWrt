@@ -112,14 +112,29 @@ type Hub interface {
 	// or verified game network so heuristic proxy detectors never false-positive on them.
 	ClassifyGameAccelerator(dstIP net.IP, domain string) (matched bool, vendor string)
 
+	// RecordClientAccelerator records that a LAN client (srcIP) has an active session
+	// with a verified commercial game accelerator so its subsequent domestic bare-IP
+	// relay tunnels are cleanly classified as game_accel instead of circumvention proxies.
+	RecordClientAccelerator(srcIP net.IP, vendor string, now time.Time)
+
+	// ClassifyClientAcceleratorRelay reports whether srcIP has an active commercial game
+	// accelerator session and dstIP:dstPort targets a domestic ISP/IDC relay node.
+	ClassifyClientAcceleratorRelay(srcIP, dstIP net.IP, dstPort uint16) (matched bool, vendor string)
+
 	// RecordHTTPSplitStream tracks paired streaming POST/GET requests from the same
 	// client to the same host within a short window to detect XHTTP/SplitHTTP tunnels.
 	RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, now time.Time) bool
 
-	// RecordP2PFanout tracks high-port (>1024) TCP peer fan-out per LAN client across
-	// distinct /16 destination subnets within 15s to distinguish P2P/PCDN/BitTorrent MSE
+	// RecordP2PFanout tracks high-port (>1024) peer fan-out per LAN client across
+	// distinct /24 destination subnets within 20s to distinguish P2P/PCDN/BitTorrent MSE
 	// bursts from dedicated single-server encrypted proxies.
 	RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time) bool
+
+	// RecordUDPSocketPeer tracks distinct public destination IPs contacted from a single
+	// local UDP socket (srcIP:srcPort) within 60s. BitTorrent uTP/DHT and PCDN multiplex
+	// one local UDP port across many peer IPs (>=3), whereas proxy tunnels (Hysteria 2,
+	// Shadowsocks-UDP, Mieru-UDP) target a single VPS IP per client socket.
+	RecordUDPSocketPeer(srcIP net.IP, srcPort uint16, dstIP net.IP, now time.Time) bool
 
 	// GeoStats returns observability metadata for loaded GeoIP/GeoSite/offline lists.
 	GeoStats() GeoStats

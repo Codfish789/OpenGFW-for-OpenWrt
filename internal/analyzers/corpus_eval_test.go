@@ -501,7 +501,10 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 		corpus = append(corpus, corpusFlow{
 			name: "proxy_socks5", isProxy: true, proto: protocol.ProtoTCP,
 			srcIP: clientIP, dstIP: vpsIP, dstPort: 1080,
-			packets: []corpusPacket{{pkganalyzer.DirClientToServer, []byte{0x05, 0x01, 0x00}}},
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, []byte{0x05, 0x01, 0x00}},
+				{pkganalyzer.DirServerToClient, []byte{0x05, 0x00}},
+			},
 		})
 	}
 

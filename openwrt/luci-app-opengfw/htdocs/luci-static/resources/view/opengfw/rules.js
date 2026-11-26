@@ -139,8 +139,9 @@ return view.extend({
 		o.depends('notify_enabled', '1');
 		o.placeholder = '192.168.1.20:514';
 
-		// Per-device policies with auto-discovered LAN client dropdown + schedule
-		var dev = m.section(form.GridSection, 'device_policy', _('LAN Device / Subnet Policies'));
+		// Detection-aware ordered policy rules: Detect -> Match Rule -> Route / Allow / Block / Audit
+		var dev = m.section(form.GridSection, 'device_policy', _('Detection & Device Policy Rules'),
+			_('Match detected DPI protocols and/or LAN clients/subnets in order to Allow, Block, Route to a target WAN, or Audit before global Protocol Shields.'));
 		dev.addremove = true;
 		dev.anonymous = true;
 
@@ -149,12 +150,33 @@ return view.extend({
 		o.editable = true;
 
 		o = dev.option(form.Value, 'src', _('Client IP or CIDR'));
-		o.placeholder = '192.168.1.50 or 192.168.1.0/24';
-		o.rmempty = false;
+		o.value('any', _('Any LAN Client (All)'));
+		o.default = 'any';
+		o.placeholder = 'any, 192.168.1.50 or 192.168.1.0/24';
 		clients.forEach(function(c) {
 			var lbl = c.ip + (c.hostname ? ' (' + c.hostname + ')' : '') + (c.online ? ' [' + _('Online') + ']' : '');
 			o.value(c.ip, lbl);
 		});
+
+		o = dev.option(form.ListValue, 'detected_protocol', _('Detected Protocol'));
+		o.value('all', _('Any / Transport Only'));
+		o.value('game_accel', _('Game Accelerator'));
+		o.value('reality', 'VLESS + REALITY');
+		o.value('hysteria2', 'Hysteria 2');
+		o.value('tuic', 'TUIC v4 / v5');
+		o.value('anytls', 'AnyTLS / ShadowTLS');
+		o.value('xhttp', 'XHTTP / NaiveProxy');
+		o.value('mieru', 'Mieru');
+		o.value('fet', 'TCP FET (SS / VMess)');
+		o.value('udp_fet', 'UDP FET');
+		o.value('trojan', 'Trojan');
+		o.value('wireguard', 'WireGuard / AmneziaWG');
+		o.value('openvpn', 'OpenVPN');
+		o.value('ipsec', 'IPsec / L2TP / PPTP');
+		o.value('socks', 'SOCKS4 / SOCKS5');
+		o.value('http_connect', 'HTTP CONNECT');
+		o.value('ssh', 'SSH');
+		o.default = 'all';
 
 		o = dev.option(form.ListValue, 'proto', _('Transport'));
 		o.value('all', _('All'));
@@ -172,9 +194,10 @@ return view.extend({
 		o.placeholder = 'mon-fri';
 
 		o = dev.option(form.ListValue, 'action', _('Action'));
-		o.value('allow', _('Bypass / Whitelist'));
+		o.value('allow', _('Allow / Bypass'));
 		o.value('block', _('Block'));
 		o.value('route', _('Route to WAN'));
+		o.value('audit', _('Audit Only'));
 		o.default = 'allow';
 
 		o = dev.option(form.ListValue, 'route_target', _('Target WAN'));
@@ -227,17 +250,23 @@ return view.extend({
 					E('option', { 'value': 'udp' }, 'UDP')
 				]),
 				E('input', { 'id': 'sim-domain', 'class': 'cbi-input-text', 'placeholder': _('Domain / SNI (e.g. api.openai.com)'), 'style': 'width:210px;' }),
-				E('select', { 'id': 'sim-hint', 'class': 'cbi-input-select', 'style': 'width:140px;' }, [
+				E('select', { 'id': 'sim-hint', 'class': 'cbi-input-select', 'style': 'width:155px;' }, [
 					E('option', { 'value': '' }, _('No Proto Hint')),
 					E('option', { 'value': 'game_accel' }, _('Game Accelerator')),
 					E('option', { 'value': 'reality' }, 'VLESS+REALITY'),
 					E('option', { 'value': 'hysteria2' }, 'Hysteria 2'),
 					E('option', { 'value': 'tuic' }, 'TUIC v5'),
 					E('option', { 'value': 'anytls' }, 'AnyTLS'),
+					E('option', { 'value': 'xhttp' }, 'XHTTP'),
 					E('option', { 'value': 'mieru' }, 'Mieru'),
 					E('option', { 'value': 'fet' }, 'TCP FET'),
+					E('option', { 'value': 'udp_fet' }, 'UDP FET'),
+					E('option', { 'value': 'trojan' }, 'Trojan'),
 					E('option', { 'value': 'wireguard' }, 'WireGuard'),
+					E('option', { 'value': 'openvpn' }, 'OpenVPN'),
+					E('option', { 'value': 'ipsec' }, 'IPsec'),
 					E('option', { 'value': 'socks' }, 'SOCKS'),
+					E('option', { 'value': 'http_connect' }, 'HTTP CONNECT'),
 					E('option', { 'value': 'ssh' }, 'SSH')
 				]),
 				E('button', {

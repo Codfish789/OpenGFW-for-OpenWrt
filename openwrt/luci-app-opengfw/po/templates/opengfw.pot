@@ -764,3 +764,21 @@ msgstr ""
 
 msgid "Rollback Last Good Rules"
 msgstr ""
+
+msgid "Allow / Bypass"
+msgstr ""
+
+msgid "Detection & Device Policy Rules"
+msgstr ""
+
+msgid "Match detected DPI protocols and/or LAN clients/subnets in order to Allow, Block, Route to a target WAN, or Audit before global Protocol Shields."
+msgstr ""
+
+msgid "Any LAN Client (All)"
+msgstr ""
+
+msgid "Detected Protocol"
+msgstr ""
+
+msgid "Any / Transport Only"
+msgstr ""

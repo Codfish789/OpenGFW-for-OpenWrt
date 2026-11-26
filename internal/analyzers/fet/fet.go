@@ -118,11 +118,13 @@ func isKnownTCPProtocol(b []byte) bool {
 			return true
 		}
 	}
-	// SSH / SMB / SOCKS / RDP / MySQL / Redis / SMTP / FTP
+	// SSH / SMB / SOCKS / RDP / MySQL / Redis / SMTP / FTP / BGP / BitTorrent
 	if bytes.HasPrefix(b, []byte("SSH-")) ||
 		bytes.HasPrefix(b, []byte{0x00, 0x00}) ||
 		bytes.HasPrefix(b, []byte{0xfe, 'S', 'M', 'B'}) ||
-		(b[0] == 0x03 && b[1] == 0x00) { // TPKT / RDP
+		(b[0] == 0x03 && b[1] == 0x00) || // TPKT / RDP
+		(len(b) >= 19 && bytes.HasPrefix(b, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})) || // BGP-4 16-byte 0xFF marker
+		(len(b) >= 20 && b[0] == 19 && bytes.HasPrefix(b[1:], []byte("BitTorrent protocol"))) {
 		return true
 	}
 	return false
@@ -130,6 +132,14 @@ func isKnownTCPProtocol(b []byte) bool {
 
 func isKnownUDPProtocol(b []byte) bool {
 	if len(b) < 4 {
+		return true
+	}
+	// BitTorrent BEP-15 UDP Tracker Connect (protocol_id 0x41727101980)
+	if len(b) >= 16 && bytes.Equal(b[:8], []byte{0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80}) {
+		return true
+	}
+	// BitTorrent Mainline DHT KRPC bencoded dictionary (d1:ad2:id... / d1:rd2:id...)
+	if len(b) >= 12 && (bytes.HasPrefix(b, []byte("d1:")) || bytes.HasPrefix(b, []byte("d2:"))) {
 		return true
 	}
 	// QUIC v1 / v2 / draft-29+ Long Header (bit7=1, bit6=1)
@@ -193,6 +203,12 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	if dir != pkganalyzer.DirClientToServer || len(data) == 0 {
 		return nil, false
 	}
+	if s.ctx.Flow.DstPort == 179 || s.ctx.Flow.SrcPort == 179 {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"yes": false, "known": true, "reason": "infra_port_bgp"},
+		}, true
+	}
 	if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
@@ -201,6 +217,12 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	}
 	if s.ctx.Intel != nil {
 		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
+		if matched, vendor := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
 				Props: protocol.Props{"yes": false, "reason": "exempt_game_accel_" + vendor},
@@ -220,6 +242,9 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	}
 	if len(s.buf) < 64 {
 		if len(s.buf) >= 5 && isKnownTCPProtocol(s.buf) {
+			if len(s.buf) >= 20 && s.buf[0] == 19 && bytes.HasPrefix(s.buf[1:], []byte("BitTorrent protocol")) && s.ctx.Intel != nil {
+				s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now())
+			}
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
 				Props: protocol.Props{"yes": false, "known": true},
@@ -229,6 +254,9 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	}
 
 	m := AnalyzeTCP(s.buf)
+	if !m.IsFullyEncrypted && len(s.buf) >= 20 && s.buf[0] == 19 && bytes.HasPrefix(s.buf[1:], []byte("BitTorrent protocol")) && s.ctx.Intel != nil {
+		s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now())
+	}
 	yes := m.IsFullyEncrypted
 	reason := ""
 	if yes && s.ctx.Intel != nil && s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()) {
@@ -303,6 +331,12 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 				Props: protocol.Props{"yes": false, "suspect": false, "reason": "exempt_game_accel_" + vendor},
 			}, true
 		}
+		if matched, vendor := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "suspect": false, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
 	}
 	// Exempt standard well-known infrastructure ports (DNS/NTP/DHCP/QUIC443/IKE/SNMP).
 	switch s.ctx.Flow.DstPort {
@@ -352,12 +386,23 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	if s.highEntHits >= 3 {
 		avgLen := s.totalBytes / s.pkts
 		gameLike := s.maxPktLen <= 420 && avgLen <= 280
+		yes := !gameLike
+		reason := ""
+		if yes && s.ctx.Intel != nil {
+			now := time.Now()
+			if s.ctx.Intel.RecordUDPSocketPeer(s.ctx.Flow.SrcIP, s.ctx.Flow.SrcPort, s.ctx.Flow.DstIP, now) ||
+				s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now) {
+				yes = false
+				reason = "p2p_pcdn_fanout"
+			}
+		}
 		return &protocol.PropUpdate{
 			Op: protocol.UpdateReplace,
 			Props: protocol.Props{
-				"yes":           !gameLike,
+				"yes":           yes,
 				"suspect":       true,
 				"game_like":     gameLike,
+				"reason":        reason,
 				"packets":       s.pkts,
 				"hits":          s.highEntHits,
 				"avg_size":      avgLen,

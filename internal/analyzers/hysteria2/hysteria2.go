@@ -66,6 +66,12 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "exempt_game_accel_" + vendor},
 			}, true
 		}
+		if matched, vendor := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
 	}
 	// Exempt core infrastructure UDP ports.
 	switch s.ctx.Flow.DstPort {
@@ -192,12 +198,23 @@ func (s *stream) emit() *protocol.PropUpdate {
 		}
 	} else if s.salamanderHits >= 3 {
 		// Distinguish large-MTU Salamander/QUIC-obfs tunnels (>=1100B Initial/data frames)
-		// from small encrypted gaming tick packets to prevent game-accelerator false positives.
+		// from small encrypted gaming tick packets and P2P/uTP peer fan-out bursts.
 		if s.largePkts >= 2 {
-			score += 85
-			if mode == "none" {
-				mode = "salamander"
-				reason = "udp_salamander_fet"
+			now := time.Now()
+			if !s.portHopping && s.ctx.Intel != nil &&
+				(s.ctx.Intel.RecordUDPSocketPeer(s.ctx.Flow.SrcIP, s.ctx.Flow.SrcPort, s.ctx.Flow.DstIP, now) ||
+					s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now)) {
+				score += 45
+				if mode == "none" {
+					mode = "p2p_fanout"
+					reason = "p2p_pcdn_fanout"
+				}
+			} else {
+				score += 85
+				if mode == "none" {
+					mode = "salamander"
+					reason = "udp_salamander_fet"
+				}
 			}
 		} else {
 			score += 45
