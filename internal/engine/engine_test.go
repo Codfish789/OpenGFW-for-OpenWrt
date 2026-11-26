@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package engine_test
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/audit"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/dataplane"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/engine"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/modifiers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/routing"
+	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
+	pkgmod "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+)
+
+type mockPkt struct {
+	sid  uint32
+	data []byte
+}
+
+func (m *mockPkt) StreamID() uint32 { return m.sid }
+func (m *mockPkt) Data() []byte     { return m.data }
+
+type mockIO struct {
+	mu       sync.Mutex
+	cb       dataplane.PacketCallback
+	verdicts chan protocol.VerdictDecision
+	ready    chan struct{}
+}
+
+func newMockIO() *mockIO {
+	return &mockIO{
+		verdicts: make(chan protocol.VerdictDecision, 32),
+		ready:    make(chan struct{}),
+	}
+}
+
+func (m *mockIO) Register(_ context.Context, cb dataplane.PacketCallback) error {
+	m.mu.Lock()
+	m.cb = cb
+	m.mu.Unlock()
+	close(m.ready)
+	return nil
+}
+
+func (m *mockIO) SetVerdict(_ protocol.Packet, dec protocol.VerdictDecision) error {
+	m.verdicts <- dec
+	return nil
+}
+
+func (m *mockIO) ProtectedDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, network, address)
+}
+
+func (m *mockIO) BackendName() string { return "mock-io" }
+func (m *mockIO) Close() error        { return nil }
+
+func (m *mockIO) inject(sid uint32, raw []byte) protocol.VerdictDecision {
+	m.cb(&mockPkt{sid: sid, data: raw}, nil)
+	return <-m.verdicts
+}
+
+type noopPBRBackend struct{}
+
+func (noopPBRBackend) Name() string                                             { return "mock-pbr" }
+func (noopPBRBackend) EnsureTarget(_ protocol.WANTarget, _ bool) error          { return nil }
+func (noopPBRBackend) AddDynamicEntry(_ protocol.WANTarget, _ string, _ bool, _ time.Duration) error {
+	return nil
+}
+func (noopPBRBackend) RemoveDynamicEntry(_ protocol.WANTarget, _ string, _ bool) error { return nil }
+func (noopPBRBackend) Cleanup(_ []protocol.WANTarget) error                            { return nil }
+
+func serializeUDPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, payload []byte) []byte {
+	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: srcIP, DstIP: dstIP}
+	udp := &layers.UDP{SrcPort: layers.UDPPort(srcPort), DstPort: layers.UDPPort(dstPort)}
+	_ = udp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	_ = gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ip, udp, gopacket.Payload(payload))
+	out := make([]byte, len(buf.Bytes()))
+	copy(out, buf.Bytes())
+	return out
+}
+
+func buildMockTLS13Record(sni string) []byte {
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...)
+	sid := make([]byte, 32)
+	for i := range sid {
+		sid[i] = byte((i*41 + 17) ^ (i * 7))
+	}
+	body = append(body, 32)
+	body = append(body, sid...)
+	body = append(body, 0x00, 0x02, 0x13, 0x01)
+	body = append(body, 0x01, 0x00)
+
+	var exts []byte
+	sniBytes := []byte(sni)
+	entryLen := 1 + 2 + len(sniBytes)
+	exts = binary.BigEndian.AppendUint16(exts, 0x0000)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(2+entryLen))
+	exts = binary.BigEndian.AppendUint16(exts, uint16(entryLen))
+	exts = append(exts, 0x00)
+	exts = binary.BigEndian.AppendUint16(exts, uint16(len(sniBytes)))
+	exts = append(exts, sniBytes...)
+	exts = binary.BigEndian.AppendUint16(exts, 0x002b)
+	exts = binary.BigEndian.AppendUint16(exts, 3)
+	exts = append(exts, 2, 0x03, 0x04)
+
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x01
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	rec := make([]byte, 5+len(hs))
+	rec[0] = 0x16
+	rec[1] = 0x03
+	rec[2] = 0x01
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
+	copy(rec[5:], hs)
+	return rec
+}
+
+func serializeTCPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, seq uint32, syn bool, payload []byte) []byte {
+	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: srcIP, DstIP: dstIP}
+	tcp := &layers.TCP{SrcPort: layers.TCPPort(srcPort), DstPort: layers.TCPPort(dstPort), Seq: seq, SYN: syn, ACK: !syn, Window: 65535}
+	_ = tcp.SetNetworkLayerForChecksum(ip)
+	buf := gopacket.NewSerializeBuffer()
+	_ = gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ip, tcp, gopacket.Payload(payload))
+	out := make([]byte, len(buf.Bytes()))
+	copy(out, buf.Bytes())
+	return out
+}
+
+func TestEndToEndWireGuardRouteToWAN2AndAuditMode(t *testing.T) {
+	io := newMockIO()
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	rec := audit.NewRingRecorder(64)
+	pbr := routing.NewManager(config.RoutingConfig{Enabled: true, MarkMask: 0x00FF0000, DefaultTTL: 5 * time.Minute}, nil, noopPBRBackend{})
+	_ = pbr.ApplyTargets([]protocol.WANTarget{
+		{Name: "wan2", Interface: "eth1", TableID: 201, Mark: 0x00030000, ResetTCPOnReroute: true},
+	})
+
+	specs := []policy.RuleSpec{
+		{
+			Name:        "route-reality-to-wan2",
+			ProtocolTag: "reality",
+			Action:      "route",
+			RouteTarget: "wan2",
+			Log:         true,
+			Expr:        "reality.detected == true",
+		},
+		{
+			Name:        "route-wireguard-to-wan2",
+			ProtocolTag: "wireguard",
+			Action:      "route",
+			RouteTarget: "wan2",
+			Log:         true,
+			Expr:        "wireguard.detected == true",
+		},
+		{
+			Name:        "sinkhole-bad-domain",
+			ProtocolTag: "dns",
+			Action:      "modify",
+			Log:         true,
+			Modifier:    &policy.ModifierSpec{Name: "dns_rewrite", Args: map[string]any{"a": "0.0.0.0"}},
+			Expr:        `domain_match(dns.qname, "*.evil.example")`,
+		},
+	}
+	pol, err := policy.Compile(specs, analyzers.DefaultRegistry(), []pkgmod.Modifier{&modifiers.DNSRewriteModifier{}}, hub, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+
+	eng, err := engine.New(engine.Options{
+		WorkersCfg: config.WorkersConfig{Count: 2, QueueSize: 32},
+		IO:         io,
+		Policy:     pol,
+		Intel:      hub,
+		Router:     pbr,
+		Audit:      rec,
+	})
+	if err != nil {
+		t.Fatalf("engine.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- eng.Run(ctx) }()
+	<-io.ready
+
+	// 1. Send WireGuard handshake initiation -> expect VerdictRouteStream with mark 0x00030000!
+	wgInit := make([]byte, 148)
+	wgInit[0] = 1
+	binary.LittleEndian.PutUint32(wgInit[4:8], 0xAABBCCDD)
+	wgPkt := serializeUDPPacket(net.ParseIP("192.168.1.20"), net.ParseIP("198.51.100.33"), 55555, 51820, wgInit)
+	dec := io.inject(101, wgPkt)
+	if dec.Verdict != protocol.VerdictRouteStream || dec.RouteMark != 0x00030000 {
+		t.Fatalf("expected VerdictRouteStream mark=0x30000, got %+v", dec)
+	}
+	if len(pbr.ActiveRoutes()) != 1 || pbr.ActiveRoutes()[0].Target != "wan2" {
+		t.Fatalf("expected 1 active PBR route for wan2, got %+v", pbr.ActiveRoutes())
+	}
+
+	// 2. Switch to Audit mode -> next WireGuard flow must NOT route/block, only audit!
+	_ = pol.SetMode(protocol.ModeAudit)
+	wgPkt2 := serializeUDPPacket(net.ParseIP("192.168.1.21"), net.ParseIP("198.51.100.34"), 55556, 51820, wgInit)
+	decAudit := io.inject(102, wgPkt2)
+	if decAudit.Verdict != protocol.VerdictAcceptStream {
+		t.Fatalf("expected VerdictAcceptStream in audit mode, got %+v", decAudit)
+	}
+
+	// 3. DNS rewrite modifier test.
+	_ = pol.SetMode(protocol.ModeSmart)
+	q := layers.DNS{
+		ID: 0x1234, QR: false, OpCode: layers.DNSOpCodeQuery,
+		Questions: []layers.DNSQuestion{{Name: []byte("tracker.evil.example"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}},
+	}
+	sb := gopacket.NewSerializeBuffer()
+	_ = q.SerializeTo(sb, gopacket.SerializeOptions{FixLengths: true})
+	dnsPkt := serializeUDPPacket(net.ParseIP("192.168.1.20"), net.ParseIP("8.8.8.8"), 54321, 53, sb.Bytes())
+	decMod := io.inject(103, dnsPkt)
+	if decMod.Verdict != protocol.VerdictAcceptModify || len(decMod.ModifiedPayload) == 0 {
+		t.Fatalf("expected VerdictAcceptModify for DNS rewrite, got %+v", decMod)
+	}
+
+	// 4. End-to-end TCP VLESS+REALITY: DNS snoop -> mismatched TLS 1.3 ClientHello -> Route to wan2 with TCP RST!
+	vpsIP := net.ParseIP("198.51.100.77")
+	hub.RecordDNS("my-vps-node.example", []net.IP{vpsIP}, 5*time.Minute)
+	synPkt := serializeTCPPacket(net.ParseIP("192.168.1.30"), vpsIP, 45000, 443, 1000, true, nil)
+	_ = io.inject(201, synPkt)
+	chPkt := serializeTCPPacket(net.ParseIP("192.168.1.30"), vpsIP, 45000, 443, 1001, false, buildMockTLS13Record("www.microsoft.com"))
+	decReal := io.inject(201, chPkt)
+	if decReal.Verdict != protocol.VerdictRouteStream || decReal.RouteMark != 0x00030000 || !decReal.ResetTCP {
+		t.Fatalf("expected REALITY TCP route to wan2 with ResetTCP=true, got %+v", decReal)
+	}
+
+	// 5. Verify zero-flash audit ring buffer captured events.
+	events := rec.Recent(10, pkgaudit.Filter{Protocol: "wireguard"})
+	if len(events) < 2 {
+		t.Fatalf("expected >=2 wireguard audit events, got %d", len(events))
+	}
+	realEvents := rec.Recent(10, pkgaudit.Filter{Protocol: "reality"})
+	if len(realEvents) != 1 || realEvents[0].RouteTarget != "wan2" {
+		t.Fatalf("expected 1 reality route audit event -> wan2, got %+v", realEvents)
+	}
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("engine shutdown returned error: %v", err)
+	}
+}

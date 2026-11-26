@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=opengfw
+PKG_VERSION:=0.1.0
+PKG_RELEASE:=1
+
+PKG_LICENSE:=GPL-3.0-or-later
+PKG_LICENSE_FILES:=LICENSE
+PKG_MAINTAINER:=Codfish789 <codfish@codfish.top>
+
+PKG_BUILD_DEPENDS:=golang/host
+PKG_BUILD_PARALLEL:=1
+PKG_BUILD_FLAGS:=no-mips16
+
+GO_PKG:=github.com/Codfish789/OpenGFW-for-OpenWrt
+GO_PKG_BUILD_PKG:=github.com/Codfish789/OpenGFW-for-OpenWrt/cmd/opengfwd
+GO_PKG_LDFLAGS_X:=main.Version=$(PKG_VERSION)
+
+include $(INCLUDE_DIR)/package.mk
+include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
+
+define Package/opengfw
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=Firewall
+  TITLE:=OpenGFW-for-OpenWrt DPI & Multi-WAN Policy Firewall
+  URL:=https://github.com/Codfish789/OpenGFW-for-OpenWrt
+  DEPENDS:=$(GO_ARCH_DEPENDS) +kmod-nfnetlink-queue +kmod-nf-conntrack-netlink +ip-full
+  CONFLICTS:=
+endef
+
+define Package/opengfw/description
+  OpenGFW-for-OpenWrt is an enterprise-grade, deeply decoupled Linux NFQUEUE DPI
+  and multi-WAN policy-based routing firewall for OpenWrt, iStoreOS, ImmortalWrt,
+  and LEDE. Supports enhanced detection of VLESS+REALITY, Hysteria 2, Shadowsocks,
+  VMess, Trojan, WireGuard, OpenVPN, IPsec, SOCKS, and SSH with either blocking
+  or dynamic alternate-WAN routing.
+endef
+
+define Package/opengfw/conffiles
+/etc/config/opengfw
+/etc/opengfw/custom-rules.yaml
+endef
+
+define Package/opengfw/install
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/opengfwd $(1)/usr/bin/opengfwd
+
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./files/opengfw.config $(1)/etc/config/opengfw
+
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/opengfw.init $(1)/etc/init.d/opengfw
+
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_DATA) ./files/opengfw.hotplug $(1)/etc/hotplug.d/iface/99-opengfw
+
+	$(INSTALL_DIR) $(1)/usr/libexec/opengfw
+	$(INSTALL_BIN) ./files/opengfw-fw.sh $(1)/usr/libexec/opengfw/fw-helper.sh
+
+	$(INSTALL_DIR) $(1)/etc/opengfw
+	$(INSTALL_CONF) ./files/custom-rules.yaml $(1)/etc/opengfw/custom-rules.yaml
+endef
+
+$(eval $(call GoBinPackage,opengfw))
+$(eval $(call BuildPackage,opengfw))

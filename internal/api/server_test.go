@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/audit"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/routing"
+	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
+	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+func TestControlAPIEndpointsAndAuth(t *testing.T) {
+	rec := audit.NewRingRecorder(16)
+	rec.Record(pkgaudit.Event{
+		SrcIP: "192.168.1.5", DstIP: "198.51.100.7",
+		DetectedProtocol: "reality", Action: "block", Enforced: true,
+	})
+	pol, err := policy.Compile([]policy.RuleSpec{
+		{Name: "r1", Action: "block", Log: true, Expr: "reality.detected == true"},
+	}, analyzers.DefaultRegistry(), nil, nil, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	pbr := routing.NewManager(config.RoutingConfig{Enabled: true}, nil, nil)
+	_ = pbr.ApplyTargets([]protocol.WANTarget{
+		{Name: "wan2", Interface: "eth1", TableID: 201, Mark: 0x00030000},
+	})
+
+	reloaded := false
+	srv := NewServer(config.APIConfig{AuthToken: "secret-token"}, Controller{
+		Version: "0.1.0-test",
+		Backend: "mock",
+		Policy:  func() pkgpolicy.Engine { return pol },
+		Audit:   rec,
+		Router:  pbr,
+		ReloadFunc: func() error {
+			reloaded = true
+			return nil
+		},
+	}, nil)
+	h := srv.routes()
+
+	// 1. Unauthorized request rejected.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", w.Code)
+	}
+
+	// 2. Authorized status request succeeds.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+
+	// 3. Mode switch to audit.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/mode", bytes.NewBufferString(`{"mode":"audit"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || pol.Mode() != protocol.ModeAudit {
+		t.Fatalf("mode switch failed: code=%d mode=%s", w.Code, pol.Mode())
+	}
+
+	// 4. Reload trigger.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/reload", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !reloaded {
+		t.Fatalf("reload failed: code=%d reloaded=%v", w.Code, reloaded)
+	}
+
+	// 5. Audit query returns recorded event.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/audit?protocol=reality", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var body struct {
+		Events []pkgaudit.Event `json:"events"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if len(body.Events) != 1 || body.Events[0].DstIP != "198.51.100.7" {
+		t.Fatalf("unexpected audit response: %+v", body.Events)
+	}
+}

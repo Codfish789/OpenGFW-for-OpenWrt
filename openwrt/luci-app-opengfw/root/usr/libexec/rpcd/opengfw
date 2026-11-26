@@ -1,0 +1,129 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# rpcd/ubus bridge for OpenGFW-for-OpenWrt — zero external curl/jq dependencies.
+
+. /usr/share/libubox/jshn.sh
+
+PROG="/usr/bin/opengfwd"
+SOCK="/var/run/opengfw.sock"
+
+is_running() {
+	[ -S "$SOCK" ] && pgrep -f "opengfwd run" >/dev/null 2>&1
+}
+
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+  "status": {},
+  "audit": { "limit": 100, "protocol": "", "action": "", "query": "" },
+  "routes": {},
+  "targets": {},
+  "set_mode": { "mode": "smart" },
+  "clear_audit": {},
+  "sync_wan": {},
+  "route_add": { "target": "wan2", "dst_ip": "" },
+  "route_del": { "target": "wan2", "key": "" },
+  "service_action": { "cmd": "reload" }
+}
+EOF
+		;;
+	call)
+		case "$2" in
+			status)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" status 2>/dev/null || echo '{"running":false}'
+				else
+					echo '{"running":false,"mode":"stopped","stats":{},"wan_targets":[],"active_routes_count":0}'
+				fi
+				;;
+			audit)
+				read -r input
+				json_load "$input"
+				json_get_var limit limit 100
+				json_get_var proto protocol ""
+				json_get_var act action ""
+				json_get_var q query ""
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -limit "$limit" -protocol "$proto" -action "$act" -q "$q" audit 2>/dev/null || echo '{"events":[]}'
+				else
+					echo '{"events":[]}'
+				fi
+				;;
+			routes)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" routes 2>/dev/null || echo '{"routes":[]}'
+				else
+					echo '{"routes":[]}'
+				fi
+				;;
+			targets)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" targets 2>/dev/null || echo '{"targets":[]}'
+				else
+					echo '{"targets":[]}'
+				fi
+				;;
+			set_mode)
+				read -r input
+				json_load "$input"
+				json_get_var mode mode "smart"
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" mode "$mode" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"service not running"}'
+				fi
+				;;
+			clear_audit)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" clear-audit 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"status":"cleared"}'
+				fi
+				;;
+			sync_wan)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" sync-wan 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"service not running"}'
+				fi
+				;;
+			route_add)
+				read -r input
+				json_load "$input"
+				json_get_var target target ""
+				json_get_var dst_ip dst_ip ""
+				if is_running && [ -n "$target" ] && [ -n "$dst_ip" ]; then
+					"$PROG" ctl -s "$SOCK" route-add "$target" "$dst_ip" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			route_del)
+				read -r input
+				json_load "$input"
+				json_get_var target target ""
+				json_get_var key key ""
+				if is_running && [ -n "$target" ] && [ -n "$key" ]; then
+					"$PROG" ctl -s "$SOCK" route-del "$target" "$key" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			service_action)
+				read -r input
+				json_load "$input"
+				json_get_var cmd cmd "reload"
+				case "$cmd" in
+					start|stop|restart|reload)
+						/etc/init.d/opengfw "$cmd" >/dev/null 2>&1
+						echo "{\"status\":\"ok\",\"cmd\":\"${cmd}\"}"
+						;;
+					*)
+						echo '{"error":"invalid command"}'
+						;;
+				esac
+				;;
+		esac
+		;;
+esac

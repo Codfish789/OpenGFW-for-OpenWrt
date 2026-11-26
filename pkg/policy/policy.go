@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package policy
+
+import (
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+// Decision is the result of evaluating a stream against the active policy ruleset.
+type Decision struct {
+	Action           protocol.Action
+	RuleName         string
+	DetectedProtocol string
+	RouteTarget      string
+	Detail           string
+	Log              bool
+	Modifier         modifier.UDPModifier
+}
+
+// Engine compiles and evaluates DPI rules against extracted stream properties.
+type Engine interface {
+	// ActiveAnalyzers returns the minimal set of analyzers required by the current ruleset.
+	ActiveAnalyzers() []analyzer.Analyzer
+	// Evaluate runs compiled rules in priority order against the flow's properties.
+	Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) Decision
+	// Mode returns the current operating mode (smart / audit / strict).
+	Mode() protocol.Mode
+	// SetMode switches the operating mode atomically without dropping connections.
+	SetMode(mode protocol.Mode) error
+}

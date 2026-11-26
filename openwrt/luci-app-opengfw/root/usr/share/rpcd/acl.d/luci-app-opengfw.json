@@ -1,0 +1,24 @@
+{
+  "luci-app-opengfw": {
+    "description": "Grant access to OpenGFW-for-OpenWrt configuration, multi-WAN routing, and live audit",
+    "read": {
+      "ubus": {
+        "opengfw": [ "status", "audit", "routes", "targets" ],
+        "network.interface": [ "dump" ]
+      },
+      "uci": [ "opengfw" ],
+      "file": {
+        "/etc/opengfw/custom-rules.yaml": [ "read" ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "opengfw": [ "service_action", "set_mode", "clear_audit", "sync_wan", "route_add", "route_del" ]
+      },
+      "uci": [ "opengfw" ],
+      "file": {
+        "/etc/opengfw/custom-rules.yaml": [ "write" ]
+      }
+    }
+  }
+}

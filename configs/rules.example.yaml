@@ -1,0 +1,141 @@
+# OpenGFW-for-OpenWrt — Enhanced Protocol Detection & Multi-WAN Policy Ruleset
+#
+# Supported actions:
+#   allow  - Accept flow and offload to kernel fast-path
+#   block  - Drop / TCP RST flow permanently
+#   drop   - Drop single UDP packet
+#   modify - Rewrite UDP payload (e.g., dns_rewrite)
+#   route  - Steer detected destination/flow to another WAN interface (`route_target`)
+#
+# Switch any rule's `action` between `block` and `route` (with `route_target: wan2`)
+# to either terminate or divert matched traffic to a secondary WAN interface.
+
+# ---------------------------------------------------------------------------
+# 1. Local & Management Whitelist (Always Fast-Path)
+# ---------------------------------------------------------------------------
+- name: allow-private-traffic
+  protocol: system
+  action: allow
+  log: false
+  expr: is_private(ip.dst)
+
+# ---------------------------------------------------------------------------
+# 2. VLESS + REALITY Enhanced Detection (DNS-SNI-IP Correlation + TLS 1.3)
+# ---------------------------------------------------------------------------
+- name: block-vless-reality-confirmed
+  protocol: reality
+  action: block
+  # To divert instead of blocking, replace `action: block` with:
+  # action: route
+  # route_target: wan2
+  log: true
+  expr: reality.detected == true
+
+- name: strict-vless-reality-suspect
+  protocol: reality
+  action: block
+  strict_only: true
+  log: true
+  expr: reality.suspect == true
+
+# ---------------------------------------------------------------------------
+# 3. Hysteria 2 / TUIC Enhanced Detection (QUIC Initial + Port-Hop + Salamander)
+# ---------------------------------------------------------------------------
+- name: block-hysteria2-confirmed
+  protocol: hysteria2
+  action: block
+  # Or route to secondary WAN:
+  # action: route
+  # route_target: wan2
+  log: true
+  expr: hysteria2.detected == true
+
+- name: strict-hysteria2-suspect
+  protocol: hysteria2
+  action: block
+  strict_only: true
+  log: true
+  expr: hysteria2.suspect == true
+
+# ---------------------------------------------------------------------------
+# 4. Fully Encrypted Proxy Tunnels (Shadowsocks / SS-2022 / VMess / AmneziaWG)
+# ---------------------------------------------------------------------------
+- name: block-tcp-fully-encrypted
+  protocol: fet
+  action: block
+  log: true
+  expr: fet.yes == true
+
+- name: block-udp-fully-encrypted
+  protocol: udp_fet
+  action: block
+  log: true
+  expr: udp_fet.yes == true
+
+# ---------------------------------------------------------------------------
+# 5. Trojan & TLS-in-TLS Nested Encrypted Proxies
+# ---------------------------------------------------------------------------
+- name: block-trojan-tls-in-tls
+  protocol: trojan
+  action: block
+  log: true
+  expr: trojan.detected == true
+
+# ---------------------------------------------------------------------------
+# 6. Traditional VPN Protocols (WireGuard / OpenVPN / IPsec / L2TP / PPTP)
+# ---------------------------------------------------------------------------
+- name: block-wireguard
+  protocol: wireguard
+  action: block
+  log: true
+  expr: wireguard.detected == true
+
+- name: block-openvpn
+  protocol: openvpn
+  action: block
+  log: true
+  expr: openvpn.detected == true
+
+- name: block-ipsec-l2tp-pptp
+  protocol: ipsec
+  action: block
+  log: true
+  expr: ipsec.detected == true
+
+# ---------------------------------------------------------------------------
+# 7. Plaintext Proxy / Tunneling Protocols (SOCKS4/5, HTTP CONNECT, SSH)
+# ---------------------------------------------------------------------------
+- name: block-socks-proxy
+  protocol: socks
+  action: block
+  log: true
+  expr: socks.detected == true
+
+- name: block-http-connect-proxy
+  protocol: http
+  action: block
+  log: true
+  expr: http.is_connect == true
+
+# Example: Divert outbound SSH sessions to secondary WAN instead of blocking
+- name: route-outbound-ssh-to-wan2
+  enabled: false
+  protocol: ssh
+  action: route
+  route_target: wan2
+  log: true
+  expr: ssh.detected == true
+
+# Example: DNS sinkhole rewrite for blocked domains
+- name: sinkhole-example-domain
+  enabled: false
+  protocol: dns
+  action: modify
+  log: true
+  modifier:
+    name: dns_rewrite
+    args:
+      a: "0.0.0.0"
+      aaaa: "::"
+      ttl: 60
+  expr: domain_match(dns.qname, "*.blocked.example")

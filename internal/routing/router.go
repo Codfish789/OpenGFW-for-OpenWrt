@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package routing
+
+import (
+	"fmt"
+	"log/slog"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	pkgrouting "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/routing"
+)
+
+var _ pkgrouting.PolicyRouter = (*Manager)(nil)
+
+// Backend abstracts Linux kernel policy-routing & dynamic set mutations so the
+// routing manager is fully unit-testable on any OS.
+type Backend interface {
+	Name() string
+	EnsureTarget(target protocol.WANTarget, looseRPFilter bool) error
+	AddDynamicEntry(target protocol.WANTarget, key string, isIPv6 bool, ttl time.Duration) error
+	RemoveDynamicEntry(target protocol.WANTarget, key string, isIPv6 bool) error
+	Cleanup(targets []protocol.WANTarget) error
+}
+
+// Manager coordinates multi-WAN policy routing targets and active dynamic routes.
+type Manager struct {
+	cfg     config.RoutingConfig
+	logger  *slog.Logger
+	backend Backend
+
+	mu      sync.RWMutex
+	targets map[string]protocol.WANTarget
+	order   []string
+	entries map[string]pkgrouting.RouteEntry // compoundKey: target|key
+}
+
+// NewManager constructs a policy router with the platform backend (or injected mock).
+func NewManager(cfg config.RoutingConfig, logger *slog.Logger, backend Backend) *Manager {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if backend == nil {
+		backend = newPlatformBackend(cfg, logger)
+	}
+	return &Manager{
+		cfg:     cfg,
+		logger:  logger,
+		backend: backend,
+		targets: make(map[string]protocol.WANTarget),
+		entries: make(map[string]pkgrouting.RouteEntry),
+	}
+}
+
+func (m *Manager) ApplyTargets(targets []protocol.WANTarget) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.cfg.Enabled {
+		m.targets = make(map[string]protocol.WANTarget)
+		m.order = nil
+		return nil
+	}
+
+	nextTargets := make(map[string]protocol.WANTarget, len(targets))
+	nextOrder := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if t.Mask == 0 {
+			t.Mask = m.cfg.MarkMask
+		}
+		if t.TTL <= 0 {
+			t.TTL = m.cfg.DefaultTTL
+		}
+		if t.Granularity == "" {
+			t.Granularity = protocol.GranularityDstIP
+		}
+		if err := m.backend.EnsureTarget(t, m.cfg.LooseRPFilter); err != nil {
+			return fmt.Errorf("apply wan target %q (%s): %w", t.Name, t.Interface, err)
+		}
+		nextTargets[t.Name] = t
+		nextOrder = append(nextOrder, t.Name)
+	}
+	m.targets = nextTargets
+	m.order = nextOrder
+	return nil
+}
+
+func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName string) (uint32, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.cfg.Enabled {
+		return 0, false, fmt.Errorf("multi-WAN policy routing is disabled")
+	}
+	target, ok := m.targets[targetName]
+	if !ok {
+		return 0, false, fmt.Errorf("unknown WAN routing target %q", targetName)
+	}
+	if meta.DstIP == nil {
+		return 0, false, fmt.Errorf("destination IP is nil")
+	}
+
+	key, isIPv6 := buildRouteKey(target.Granularity, meta)
+	if err := m.backend.AddDynamicEntry(target, key, isIPv6, target.TTL); err != nil {
+		return 0, false, err
+	}
+
+	now := time.Now()
+	compound := target.Name + "|" + key
+	m.entries[compound] = pkgrouting.RouteEntry{
+		Target:      target.Name,
+		Key:         key,
+		Granularity: target.Granularity,
+		Mark:        target.Mark,
+		RuleName:    ruleName,
+		ExpiresAt:   now.Add(target.TTL),
+	}
+	m.pruneExpiredLocked(now)
+
+	return target.Mark, target.ResetTCPOnReroute && meta.Proto == protocol.ProtoTCP, nil
+}
+
+func buildRouteKey(gran protocol.RouteGranularity, meta protocol.FlowMeta) (string, bool) {
+	isIPv6 := meta.DstIP.To4() == nil
+	switch gran {
+	case protocol.GranularityDstEndpoint:
+		return net.JoinHostPort(meta.DstIP.String(), strconv.Itoa(int(meta.DstPort))), isIPv6
+	case protocol.GranularitySrcDstIP:
+		return meta.SrcIP.String() + "," + meta.DstIP.String(), isIPv6
+	default:
+		return meta.DstIP.String(), isIPv6
+	}
+}
+
+func (m *Manager) Targets() []protocol.WANTarget {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]protocol.WANTarget, 0, len(m.order))
+	for _, name := range m.order {
+		if t, ok := m.targets[name]; ok {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (m *Manager) ActiveRoutes() []pkgrouting.RouteEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredLocked(time.Now())
+	out := make([]pkgrouting.RouteEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		out = append(out, e)
+	}
+	return out
+}
+
+func (m *Manager) RemoveDynamicRoute(targetName, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	target, ok := m.targets[targetName]
+	if !ok {
+		return fmt.Errorf("unknown WAN routing target %q", targetName)
+	}
+	ip := net.ParseIP(key)
+	isIPv6 := ip != nil && ip.To4() == nil
+	if err := m.backend.RemoveDynamicEntry(target, key, isIPv6); err != nil {
+		return err
+	}
+	delete(m.entries, targetName+"|"+key)
+	return nil
+}
+
+func (m *Manager) SyncInterfaces() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.cfg.Enabled {
+		return nil
+	}
+	for _, name := range m.order {
+		t := m.targets[name]
+		if err := m.backend.EnsureTarget(t, m.cfg.LooseRPFilter); err != nil {
+			m.logger.Warn("failed to sync WAN target route table",
+				slog.String("target", t.Name),
+				slog.String("interface", t.Interface),
+				slog.Any("err", err))
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	targets := make([]protocol.WANTarget, 0, len(m.order))
+	for _, name := range m.order {
+		targets = append(targets, m.targets[name])
+	}
+	return m.backend.Cleanup(targets)
+}
+
+func (m *Manager) pruneExpiredLocked(now time.Time) {
+	for k, e := range m.entries {
+		if now.After(e.ExpiresAt) {
+			delete(m.entries, k)
+		}
+	}
+}

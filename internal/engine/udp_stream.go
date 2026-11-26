@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package engine
+
+import (
+	"container/list"
+	"net"
+	"time"
+
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+)
+
+type udpAnalyzerEntry struct {
+	name     string
+	stream   pkganalyzer.UDPStream
+	hasLimit bool
+	quota    int
+}
+
+type udpStream struct {
+	worker    *worker
+	policy    pkgpolicy.Engine
+	meta      protocol.FlowMeta
+	ipFlow    gopacket.Flow
+	udpFlow   gopacket.Flow
+	bag       protocol.PropertyBag
+	active    []*udpAnalyzerEntry
+	virgin    bool
+	finalized bool
+	finalDec  protocol.VerdictDecision
+}
+
+type udpLRUEntry struct {
+	key    uint32
+	stream *udpStream
+}
+
+// udpStreamManager maintains a bounded per-worker LRU map of active UDP streams
+// without lock overhead (single-goroutine ownership per worker).
+type udpStreamManager struct {
+	worker     *worker
+	nextStream func() int64
+	capacity   int
+	ll         *list.List
+	items      map[uint32]*list.Element
+}
+
+func newUDPStreamManager(w *worker, nextStream func() int64, capacity int) *udpStreamManager {
+	if capacity <= 0 {
+		capacity = 4096
+	}
+	return &udpStreamManager{
+		worker:     w,
+		nextStream: nextStream,
+		capacity:   capacity,
+		ll:         list.New(),
+		items:      make(map[uint32]*list.Element, 256),
+	}
+}
+
+func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.UDP) *udpStream {
+	srcIP := append(net.IP(nil), ipFlow.Src().Raw()...)
+	dstIP := append(net.IP(nil), ipFlow.Dst().Raw()...)
+	meta := protocol.FlowMeta{
+		StreamID:  m.nextStream(),
+		Proto:     protocol.ProtoUDP,
+		SrcIP:     srcIP,
+		DstIP:     dstIP,
+		SrcPort:   uint16(udp.SrcPort),
+		DstPort:   uint16(udp.DstPort),
+		FirstSeen: time.Now(),
+	}
+	if m.worker.audit != nil {
+		m.worker.audit.IncStream()
+	}
+
+	pol := m.worker.getPolicy()
+	ctx := pkganalyzer.Context{
+		Flow:   meta,
+		Logger: m.worker.logger,
+		Intel:  m.worker.intel,
+	}
+
+	var entries []*udpAnalyzerEntry
+	for _, a := range pol.ActiveAnalyzers() {
+		ua, ok := a.(pkganalyzer.UDPAnalyzer)
+		if !ok {
+			continue
+		}
+		entries = append(entries, &udpAnalyzerEntry{
+			name:     ua.Name(),
+			stream:   ua.NewUDPStream(ctx),
+			hasLimit: ua.ByteLimit() > 0,
+			quota:    ua.ByteLimit(),
+		})
+	}
+
+	return &udpStream{
+		worker:   m.worker,
+		policy:   pol,
+		meta:     meta,
+		ipFlow:   ipFlow,
+		udpFlow:  udpFlow,
+		bag:      make(protocol.PropertyBag),
+		active:   entries,
+		virgin:   true,
+		finalDec: protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
+	}
+}
+
+func (m *udpStreamManager) matchAndFeed(streamID uint32, ipFlow gopacket.Flow, udp *layers.UDP) protocol.VerdictDecision {
+	udpFlow := udp.TransportFlow()
+	var st *udpStream
+	dir := pkganalyzer.DirClientToServer
+
+	if elem, ok := m.items[streamID]; ok {
+		entry := elem.Value.(*udpLRUEntry)
+		fwd := entry.stream.ipFlow == ipFlow && entry.stream.udpFlow == udpFlow
+		rev := entry.stream.ipFlow == ipFlow.Reverse() && entry.stream.udpFlow == udpFlow.Reverse()
+		if fwd || rev {
+			m.ll.MoveToFront(elem)
+			st = entry.stream
+			if rev {
+				dir = pkganalyzer.DirServerToClient
+			}
+		} else {
+			entry.stream.closeRemaining()
+			entry.stream = m.newStream(ipFlow, udpFlow, udp)
+			m.ll.MoveToFront(elem)
+			st = entry.stream
+		}
+	} else {
+		st = m.newStream(ipFlow, udpFlow, udp)
+		elem := m.ll.PushFront(&udpLRUEntry{key: streamID, stream: st})
+		m.items[streamID] = elem
+		if m.ll.Len() > m.capacity {
+			oldest := m.ll.Back()
+			if oldest != nil {
+				oldEntry := oldest.Value.(*udpLRUEntry)
+				oldEntry.stream.closeRemaining()
+				delete(m.items, oldEntry.key)
+				m.ll.Remove(oldest)
+			}
+		}
+	}
+
+	return st.feed(dir, udp.Payload)
+}
+
+func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.VerdictDecision {
+	if s.finalized {
+		return s.finalDec
+	}
+
+	updated := false
+	for i := len(s.active) - 1; i >= 0; i-- {
+		entry := s.active[i]
+		upd, done := entry.stream.Feed(dir, payload)
+		var closeUpd *protocol.PropUpdate
+		if entry.hasLimit {
+			entry.quota -= len(payload)
+			if !done && entry.quota <= 0 {
+				closeUpd = entry.stream.Close(true)
+				done = true
+			}
+		}
+		if applyPropUpdate(s.bag, entry.name, upd) {
+			updated = true
+		}
+		if applyPropUpdate(s.bag, entry.name, closeUpd) {
+			updated = true
+		}
+		if done {
+			s.active = append(s.active[:i], s.active[i+1:]...)
+		}
+	}
+
+	if updated || s.virgin {
+		s.virgin = false
+		res := s.policy.Evaluate(s.meta, s.bag)
+		if res.Action == protocol.ActionModify {
+			if res.Modifier != nil {
+				rewritten, err := res.Modifier.Rewrite(payload)
+				if err == nil && len(rewritten) > 0 {
+					if s.worker.audit != nil {
+						s.worker.audit.IncDisposition(protocol.ActionModify, res.DetectedProtocol, "", true)
+					}
+					return protocol.VerdictDecision{
+						Verdict:         protocol.VerdictAcceptModify,
+						ModifiedPayload: rewritten,
+					}
+				}
+			}
+		} else if res.Action != protocol.ActionMaybe {
+			vd, final := s.worker.resolveDisposition(s.meta, res, s.policy.Mode())
+			if final {
+				s.finalized = true
+				s.finalDec = vd
+				s.closeRemaining()
+			}
+			return vd
+		}
+	}
+
+	if len(s.active) == 0 && !s.finalized {
+		s.finalized = true
+		s.finalDec = protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
+		if s.worker.audit != nil {
+			s.worker.audit.IncDisposition(protocol.ActionAllow, "", "", true)
+		}
+		return s.finalDec
+	}
+	return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+}
+
+func (s *udpStream) closeRemaining() {
+	for _, entry := range s.active {
+		if upd := entry.stream.Close(false); upd != nil {
+			applyPropUpdate(s.bag, entry.name, upd)
+		}
+	}
+	s.active = nil
+}
+
+func (w *worker) handleUDP(streamID uint32, ipFlow gopacket.Flow, udp *layers.UDP) protocol.VerdictDecision {
+	return w.udpManager.matchAndFeed(streamID, ipFlow, udp)
+}

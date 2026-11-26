@@ -1,0 +1,116 @@
+# OpenGFW-for-OpenWrt
+
+**企业级、高鲁棒、高度解耦的 OpenWrt / 第三方路由器发行版深度包检测（DPI）与多 WAN 策略路由防火墙。**
+
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Go Version](https://img.shields.io/badge/Go-1.24%2B-00ADD8.svg)](go.mod)
+
+> **协议与开源状态声明**：本项目遵循 **GNU General Public License v3.0 (`GPL-3.0-or-later`)** 协议。当前仓库处于私有研发与打磨阶段，成熟后将对外公开开源。
+
+---
+
+## 核心特性
+
+### 1. 面向现代抗审查协议的增强检测体系
+不同于仅依赖传统明文/静态特征的 DPI 工具，**OpenGFW-for-OpenWrt** 充分利用路由器作为局域网第一跳出口网关的跨层优势（DNS 响应旁路捕获 + 实时流分析 + 协议解密），大幅强化对主流代理与 VPN 协议的检测精度：
+
+| 协议 / 类别 | 覆盖对象 | 增强检测机理 |
+|---|---|---|
+| **VLESS + REALITY** (`reality`) | VLESS+REALITY / 伪造大站 SNI 隧道 | **DNS–SNI–IP 三元组实时关联校验** + 受保护上游异步核验 + 共享 CDN 误报豁免 + TLS 1.3 32B 高熵 SessionID 评分 + 非标端口关联 |
+| **Hysteria 2 / TUIC** (`hysteria2`) | Hysteria 2（原生 QUIC / Salamander / 端口跳跃）、TUIC | **纯标准库 RFC 9001/9369 QUIC Initial 解密**提取 SNI/ALPN + DNS–SNI 校验 + **滑动窗口 UDP 端口跳跃检测** + **Salamander UDP-FET 高熵识别** |
+| **全加密 TCP/UDP 代理** (`fet`, `udp_fet`) | Shadowsocks / SS-2022 / 裸 VMess / 裸 VLESS / AmneziaWG | 比特汉明重（Popcount）+ Shannon 信息熵 + ASCII 分布 + 已知合法协议严格豁免（TLS/HTTP/SSH/DTLS/STUN/QUIC/NTP 等） |
+| **TLS-in-TLS 嵌套代理** (`trojan`) | Trojan / VMess+TLS / WS+TLS | 外层 TLS 握手后应用层双向突发包长序列（Turn Sequence）状态机识别 |
+| **传统 VPN 协议** (`wireguard`, `openvpn`, `ipsec`) | WireGuard、OpenVPN（TCP/UDP）、IPsec（IKEv1/v2 & NAT-T 4500）、L2TP、PPTP | 严格协议握手状态机与 Sender/Receiver Index 关联 |
+| **经典代理与应用协议** (`dns`, `http`, `tls`, `quic`, `socks`, `ssh`) | DNS（UDP/TCP）、HTTP/1.x（含 `CONNECT` / WebSocket）、TLS（含 JA3 / ECH）、SOCKS4/5、SSH | 全协议解析 + DNS 响应投毒/重写修改器（`dns_rewrite`） |
+
+### 2. 命中后的灵活处置：阻断 **或** 动态路由到其他 WAN 口
+每条协议规则或自定义规则均可自由选择处置动作：
+* **`block` / `drop`**：内核层永久阻断当前流（支持 TCP RST 快速断连）。
+* **`route`（多 WAN 策略路由 PBR）**：命中流量/目标端点自动写入内核动态集合（`nftables` set / `ipset`，带 TTL），结合位掩码隔离的 `fwmark` / `ct mark`、`ip rule` 独立路由表、`rp_filter=2` 和可选 **TCP RST 瞬时重连**，将匹配流量无缝分流到备用 WAN / 蜂窝网卡 / 专线隧道接口！
+* **`modify`**：UDP 负载改写（如 DNS 响应重写为 `0.0.0.0` / 自定义 IP）。
+* **`audit` 模式（旁路观察）**：仅在内存中记录审计日志，不阻断也不分流，便于策略上线前灰度验证。
+
+### 3. 主流路由器发行版全栈兼容
+支持官方 **OpenWrt（23.05 / 24.10 / 25.12+）** 及主流第三方发行版（**iStoreOS、ImmortalWrt、LEDE**），纯静态零 CGO 编译（`CGO_ENABLED=0`），覆盖 `amd64 / arm64 / armv7 / mipsle / mips`：
+* **双防火墙后端自动识别**：原生适配 `firewall4 (nftables)` 与传统 `firewall3 (iptables + ipset)`。
+* **双包管理器兼容**：同时适配新版 `apk` 与传统 `opkg`（`.ipk`）。
+* **现代 LuCI WebUI**：纯 JavaScript + `rpcd`/`ubus` 架构，无旧版 Lua 依赖，内置零 `curl/jq` 依赖的 `opengfwd ctl` 控制协议。
+* **多 WAN 热插拔联动**：`/etc/hotplug.d/iface/99-opengfw` 在 WAN 拨号/DHCP 续租/切换时自动同步路由表。
+
+### 4. 企业级高鲁棒设计
+* **零闪存磨损**：运行时配置生成在 `/var/etc`（tmpfs），审计日志 100% 存储在定长内存环形缓冲区。
+* **Fail-Open 永不断网**：NFQUEUE 强制启用 `bypass` + `NfQaCfgFlagFailOpen`，且每个工作协程内建 `recover()` 兜底；重启或重载前先执行 `opengfwd validate` 校验，任何配置错误均不会导致全屋断网。
+* **严格内存边界**：全链路采用有界 LRU、TCP 重组页上限、分析器字节配额与定期空闲流回收，专为嵌入式路由器内存环境优化。
+* **高转发吞吐**：判定放行后立即通过 `ct mark` 卸载回内核快通路径，不持续拷贝后续业务数据包。
+
+---
+
+## 目录结构
+
+```text
+OpenGFW-for-OpenWrt/
+├── cmd/opengfwd/             # 守护进程、配置校验与内置 Unix-Socket CLI 控制端
+├── configs/                  # 生产级配置模板与增强规则集样例
+├── docs/                     # 架构设计、多 WAN 策略路由与发行版兼容文档
+├── pkg/                      # 零循环依赖的公共领域契约（protocol/analyzer/policy/routing/intel/audit/modifier）
+├── internal/
+│   ├── analyzers/            # 解耦协议分析器（reality/hysteria2/quic/tls/fet/trojan/vpn/classic）
+│   ├── api/                  # 轻量级本地 Unix Socket / HTTP JSON 控制面 API
+│   ├── audit/                # 无闪存磨损内存环形审计缓冲与原子计数器
+│   ├── config/               # 强类型配置加载与 Mark/Table 冲突校验
+│   ├── dataplane/            # Linux NFQUEUE + 双 fw4/fw3 防火墙钩子与 DNS 旁路监听
+│   ├── engine/               # 多核分片流固定 Worker、TCP 重组与 UDP LRU 引擎
+│   ├── intel/                # 跨层情报总线（DNS-SNI-IP 缓存、异步核验、UDP 端口跳跃）
+│   ├── modifiers/            # 数据包改写插件（DNS Sinkhole）
+│   ├── policy/               # expr-lang 字节码编译策略引擎与 Smart/Audit/Strict 模式
+│   └── routing/              # 多 WAN 策略路由管理器（nft set / ipset + ip rule + rp_filter）
+└── openwrt/
+    ├── opengfw/              # OpenWrt 主包 Makefile、UCI、procd、hotplug 与防火墙辅助脚本
+    ├── luci-app-opengfw/     # 现代 LuCI JS 面板（总览防护/多 WAN 路由/规则加固/实时审计）
+    └── scripts/              # 通用多发行版安装脚本与多架构发布打包脚本
+```
+
+---
+
+## 快速开始
+
+### 本地构建与验证
+
+```bash
+# 运行静态检查、竞态检测与全套单测/集成测试
+make vet
+make test
+
+# 交叉编译全部主流路由器架构静态二进制（amd64 / arm64 / armv7 / mipsle / mips）
+make cross-all
+
+# 校验配置与规则集语法及多 WAN 目标一致性
+./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
+```
+
+### 在 OpenWrt / iStoreOS / ImmortalWrt / LEDE 上部署
+
+1. 使用 `openwrt/scripts/build-packages.sh` 构建对应架构的发布包，或将 `openwrt/opengfw` 与 `openwrt/luci-app-opengfw` 加入 OpenWrt Buildroot 编译 `.apk` / `.ipk`。
+2. 或直接上传对应架构的发布包至路由器 `/tmp` 并运行通用安装脚本（自动识别发行版、`apk`/`opkg`、`fw4`/`fw3`）：
+
+```sh
+tar -xzf opengfw-for-openwrt-0.1.0-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-0.1.0-linux-arm64
+sh openwrt/scripts/install.sh ./opengfwd
+```
+
+3. 打开路由器后台 **服务 → OpenGFW**（或编辑 `/etc/config/opengfw`），配置协议处置策略（**关闭 / 仅审计 / 阻断 / 路由到备用 WAN**）并启用服务。
+
+---
+
+## 进阶文档
+
+* [系统架构与模块解耦设计](docs/ARCHITECTURE.md)
+* [多 WAN 策略路由（PBR）原理与排障指南](docs/MULTI_WAN_PBR.md)
+* [OpenWrt 与第三方发行版兼容矩阵](docs/DISTRO_SUPPORT.md)
+
+---
+
+## 致谢
+
+本项目为基于 **GNU GPLv3** 从零实现的独立洁净室架构，设计理念与协议研究参考了开源社区在 Linux NFQUEUE DPI 与 OpenWrt 可视化运维方向的优秀实践，包括 OpenGFW 社区（协议分析与规则引擎范式）、`luci-app-opengfw`（路由器无写闪存审计与可视化交互思路）以及 USENIX Security 公开学术研究成果（全加密流量与加密代理特征分析）。

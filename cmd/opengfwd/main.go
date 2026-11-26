@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/api"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/audit"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/dataplane"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/engine"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/modifiers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/routing"
+	pkgmod "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
+	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+var (
+	Version   = "0.1.0"
+	GitCommit = "dev"
+	BuildDate = "unknown"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+
+	sub := os.Args[1]
+	args := os.Args[2:]
+	var err error
+	switch sub {
+	case "run":
+		err = cmdRun(args)
+	case "validate":
+		err = cmdValidate(args)
+	case "ctl":
+		err = cmdCtl(args)
+	case "version", "-v", "--version":
+		fmt.Printf("opengfwd %s (commit=%s built=%s go=%s %s/%s)\n",
+			Version, GitCommit, BuildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return
+	case "help", "-h", "--help":
+		usage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `OpenGFW-for-OpenWrt (opengfwd %s) — Enterprise Router DPI & Multi-WAN Policy Firewall
+
+Usage:
+  opengfwd run      -c <config.yaml> [-r <rules.yaml>]
+  opengfwd validate -c <config.yaml> [-r <rules.yaml>]
+  opengfwd ctl      [-s /var/run/opengfw.sock] <status|audit|clear-audit|reload|sync-wan|routes|targets|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>>
+  opengfwd version
+`, Version)
+}
+
+func newLogger(cfg config.AuditConfig) *slog.Logger {
+	var lvl slog.Level
+	switch strings.ToLower(cfg.LogLevel) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		lvl = slog.LevelInfo
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	if cfg.JSONLogs {
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+}
+
+func loadAndCompilePolicy(
+	cfg *config.Config,
+	rulesPath string,
+	intelHub *intel.Hub,
+	logger *slog.Logger,
+) (*policy.ExprEngine, error) {
+	if rulesPath == "" {
+		rulesPath = cfg.RulesFile
+	}
+	specs, err := policy.LoadRulesYAML(rulesPath)
+	if err != nil {
+		return nil, err
+	}
+
+	// Cross-check that every rule referencing route_target maps to a defined WAN target.
+	validTargets := make(map[string]struct{}, len(cfg.Routing.Targets))
+	for _, t := range cfg.Routing.Targets {
+		validTargets[t.Name] = struct{}{}
+	}
+	for _, r := range specs {
+		if r.Enabled != nil && !*r.Enabled {
+			continue
+		}
+		if strings.EqualFold(r.Action, "route") {
+			if _, ok := validTargets[strings.TrimSpace(r.RouteTarget)]; !ok {
+				return nil, fmt.Errorf("rule %q references undefined route_target %q", r.Name, r.RouteTarget)
+			}
+		}
+	}
+
+	mods := []pkgmod.Modifier{&modifiers.DNSRewriteModifier{}}
+	return policy.Compile(specs, analyzers.DefaultRegistry(), mods, intelHub, cfg.Mode, logger)
+}
+
+func cmdValidate(args []string) error {
+	fs := flag.NewFlagSet("validate", flag.ExitOnError)
+	cfgPath := fs.String("c", "/etc/opengfw/config.yaml", "path to config YAML")
+	rulesPath := fs.String("r", "", "override rules YAML path")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.Audit)
+	hub := intel.NewHub(cfg.Intel, nil)
+	pol, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
+	if err != nil {
+		return err
+	}
+
+	names := make([]string, 0, len(pol.ActiveAnalyzers()))
+	for _, a := range pol.ActiveAnalyzers() {
+		names = append(names, a.Name())
+	}
+	fmt.Printf("OK: mode=%s wan_targets=%d active_analyzers=%v\n",
+		pol.Mode(), len(cfg.Routing.Targets), names)
+	return nil
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	cfgPath := fs.String("c", "/etc/opengfw/config.yaml", "path to config YAML")
+	rulesPath := fs.String("r", "", "override rules YAML path")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	logger := newLogger(cfg.Audit)
+
+	pktIO, err := dataplane.NewNFQueueIO(cfg.IO, logger)
+	if err != nil {
+		return fmt.Errorf("initialize dataplane: %w", err)
+	}
+	defer func() {
+		if err := pktIO.Close(); err != nil {
+			logger.Warn("error closing dataplane", slog.Any("err", err))
+		}
+	}()
+
+	hub := intel.NewHub(cfg.Intel, pktIO.ProtectedDialContext)
+	auditRec := audit.NewRingRecorder(cfg.Audit.RingSize)
+	pbr := routing.NewManager(cfg.Routing, logger, nil)
+	if cfg.Routing.Enabled {
+		if err := pbr.ApplyTargets(cfg.Routing.Targets); err != nil {
+			return fmt.Errorf("initialize multi-WAN policy router: %w", err)
+		}
+		defer func() {
+			if err := pbr.Close(); err != nil {
+				logger.Warn("error tearing down multi-WAN PBR", slog.Any("err", err))
+			}
+		}()
+	}
+
+	var polMu sync.RWMutex
+	curPolicy, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
+	if err != nil {
+		return fmt.Errorf("compile policy: %w", err)
+	}
+
+	eng, err := engine.New(engine.Options{
+		WorkersCfg: cfg.Workers,
+		IO:         pktIO,
+		Policy:     curPolicy,
+		Intel:      hub,
+		Router:     pbr,
+		Audit:      auditRec,
+		Logger:     logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	reloadFn := func() error {
+		newCfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		if newCfg.Routing.Enabled {
+			if err := pbr.ApplyTargets(newCfg.Routing.Targets); err != nil {
+				return err
+			}
+		}
+		newPol, err := loadAndCompilePolicy(newCfg, *rulesPath, hub, logger)
+		if err != nil {
+			return err
+		}
+		polMu.Lock()
+		curPolicy = newPol
+		polMu.Unlock()
+		eng.UpdatePolicy(newPol)
+		logger.Info("configuration and ruleset hot-reloaded", slog.String("mode", string(newPol.Mode())))
+		return nil
+	}
+
+	apiSrv := api.NewServer(cfg.API, api.Controller{
+		Version: Version,
+		Backend: pktIO.BackendName(),
+		Policy: func() pkgpolicy.Engine {
+			polMu.RLock()
+			defer polMu.RUnlock()
+			return curPolicy
+		},
+		Audit:      auditRec,
+		Router:     pbr,
+		ReloadFunc: reloadFn,
+	}, logger)
+	if err := apiSrv.Start(); err != nil {
+		return fmt.Errorf("start control API: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = apiSrv.Shutdown(shutCtx)
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	watchReloadSignal(ctx, func() {
+		if err := reloadFn(); err != nil {
+			logger.Error("SIGHUP hot-reload failed; retaining previous active policy", slog.Any("err", err))
+		}
+	})
+
+	logger.Info("opengfwd started",
+		slog.String("version", Version),
+		slog.String("backend", pktIO.BackendName()),
+		slog.String("mode", string(curPolicy.Mode())),
+		slog.Int("wan_targets", len(cfg.Routing.Targets)))
+
+	return eng.Run(ctx)
+}
+
+func cmdCtl(args []string) error {
+	fs := flag.NewFlagSet("ctl", flag.ExitOnError)
+	sock := fs.String("s", "/var/run/opengfw.sock", "control Unix socket path")
+	token := fs.String("t", "", "optional bearer token")
+	limit := fs.Int("limit", 100, "audit query limit")
+	protoF := fs.String("protocol", "", "audit protocol filter")
+	actionF := fs.String("action", "", "audit action filter")
+	queryF := fs.String("q", "", "audit search query")
+	_ = fs.Parse(args)
+
+	rem := fs.Args()
+	if len(rem) == 0 {
+		return fmt.Errorf("ctl requires a command (status|audit|clear-audit|reload|sync-wan|routes|targets|mode|route-add|route-del)")
+	}
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", *sock)
+			},
+		},
+	}
+
+	method := http.MethodGet
+	endpoint := ""
+	var body any
+
+	switch rem[0] {
+	case "status":
+		endpoint = "/api/v1/status"
+	case "audit":
+		endpoint = fmt.Sprintf("/api/v1/audit?limit=%d&protocol=%s&action=%s&q=%s", *limit, *protoF, *actionF, *queryF)
+	case "clear-audit":
+		method = http.MethodPost
+		endpoint = "/api/v1/audit/clear"
+	case "reload":
+		method = http.MethodPost
+		endpoint = "/api/v1/reload"
+	case "sync-wan":
+		method = http.MethodPost
+		endpoint = "/api/v1/routing/sync"
+	case "routes":
+		endpoint = "/api/v1/routing/active"
+	case "targets":
+		endpoint = "/api/v1/routing/targets"
+	case "mode":
+		if len(rem) < 2 {
+			return fmt.Errorf("mode requires argument: smart|audit|strict")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/mode"
+		body = map[string]string{"mode": string(protocol.Mode(rem[1]))}
+	case "route-add":
+		if len(rem) < 3 {
+			return fmt.Errorf("route-add requires <target> <dst_ip>")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/routing/add"
+		body = map[string]string{"target": rem[1], "dst_ip": rem[2]}
+	case "route-del":
+		if len(rem) < 3 {
+			return fmt.Errorf("route-del requires <target> <key>")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/routing/remove"
+		body = map[string]string{"target": rem[1], "key": rem[2]}
+	default:
+		return fmt.Errorf("unknown ctl command %q", rem[0])
+	}
+
+	var reqBody io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		reqBody = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, "http://opengfw.local"+endpoint, reqBody)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	fmt.Println(strings.TrimSpace(string(raw)))
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("api returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}

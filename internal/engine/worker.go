@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"log/slog"
+	"sync/atomic"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
+	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	pkgrouting "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/routing"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/reassembly"
+)
+
+type workerPacket struct {
+	streamID   uint32
+	packet     gopacket.Packet
+	setVerdict func(protocol.VerdictDecision) error
+}
+
+type workerOptions struct {
+	id         int
+	cfg        config.WorkersConfig
+	policy     pkgpolicy.Engine
+	intel      pkgintel.Hub
+	router     pkgrouting.PolicyRouter
+	audit      pkgaudit.Recorder
+	logger     *slog.Logger
+	nextStream func() int64
+}
+
+type policyHolder struct {
+	engine pkgpolicy.Engine
+}
+
+type worker struct {
+	id     int
+	ch     chan *workerPacket
+	logger *slog.Logger
+
+	policy atomic.Pointer[policyHolder]
+	intel  pkgintel.Hub
+	router pkgrouting.PolicyRouter
+	audit  pkgaudit.Recorder
+
+	tcpFactory   *tcpStreamFactory
+	tcpAssembler *reassembly.Assembler
+	udpManager   *udpStreamManager
+	serBuf       gopacket.SerializeBuffer
+}
+
+func newWorker(opts workerOptions) *worker {
+	qSize := opts.cfg.QueueSize
+	if qSize <= 0 {
+		qSize = 128
+	}
+	maxPagesTotal := opts.cfg.TCPMaxBufferedPagesTotal
+	if maxPagesTotal <= 0 {
+		maxPagesTotal = 4096
+	}
+	maxPagesConn := opts.cfg.TCPMaxBufferedPagesPerConn
+	if maxPagesConn <= 0 {
+		maxPagesConn = 48
+	}
+	udpMax := opts.cfg.UDPMaxStreams
+	if udpMax <= 0 {
+		udpMax = 4096
+	}
+
+	w := &worker{
+		id:     opts.id,
+		ch:     make(chan *workerPacket, qSize),
+		logger: opts.logger,
+		intel:  opts.intel,
+		router: opts.router,
+		audit:  opts.audit,
+		serBuf: gopacket.NewSerializeBuffer(),
+	}
+	w.policy.Store(&policyHolder{engine: opts.policy})
+
+	w.tcpFactory = &tcpStreamFactory{
+		worker:     w,
+		nextStream: opts.nextStream,
+	}
+	pool := reassembly.NewStreamPool(w.tcpFactory)
+	asm := reassembly.NewAssembler(pool)
+	asm.MaxBufferedPagesTotal = maxPagesTotal
+	asm.MaxBufferedPagesPerConnection = maxPagesConn
+	w.tcpAssembler = asm
+
+	w.udpManager = newUDPStreamManager(w, opts.nextStream, udpMax)
+	return w
+}
+
+func (w *worker) getPolicy() pkgpolicy.Engine {
+	return w.policy.Load().engine
+}
+
+func (w *worker) setPolicy(p pkgpolicy.Engine) {
+	w.policy.Store(&policyHolder{engine: p})
+}
+
+func (w *worker) run(ctx context.Context) {
+	w.logger.Debug("dpi worker started", slog.Int("worker_id", w.id))
+	defer w.logger.Debug("dpi worker stopped", slog.Int("worker_id", w.id))
+
+	// Periodic idle stream sweep prevents unbounded RAM growth on embedded routers.
+	flushTicker := time.NewTicker(30 * time.Second)
+	defer flushTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-flushTicker.C:
+			w.tcpAssembler.FlushCloseOlderThan(time.Now().Add(-2 * time.Minute))
+		case wp := <-w.ch:
+			if wp == nil {
+				return
+			}
+			dec := w.safeProcess(wp.streamID, wp.packet)
+			_ = wp.setVerdict(dec)
+		}
+	}
+}
+
+func (w *worker) safeProcess(streamID uint32, p gopacket.Packet) (dec protocol.VerdictDecision) {
+	dec = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+	defer func() {
+		if r := recover(); r != nil {
+			w.logger.Error("recovered panic in dpi worker; failing open",
+				slog.Int("worker_id", w.id),
+				slog.Any("panic", r))
+			dec = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+		}
+	}()
+	return w.process(streamID, p)
+}
+
+func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDecision {
+	netLayer := p.NetworkLayer()
+	trLayer := p.TransportLayer()
+	if netLayer == nil || trLayer == nil {
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+	}
+	ipFlow := netLayer.NetworkFlow()
+	switch tr := trLayer.(type) {
+	case *layers.TCP:
+		return w.handleTCP(ipFlow, p.Metadata(), tr)
+	case *layers.UDP:
+		dec := w.handleUDP(streamID, ipFlow, tr)
+		if dec.Verdict == protocol.VerdictAcceptModify && len(dec.ModifiedPayload) > 0 {
+			tr.Payload = dec.ModifiedPayload
+			_ = tr.SetNetworkLayerForChecksum(netLayer)
+			_ = w.serBuf.Clear()
+			err := gopacket.SerializePacket(w.serBuf, gopacket.SerializeOptions{
+				FixLengths:       true,
+				ComputeChecksums: true,
+			}, p)
+			if err != nil {
+				return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+			}
+			cp := make([]byte, len(w.serBuf.Bytes()))
+			copy(cp, w.serBuf.Bytes())
+			dec.ModifiedPayload = cp
+		}
+		return dec
+	default:
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
+	}
+}
+
+func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decision, mode protocol.Mode) (protocol.VerdictDecision, bool) {
+	// Audit mode records every detection without dropping or rerouting traffic.
+	enforced := mode != protocol.ModeAudit
+
+	if dec.Log || dec.Action != protocol.ActionAllow {
+		if w.audit != nil && (dec.Log || dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute || dec.Action == protocol.ActionModify) {
+			w.audit.Record(pkgaudit.Event{
+				Timestamp:        time.Now(),
+				Transport:        meta.Proto.String(),
+				SrcIP:            meta.SrcIP.String(),
+				SrcPort:          meta.SrcPort,
+				DstIP:            meta.DstIP.String(),
+				DstPort:          meta.DstPort,
+				DetectedProtocol: dec.DetectedProtocol,
+				RuleName:         dec.RuleName,
+				Action:           dec.Action.String(),
+				Enforced:         enforced,
+				RouteTarget:      dec.RouteTarget,
+				Detail:           dec.Detail,
+				Mode:             mode,
+			})
+		}
+	}
+
+	if w.audit != nil {
+		w.audit.IncDisposition(dec.Action, dec.DetectedProtocol, dec.RouteTarget, enforced)
+	}
+
+	if !enforced && (dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute) {
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}, true
+	}
+
+	switch dec.Action {
+	case protocol.ActionAllow:
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}, true
+	case protocol.ActionBlock:
+		return protocol.VerdictDecision{Verdict: protocol.VerdictDropStream}, true
+	case protocol.ActionDrop:
+		if meta.Proto == protocol.ProtoTCP {
+			return protocol.VerdictDecision{Verdict: protocol.VerdictDropStream}, true
+		}
+		return protocol.VerdictDecision{Verdict: protocol.VerdictDrop}, false
+	case protocol.ActionRoute:
+		if w.router == nil || dec.RouteTarget == "" {
+			w.logger.Warn("route action matched without configured router/target; allowing flow",
+				slog.String("rule", dec.RuleName), slog.String("target", dec.RouteTarget))
+			return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}, true
+		}
+		mark, resetTCP, err := w.router.RouteFlow(dec.RouteTarget, meta, dec.RuleName)
+		if err != nil {
+			w.logger.Error("multi-WAN route action failed; failing open",
+				slog.String("rule", dec.RuleName),
+				slog.String("target", dec.RouteTarget),
+				slog.Any("err", err))
+			return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}, true
+		}
+		return protocol.VerdictDecision{
+			Verdict:   protocol.VerdictRouteStream,
+			RouteMark: mark,
+			ResetTCP:  resetTCP,
+		}, true
+	default:
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}, false
+	}
+}
+
+func applyPropUpdate(bag protocol.PropertyBag, name string, upd *protocol.PropUpdate) bool {
+	if upd == nil || upd.Op == protocol.UpdateNone {
+		return false
+	}
+	switch upd.Op {
+	case protocol.UpdateDelete:
+		if _, ok := bag[name]; ok {
+			delete(bag, name)
+			return true
+		}
+		return false
+	case protocol.UpdateReplace:
+		bag[name] = upd.Props
+		return true
+	case protocol.UpdateMerge:
+		dst, ok := bag[name]
+		if !ok || dst == nil {
+			dst = make(protocol.Props, len(upd.Props))
+			bag[name] = dst
+		}
+		for k, v := range upd.Props {
+			dst[k] = v
+		}
+		return true
+	default:
+		return false
+	}
+}

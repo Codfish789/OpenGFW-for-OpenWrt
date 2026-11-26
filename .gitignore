@@ -1,0 +1,31 @@
+# Build outputs
+/bin/
+/dist/
+/build/
+*.exe
+*.out
+*.test
+*.prof
+coverage.txt
+coverage.html
+
+# OpenWrt package artifacts
+*.ipk
+*.apk
+*.tar.gz
+*.sha256
+
+# Local runtime/dev configs
+config.local.yaml
+rules.local.yaml
+*.sock
+*.pid
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

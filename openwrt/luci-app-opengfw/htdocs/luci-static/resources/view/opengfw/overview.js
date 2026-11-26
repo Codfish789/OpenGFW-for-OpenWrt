@@ -1,0 +1,185 @@
+'use strict';
+'require view';
+'require form';
+'require rpc';
+'require poll';
+'require uci';
+'require ui';
+
+var callStatus = rpc.declare({
+	object: 'opengfw',
+	method: 'status',
+	expect: {}
+});
+
+var callServiceAction = rpc.declare({
+	object: 'opengfw',
+	method: 'service_action',
+	params: ['cmd'],
+	expect: {}
+});
+
+var callSetMode = rpc.declare({
+	object: 'opengfw',
+	method: 'set_mode',
+	params: ['mode'],
+	expect: {}
+});
+
+var SHIELDS = [
+	['reality',      'VLESS + REALITY',             'DNS-SNI-IP consistency + TLS 1.3 SessionID entropy', true],
+	['hysteria2',    'Hysteria 2 / TUIC',           'QUIC Initial decryption + Port-Hopping + Salamander UDP-FET', true],
+	['fet',          'TCP Fully Encrypted (FET)',   'Shadowsocks, SS-2022, raw VMess, raw VLESS', false],
+	['udp_fet',      'UDP Fully Encrypted',         'AmneziaWG, Salamander, Shadowsocks-UDP', false],
+	['trojan',       'Trojan / TLS-in-TLS',         'Post-handshake TLS-in-TLS burst sequence detection', false],
+	['wireguard',    'WireGuard VPN',               'Noise_IKpsk2 handshake & index correlation', false],
+	['openvpn',      'OpenVPN (TCP & UDP)',         'Control Hard-Reset handshake state machine', false],
+	['ipsec',        'IPsec / L2TP / PPTP',         'IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)', false],
+	['socks',        'SOCKS4 / SOCKS5 Proxy',       'Plaintext SOCKS handshake detection', false],
+	['http_connect', 'HTTP CONNECT Tunnel',         'HTTP proxy CONNECT tunnel detection', false],
+	['ssh',          'Outbound SSH Tunnel',         'SSH protocol banner detection', false]
+];
+
+function renderStatusCard(st) {
+	var running = !!st.running;
+	var stats = st.stats || {};
+	var badgeColor = running ? '#2e7d32' : '#c62828';
+	var badgeText = running ? _('RUNNING') : _('STOPPED');
+
+	return E('div', { 'class': 'cbi-section', 'style': 'padding: 12px 16px;' }, [
+		E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;' }, [
+			E('div', {}, [
+				E('span', {
+					'style': 'display:inline-block;padding:3px 10px;border-radius:4px;color:#fff;font-weight:bold;background:' + badgeColor + ';'
+				}, badgeText),
+				E('span', { 'style': 'margin-left:10px;font-weight:600;' },
+					'OpenGFW-for-OpenWrt ' + (st.version || '')),
+				st.backend ? E('span', { 'style': 'margin-left:10px;color:#666;' }, '[' + st.backend + ']') : ''
+			]),
+			E('div', { 'style': 'display:flex; gap:8px; flex-wrap:wrap;' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-apply',
+					'click': function() {
+						return callServiceAction('reload').then(function() {
+							ui.addNotification(null, E('p', _('Configuration reloaded without interrupting LAN.')));
+						});
+					}
+				}, _('Hot Reload')),
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': function() { return callServiceAction('restart'); }
+				}, _('Restart')),
+				E('button', {
+					'class': 'cbi-button cbi-button-reset',
+					'click': function() { return callServiceAction('stop'); }
+				}, _('Stop'))
+			])
+		]),
+		E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px; margin-top:12px;' }, [
+			statBox(_('Mode'), (st.mode || '-').toUpperCase()),
+			statBox(_('Packets'), stats.packets_total || 0),
+			statBox(_('Streams'), stats.streams_total || 0),
+			statBox(_('Blocked'), stats.blocked_total || 0),
+			statBox(_('WAN Routed'), stats.routed_total || 0),
+			statBox(_('Audit Only'), stats.audit_only_total || 0),
+			statBox(_('Active PBR'), st.active_routes_count || 0)
+		])
+	]);
+}
+
+function statBox(label, val) {
+	return E('div', { 'style': 'border:1px solid #d9d9d9; border-radius:6px; padding:8px 10px;' }, [
+		E('div', { 'style': 'font-size:12px; color:#666;' }, label),
+		E('div', { 'style': 'font-size:18px; font-weight:700; margin-top:2px;' }, String(val))
+	]);
+}
+
+return view.extend({
+	load: function() {
+		return Promise.all([
+			callStatus(),
+			uci.load('opengfw')
+		]);
+	},
+
+	render: function(data) {
+		var statusBox = E('div', { 'id': 'opengfw-status-box' }, renderStatusCard(data[0]));
+
+		poll.add(function() {
+			return callStatus().then(function(st) {
+				var el = document.getElementById('opengfw-status-box');
+				if (el) {
+					el.innerHTML = '';
+					el.appendChild(renderStatusCard(st));
+				}
+			});
+		}, 5);
+
+		var wanTargets = [];
+		uci.sections('opengfw', 'wan_target', function(s) {
+			wanTargets.push(s.name || s['.name']);
+		});
+		if (wanTargets.length === 0) wanTargets.push('wan2');
+
+		var m = new form.Map('opengfw', _('OpenGFW-for-OpenWrt'),
+			_('Enterprise DPI & Multi-WAN Policy-Based Routing firewall. Detected protocols can be audited, blocked, or dynamically steered to an alternate WAN interface.'));
+
+		var s = m.section(form.NamedSection, 'main', 'global', _('Core Service Settings'));
+		s.anonymous = true;
+
+		var o = s.option(form.Flag, 'enabled', _('Enable OpenGFW'));
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'mode', _('Enforcement Mode'));
+		o.value('smart', _('Smart Filtering (Enforce confirmed rules)'));
+		o.value('audit', _('Bypass Observation (Audit only, never block or reroute)'));
+		o.value('strict', _('Strict Defense (Enable high-sensitivity heuristic rules)'));
+		o.default = 'smart';
+
+		o = s.option(form.ListValue, 'hook_mode', _('Netfilter Hook Mode'));
+		o.value('prerouting', _('PREROUTING (Recommended: Full DPI + Multi-WAN PBR)'));
+		o.value('forward', _('FORWARD (Forwarding inspection only)'));
+		o.default = 'prerouting';
+
+		o = s.option(form.ListValue, 'firewall_backend', _('Firewall Backend'));
+		o.value('auto', _('Auto Detect (nftables fw4 / iptables fw3)'));
+		o.value('nftables', _('nftables (fw4)'));
+		o.value('iptables', _('iptables (fw3)'));
+		o.default = 'auto';
+
+		o = s.option(form.Flag, 'rst', _('Send TCP RST on Block / Reroute'),
+			_('Immediately resets matched TCP sessions so clients fail fast or reconnect cleanly onto the target WAN.'));
+		o.default = '1';
+
+		o = s.option(form.Flag, 'enable_dns_snoop', _('DNS Response Snooping'),
+			_('Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation.'));
+		o.default = '1';
+
+		// Protocol Shield Matrix
+		SHIELDS.forEach(function(item) {
+			var id = item[0], title = item[1], desc = item[2], hasStrict = item[3];
+			var ps = m.section(form.NamedSection, id, 'shield', title, desc);
+			ps.anonymous = false;
+
+			var act = ps.option(form.ListValue, 'action', _('Disposition'));
+			act.value('off', _('Disabled'));
+			act.value('audit', _('Audit Only'));
+			act.value('block', _('Block Connection'));
+			act.value('route', _('Route to Alternate WAN'));
+			act.default = 'block';
+
+			var tgt = ps.option(form.ListValue, 'route_target', _('Target WAN Profile'));
+			tgt.depends('action', 'route');
+			wanTargets.forEach(function(t) { tgt.value(t, t); });
+
+			if (hasStrict) {
+				var st = ps.option(form.Flag, 'strict_suspect', _('Enable Suspect Heuristic in Strict Mode'));
+				st.default = '1';
+			}
+		});
+
+		return m.render().then(function(mapEl) {
+			return E('div', {}, [statusBox, mapEl]);
+		});
+	}
+});

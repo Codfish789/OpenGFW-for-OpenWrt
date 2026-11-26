@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package trojan
+
+import (
+	"encoding/binary"
+
+	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+const (
+	maxObserveBytes = 256 * 1024
+	maxTurns        = 5
+)
+
+// Analyzer detects TLS-in-TLS nested encrypted proxy tunnels (Trojan, VMess+TLS,
+// VLESS+WS+TLS without Vision padding) by inspecting post-handshake TLS
+// ApplicationData turn-length signatures characteristic of an inner TLS handshake
+// inside an already established outer TLS session.
+type Analyzer struct{}
+
+var _ pkganalyzer.TCPAnalyzer = (*Analyzer)(nil)
+
+func (a *Analyzer) Name() string   { return "trojan" }
+func (a *Analyzer) ByteLimit() int { return maxObserveBytes }
+
+func (a *Analyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
+	return &stream{ctx: ctx, first: true}
+}
+
+type stream struct {
+	ctx       pkganalyzer.Context
+	first     bool
+	outerDone bool
+	counting  bool
+	lastDir   pkganalyzer.Direction
+	turnCount int
+	turns     [maxTurns]int
+	s2cSawApp bool
+}
+
+func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
+	if skip != 0 {
+		return nil, true
+	}
+	if len(data) == 0 {
+		return nil, false
+	}
+
+	if s.first {
+		s.first = false
+		// Must start with a valid client TLS Handshake record.
+		if dir != pkganalyzer.DirClientToServer || len(data) < 5 ||
+			data[0] != tlsanalyzer.RecordHandshake || data[1] != 0x03 || data[2] > 0x04 {
+			return nil, true
+		}
+		if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
+			return nil, true
+		}
+	}
+
+	// Track transition from outer TLS handshake into encrypted application data.
+	if !s.counting {
+		if dir == pkganalyzer.DirServerToClient && hasAppDataRecord(data) {
+			s.s2cSawApp = true
+		}
+		if dir == pkganalyzer.DirClientToServer && (hasChangeCipherSpec(data) || (s.s2cSawApp && hasAppDataRecord(data))) {
+			s.outerDone = true
+			// Start counting post-handshake application data bursts after client Finished/CCS.
+			appBytes := sumAppDataPayload(data)
+			if appBytes > 80 {
+				s.counting = true
+				s.lastDir = dir
+				s.turns[0] = appBytes
+				s.turnCount = 1
+			}
+			return nil, false
+		}
+		if s.outerDone && dir == pkganalyzer.DirClientToServer && hasAppDataRecord(data) {
+			s.counting = true
+			s.lastDir = dir
+			s.turns[0] = sumAppDataPayload(data)
+			s.turnCount = 1
+			return nil, false
+		}
+		return nil, false
+	}
+
+	// Accumulate directional burst lengths once post-handshake turns start.
+	appBytes := sumAppDataPayload(data)
+	if appBytes == 0 {
+		appBytes = len(data)
+	}
+	if dir == s.lastDir {
+		s.turns[s.turnCount-1] += appBytes
+		return nil, false
+	}
+
+	// Direction flipped -> advance turn.
+	s.lastDir = dir
+	if s.turnCount < maxTurns {
+		s.turns[s.turnCount] = appBytes
+		s.turnCount++
+	}
+
+	if s.turnCount >= 4 {
+		detected, score, reason := evaluateTLSInTLSTurns(s.turns)
+		return &protocol.PropUpdate{
+			Op: protocol.UpdateReplace,
+			Props: protocol.Props{
+				"yes":      detected,
+				"detected": detected,
+				"score":    score,
+				"reason":   reason,
+				"turns":    s.turns[:4],
+			},
+		}, true
+	}
+	return nil, false
+}
+
+func (s *stream) Close(_ bool) *protocol.PropUpdate { return nil }
+
+// evaluateTLSInTLSTurns identifies the classic inner-TLS-handshake turn signature
+// inside an outer TLS tunnel:
+//   Turn 0 (C->S): Trojan/proxy header (~60-120B) + inner TLS ClientHello (~200-750B) => [220..1200]
+//   Turn 1 (S->C): Inner TLS ServerHello + Certificate + Finished burst => [1400..8500]
+//   Turn 2 (C->S): Inner TLS Client Finished / ChangeCipherSpec + first inner HTTP request => [40..1400]
+//   Turn 3 (S->C): Inner server response burst => [>= 100]
+func evaluateTLSInTLSTurns(t [maxTurns]int) (detected bool, score int, reason string) {
+	c1, s1, c2, s2 := t[0], t[1], t[2], t[3]
+
+	// Inner TLS 1.2/1.3 handshake over Trojan typically produces:
+	// C1 in [240, 1100], S1 in [1500, 7500], C2 in [45, 950], S2 >= 120.
+	if c1 >= 240 && c1 <= 1100 && s1 >= 1500 && s1 <= 7500 && c2 >= 45 && c2 <= 950 && s2 >= 120 {
+		score = 75
+		reason = "tls_in_tls_handshake_turns"
+		// Tighter match for standard browser ClientHello + Trojan 58-byte header (~517+58..~700)
+		if c1 >= 300 && c1 <= 850 && s1 >= 2200 && s1 <= 6200 && c2 >= 50 && c2 <= 420 {
+			score = 90
+		}
+		return true, score, reason
+	}
+
+	// Secondary signature: outer Finished coalesced with inner ClientHello (slightly larger C1).
+	if c1 >= 180 && c1 <= 1500 && s1 >= 2400 && s1 <= 9200 && c2 >= 50 && c2 <= 650 && s2 >= 200 {
+		return true, 70, "tls_in_tls_coalesced_turns"
+	}
+	return false, 0, "normal"
+}
+
+func hasChangeCipherSpec(data []byte) bool {
+	for i := 0; i+6 <= len(data); i++ {
+		if data[i] == tlsanalyzer.RecordChangeSpec && data[i+1] == 0x03 &&
+			(data[i+2] == 0x03 || data[i+2] == 0x01) &&
+			data[i+3] == 0x00 && data[i+4] == 0x01 && data[i+5] == 0x01 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAppDataRecord(data []byte) bool {
+	return sumAppDataPayload(data) > 0
+}
+
+func sumAppDataPayload(data []byte) int {
+	total := 0
+	pos := 0
+	for pos+5 <= len(data) {
+		ct := data[pos]
+		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
+			break
+		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || recLen > 18432 {
+			break
+		}
+		if ct == tlsanalyzer.RecordAppData {
+			total += recLen
+		}
+		if pos+5+recLen > len(data) {
+			break
+		}
+		pos += 5 + recLen
+	}
+	return total
+}

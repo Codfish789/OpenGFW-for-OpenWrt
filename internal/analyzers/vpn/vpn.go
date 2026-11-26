@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package vpn
+
+import (
+	"encoding/binary"
+
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+// ============================================================================
+// WireGuard Analyzer (UDP)
+// ============================================================================
+
+const (
+	wgTypeInit   = 1
+	wgTypeResp   = 2
+	wgTypeCookie = 3
+	wgTypeData   = 4
+)
+
+// WireGuardAnalyzer identifies WireGuard handshakes and data frames with
+// sender/receiver index correlation.
+type WireGuardAnalyzer struct{}
+
+var _ pkganalyzer.UDPAnalyzer = (*WireGuardAnalyzer)(nil)
+
+func (a *WireGuardAnalyzer) Name() string   { return "wireguard" }
+func (a *WireGuardAnalyzer) ByteLimit() int { return 0 }
+
+func (a *WireGuardAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
+	return &wgStream{ctx: ctx, indices: make(map[uint32]pkganalyzer.Direction, 8)}
+}
+
+type wgStream struct {
+	ctx     pkganalyzer.Context
+	invalid int
+	indices map[uint32]pkganalyzer.Direction
+}
+
+func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
+	if len(p) < 16 || p[1] != 0 || p[2] != 0 || p[3] != 0 {
+		s.invalid++
+		return nil, s.invalid >= 4
+	}
+	msgType := p[0]
+	props := protocol.Props{"detected": true, "message_type": int(msgType)}
+
+	switch msgType {
+	case wgTypeInit:
+		if len(p) != 148 {
+			s.invalid++
+			return nil, s.invalid >= 4
+		}
+		sender := binary.LittleEndian.Uint32(p[4:8])
+		s.indices[sender] = dir
+		props["stage"] = "handshake_initiation"
+		props["sender_index"] = sender
+	case wgTypeResp:
+		if len(p) != 92 {
+			s.invalid++
+			return nil, s.invalid >= 4
+		}
+		sender := binary.LittleEndian.Uint32(p[4:8])
+		receiver := binary.LittleEndian.Uint32(p[8:12])
+		s.indices[sender] = dir
+		prevDir, matched := s.indices[receiver]
+		props["stage"] = "handshake_response"
+		props["index_matched"] = matched && prevDir != dir
+	case wgTypeCookie:
+		if len(p) != 64 {
+			s.invalid++
+			return nil, s.invalid >= 4
+		}
+		props["stage"] = "cookie_reply"
+	case wgTypeData:
+		if len(p) < 32 || len(p)%16 != 0 {
+			s.invalid++
+			return nil, s.invalid >= 4
+		}
+		receiver := binary.LittleEndian.Uint32(p[4:8])
+		prevDir, matched := s.indices[receiver]
+		props["stage"] = "transport_data"
+		props["index_matched"] = matched && prevDir != dir
+	default:
+		s.invalid++
+		return nil, s.invalid >= 4
+	}
+
+	s.invalid = 0
+	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: props}, false
+}
+
+func (s *wgStream) Close(_ bool) *protocol.PropUpdate { return nil }
+
+// ============================================================================
+// OpenVPN Analyzer (UDP & TCP)
+// ============================================================================
+
+// OpenVPNAnalyzer detects OpenVPN control handshakes over both UDP and TCP.
+type OpenVPNAnalyzer struct{}
+
+var (
+	_ pkganalyzer.UDPAnalyzer = (*OpenVPNAnalyzer)(nil)
+	_ pkganalyzer.TCPAnalyzer = (*OpenVPNAnalyzer)(nil)
+)
+
+func (a *OpenVPNAnalyzer) Name() string   { return "openvpn" }
+func (a *OpenVPNAnalyzer) ByteLimit() int { return 8192 }
+
+func (a *OpenVPNAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
+	return &ovpnUDPStream{ctx: ctx}
+}
+
+func (a *OpenVPNAnalyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
+	return &ovpnTCPStream{ctx: ctx}
+}
+
+func isOpenVPNClientReset(op byte) bool {
+	return op == 1 || op == 7 || op == 10 // P_CONTROL_HARD_RESET_CLIENT_V1/V2/V3
+}
+
+func isOpenVPNServerReset(op byte) bool {
+	return op == 2 || op == 8 // P_CONTROL_HARD_RESET_SERVER_V1/V2
+}
+
+func isOpenVPNValidOpcode(op byte) bool {
+	return op >= 1 && op <= 11
+}
+
+type ovpnUDPStream struct {
+	ctx        pkganalyzer.Context
+	sawCReset  bool
+	sawSReset  bool
+	pkts       int
+	confirmed  bool
+}
+
+func (s *ovpnUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
+	if len(p) < 14 {
+		return nil, true
+	}
+	op := p[0] >> 3
+	if !isOpenVPNValidOpcode(op) {
+		return nil, true
+	}
+	s.pkts++
+	if dir == pkganalyzer.DirClientToServer && isOpenVPNClientReset(op) {
+		s.sawCReset = true
+	} else if dir == pkganalyzer.DirServerToClient && s.sawCReset && isOpenVPNServerReset(op) {
+		s.sawSReset = true
+		s.confirmed = true
+	} else if !s.sawCReset {
+		return nil, true
+	}
+
+	if s.confirmed {
+		return &protocol.PropUpdate{
+			Op: protocol.UpdateReplace,
+			Props: protocol.Props{
+				"detected": true,
+				"proto":    "udp",
+				"opcode":   int(op),
+				"packets":  s.pkts,
+			},
+		}, true
+	}
+	return nil, s.pkts >= 12
+}
+
+func (s *ovpnUDPStream) Close(_ bool) *protocol.PropUpdate { return nil }
+
+type ovpnTCPStream struct {
+	ctx       pkganalyzer.Context
+	sawCReset bool
+	bufC      []byte
+	bufS      []byte
+}
+
+func (s *ovpnTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
+	if skip != 0 || len(data) == 0 {
+		return nil, skip != 0
+	}
+	if dir == pkganalyzer.DirClientToServer {
+		if len(s.bufC)+len(data) > 4096 {
+			return nil, true
+		}
+		s.bufC = append(s.bufC, data...)
+		if len(s.bufC) < 3 {
+			return nil, false
+		}
+		pktLen := int(binary.BigEndian.Uint16(s.bufC[0:2]))
+		op := s.bufC[2] >> 3
+		if pktLen < 14 || pktLen > 2048 || !isOpenVPNClientReset(op) {
+			return nil, true
+		}
+		s.sawCReset = true
+		return nil, false
+	}
+
+	if !s.sawCReset {
+		return nil, true
+	}
+	if len(s.bufS)+len(data) > 4096 {
+		return nil, true
+	}
+	s.bufS = append(s.bufS, data...)
+	if len(s.bufS) < 3 {
+		return nil, false
+	}
+	pktLen := int(binary.BigEndian.Uint16(s.bufS[0:2]))
+	op := s.bufS[2] >> 3
+	if pktLen < 14 || pktLen > 2048 || !isOpenVPNServerReset(op) {
+		return nil, true
+	}
+	return &protocol.PropUpdate{
+		Op: protocol.UpdateReplace,
+		Props: protocol.Props{
+			"detected": true,
+			"proto":    "tcp",
+			"opcode":   int(op),
+		},
+	}, true
+}
+
+func (s *ovpnTCPStream) Close(_ bool) *protocol.PropUpdate {
+	s.bufC = nil
+	s.bufS = nil
+	return nil
+}
+
+// ============================================================================
+// IPsec / L2TP / PPTP Analyzer (UDP & TCP)
+// ============================================================================
+
+// IPsecAnalyzer detects IKEv1/IKEv2 (UDP 500 & NAT-T 4500), L2TP (UDP 1701), and PPTP (TCP 1723).
+type IPsecAnalyzer struct{}
+
+var (
+	_ pkganalyzer.UDPAnalyzer = (*IPsecAnalyzer)(nil)
+	_ pkganalyzer.TCPAnalyzer = (*IPsecAnalyzer)(nil)
+)
+
+func (a *IPsecAnalyzer) Name() string   { return "ipsec" }
+func (a *IPsecAnalyzer) ByteLimit() int { return 2048 }
+
+func (a *IPsecAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
+	return &ipsecUDPStream{ctx: ctx}
+}
+
+func (a *IPsecAnalyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
+	return &pptpTCPStream{ctx: ctx}
+}
+
+type ipsecUDPStream struct {
+	ctx pkganalyzer.Context
+}
+
+func (s *ipsecUDPStream) Feed(_ pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
+	// L2TPv2/v3 over UDP 1701: control bit + version 2 or 3.
+	if s.ctx.Flow.DstPort == 1701 && len(p) >= 12 {
+		ver := p[1] & 0x0F
+		if (p[0]&0x80) != 0 && (ver == 2 || ver == 3) {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": true, "subtype": "l2tp", "version": int(ver)},
+			}, true
+		}
+	}
+
+	// IKEv1 / IKEv2 (direct UDP 500 or NAT-T UDP 4500 with 4-byte zero Non-ESP marker).
+	buf := p
+	natT := false
+	if len(buf) >= 32 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0 {
+		buf = buf[4:]
+		natT = true
+	}
+	if len(buf) >= 28 {
+		// IKE header: 8B initiator SPI (non-zero), 8B responder SPI, 1B next payload, 1B version, 1B exchange type, 1B flags, 4B msgID, 4B length.
+		majVer := buf[17] >> 4
+		minVer := buf[17] & 0x0F
+		exch := buf[18]
+		ikeLen := binary.BigEndian.Uint32(buf[24:28])
+		nonZeroSPI := binary.BigEndian.Uint64(buf[0:8]) != 0
+		if nonZeroSPI && int(ikeLen) == len(buf) && ((majVer == 1 && minVer == 0 && (exch == 2 || exch == 4)) || (majVer == 2 && minVer == 0 && (exch == 34 || exch == 35))) {
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateReplace,
+				Props: protocol.Props{
+					"detected": true,
+					"subtype":  "ike",
+					"version":  int(majVer),
+					"nat_t":    natT,
+				},
+			}, true
+		}
+	}
+	return nil, true
+}
+
+func (s *ipsecUDPStream) Close(_ bool) *protocol.PropUpdate { return nil }
+
+type pptpTCPStream struct {
+	ctx pkganalyzer.Context
+}
+
+func (s *pptpTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
+	if skip != 0 || dir != pkganalyzer.DirClientToServer {
+		return nil, skip != 0
+	}
+	// PPTP Control Connection (RFC 2637): Magic Cookie 0x1A2B3C4D at bytes 4..8.
+	if len(data) >= 12 && binary.BigEndian.Uint32(data[4:8]) == 0x1a2b3c4d {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"detected": true, "subtype": "pptp"},
+		}, true
+	}
+	return nil, true
+}
+
+func (s *pptpTCPStream) Close(_ bool) *protocol.PropUpdate { return nil }

@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	"gopkg.in/yaml.v3"
+)
+
+// Config is the root runtime configuration for opengfwd.
+type Config struct {
+	Mode      protocol.Mode `yaml:"mode" json:"mode"`
+	RulesFile string        `yaml:"rules_file" json:"rules_file"`
+	IO        IOConfig      `yaml:"io" json:"io"`
+	Workers   WorkersConfig `yaml:"workers" json:"workers"`
+	Intel     IntelConfig   `yaml:"intel" json:"intel"`
+	Routing   RoutingConfig `yaml:"routing" json:"routing"`
+	Audit     AuditConfig   `yaml:"audit" json:"audit"`
+	API       APIConfig     `yaml:"api" json:"api"`
+}
+
+// IOConfig controls Linux Netfilter NFQUEUE and firewall hook setup.
+type IOConfig struct {
+	QueueNum         uint16   `yaml:"queue_num" json:"queue_num"`
+	QueueSize        uint32   `yaml:"queue_size" json:"queue_size"`
+	ReadBuffer       int      `yaml:"read_buffer" json:"read_buffer"`
+	WriteBuffer      int      `yaml:"write_buffer" json:"write_buffer"`
+	HookMode         string   `yaml:"hook_mode" json:"hook_mode"` // "prerouting", "forward", "local"
+	FirewallBackend  string   `yaml:"firewall_backend" json:"firewall_backend"` // "auto", "nftables", "iptables"
+	EnableDNSSnoop   bool     `yaml:"enable_dns_snoop" json:"enable_dns_snoop"`
+	RST              bool     `yaml:"rst" json:"rst"`
+	AcceptMark       uint32   `yaml:"accept_mark" json:"accept_mark"`
+	DropMark         uint32   `yaml:"drop_mark" json:"drop_mark"`
+	MarkMask         uint32   `yaml:"mark_mask" json:"mark_mask"`
+	BypassInterfaces []string `yaml:"bypass_interfaces,omitempty" json:"bypass_interfaces,omitempty"`
+	BypassSubnets    []string `yaml:"bypass_subnets,omitempty" json:"bypass_subnets,omitempty"`
+	ManageFirewall   bool     `yaml:"manage_firewall" json:"manage_firewall"`
+}
+
+// WorkersConfig tunes sharded worker pools and bounded memory limits.
+type WorkersConfig struct {
+	Count                      int `yaml:"count" json:"count"`
+	QueueSize                  int `yaml:"queue_size" json:"queue_size"`
+	TCPMaxBufferedPagesTotal   int `yaml:"tcp_max_buffered_pages_total" json:"tcp_max_buffered_pages_total"`
+	TCPMaxBufferedPagesPerConn int `yaml:"tcp_max_buffered_pages_per_conn" json:"tcp_max_buffered_pages_per_conn"`
+	UDPMaxStreams              int `yaml:"udp_max_streams" json:"udp_max_streams"`
+}
+
+// IntelConfig configures cross-layer DNS-SNI correlation and port-hopping intelligence.
+type IntelConfig struct {
+	DNSCacheMaxEntries   int           `yaml:"dns_cache_max_entries" json:"dns_cache_max_entries"`
+	DNSMinTTL            time.Duration `yaml:"dns_min_ttl" json:"dns_min_ttl"`
+	DNSMaxTTL            time.Duration `yaml:"dns_max_ttl" json:"dns_max_ttl"`
+	EnableUpstreamVerify bool          `yaml:"enable_upstream_verify" json:"enable_upstream_verify"`
+	UpstreamDNS          string        `yaml:"upstream_dns" json:"upstream_dns"`
+	VerifyTimeout        time.Duration `yaml:"verify_timeout" json:"verify_timeout"`
+	PortHopWindow        time.Duration `yaml:"port_hop_window" json:"port_hop_window"`
+	PortHopThreshold     int           `yaml:"port_hop_threshold" json:"port_hop_threshold"`
+	PortHopMaxTracked    int           `yaml:"port_hop_max_tracked" json:"port_hop_max_tracked"`
+	SharedCDNCIDRs       []string      `yaml:"shared_cdn_cidrs,omitempty" json:"shared_cdn_cidrs,omitempty"`
+}
+
+// RoutingConfig configures multi-WAN Policy-Based Routing (PBR).
+type RoutingConfig struct {
+	Enabled         bool                 `yaml:"enabled" json:"enabled"`
+	FirewallBackend string               `yaml:"firewall_backend" json:"firewall_backend"` // "auto", "nftables", "iptables"
+	MarkMask        uint32               `yaml:"mark_mask" json:"mark_mask"`
+	DefaultTTL      time.Duration        `yaml:"default_ttl" json:"default_ttl"`
+	LooseRPFilter   bool                 `yaml:"loose_rp_filter" json:"loose_rp_filter"`
+	Targets         []protocol.WANTarget `yaml:"targets" json:"targets"`
+}
+
+// AuditConfig configures zero-flash-wear in-memory auditing and structured logging.
+type AuditConfig struct {
+	RingSize int    `yaml:"ring_size" json:"ring_size"`
+	LogLevel string `yaml:"log_level" json:"log_level"`
+	JSONLogs bool   `yaml:"json_logs" json:"json_logs"`
+}
+
+// APIConfig configures the local control API consumed by LuCI / rpcd / CLI.
+type APIConfig struct {
+	Enabled    bool   `yaml:"enabled" json:"enabled"`
+	UnixSocket string `yaml:"unix_socket" json:"unix_socket"`
+	ListenAddr string `yaml:"listen_addr,omitempty" json:"listen_addr,omitempty"`
+	AuthToken  string `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
+}
+
+// Default returns a router-safe production baseline configuration.
+func Default() *Config {
+	return &Config{
+		Mode:      protocol.ModeSmart,
+		RulesFile: "/etc/opengfw/rules.yaml",
+		IO: IOConfig{
+			QueueNum:        100,
+			QueueSize:       512,
+			ReadBuffer:      2 * 1024 * 1024,
+			WriteBuffer:     2 * 1024 * 1024,
+			HookMode:        "prerouting",
+			FirewallBackend: "auto",
+			EnableDNSSnoop:  true,
+			RST:             true,
+			AcceptMark:      0x00010000,
+			DropMark:        0x00020000,
+			MarkMask:        0x00FF0000,
+			ManageFirewall:  true,
+		},
+		Workers: WorkersConfig{
+			Count:                      0, // Auto = NumCPU
+			QueueSize:                  128,
+			TCPMaxBufferedPagesTotal:   4096,
+			TCPMaxBufferedPagesPerConn: 48,
+			UDPMaxStreams:              4096,
+		},
+		Intel: IntelConfig{
+			DNSCacheMaxEntries:   8192,
+			DNSMinTTL:            2 * time.Minute,
+			DNSMaxTTL:            1 * time.Hour,
+			EnableUpstreamVerify: true,
+			UpstreamDNS:          "127.0.0.1:53",
+			VerifyTimeout:        1200 * time.Millisecond,
+			PortHopWindow:        60 * time.Second,
+			PortHopThreshold:     4,
+			PortHopMaxTracked:    4096,
+		},
+		Routing: RoutingConfig{
+			Enabled:         true,
+			FirewallBackend: "auto",
+			MarkMask:        0x00FF0000,
+			DefaultTTL:      30 * time.Minute,
+			LooseRPFilter:   true,
+		},
+		Audit: AuditConfig{
+			RingSize: 1024,
+			LogLevel: "info",
+			JSONLogs: false,
+		},
+		API: APIConfig{
+			Enabled:    true,
+			UnixSocket: "/var/run/opengfw.sock",
+		},
+	}
+}
+
+// Load reads, merges defaults, and validates a YAML configuration file.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	cfg := Default()
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Validate checks invariants, bounds, and mark collisions.
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("config is nil")
+	}
+	if c.Mode == "" {
+		c.Mode = protocol.ModeSmart
+	}
+	if !c.Mode.Valid() {
+		return fmt.Errorf("invalid mode %q (expected smart|audit|strict)", c.Mode)
+	}
+	switch strings.ToLower(c.IO.HookMode) {
+	case "", "prerouting":
+		c.IO.HookMode = "prerouting"
+	case "forward", "local":
+		c.IO.HookMode = strings.ToLower(c.IO.HookMode)
+	default:
+		return fmt.Errorf("invalid io.hook_mode %q", c.IO.HookMode)
+	}
+	if c.IO.HookMode == "local" && c.IO.RST {
+		return errors.New("io.rst cannot be enabled when io.hook_mode is local")
+	}
+	switch strings.ToLower(c.IO.FirewallBackend) {
+	case "", "auto", "nftables", "iptables":
+		if c.IO.FirewallBackend == "" {
+			c.IO.FirewallBackend = "auto"
+		} else {
+			c.IO.FirewallBackend = strings.ToLower(c.IO.FirewallBackend)
+		}
+	default:
+		return fmt.Errorf("invalid io.firewall_backend %q", c.IO.FirewallBackend)
+	}
+	if c.IO.MarkMask == 0 {
+		c.IO.MarkMask = 0x00FF0000
+	}
+	if c.IO.AcceptMark == 0 || c.IO.DropMark == 0 || c.IO.AcceptMark == c.IO.DropMark {
+		return errors.New("io.accept_mark and io.drop_mark must be distinct non-zero values")
+	}
+	for _, cidr := range c.IO.BypassSubnets {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			return fmt.Errorf("invalid io.bypass_subnets entry %q: %w", cidr, err)
+		}
+	}
+	for _, cidr := range c.Intel.SharedCDNCIDRs {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			return fmt.Errorf("invalid intel.shared_cdn_cidrs entry %q: %w", cidr, err)
+		}
+	}
+	if c.Audit.RingSize <= 0 {
+		c.Audit.RingSize = 1024
+	}
+	if c.Audit.RingSize > 32768 {
+		return errors.New("audit.ring_size exceeds router memory safety cap (32768)")
+	}
+
+	// Validate multi-WAN policy routing targets for uniqueness and mark safety.
+	if c.Routing.MarkMask == 0 {
+		c.Routing.MarkMask = c.IO.MarkMask
+	}
+	if c.Routing.DefaultTTL <= 0 {
+		c.Routing.DefaultTTL = 30 * time.Minute
+	}
+	if c.Routing.FirewallBackend == "" {
+		c.Routing.FirewallBackend = c.IO.FirewallBackend
+	}
+	seenNames := make(map[string]struct{}, len(c.Routing.Targets))
+	seenTables := make(map[int]struct{}, len(c.Routing.Targets))
+	seenMarks := map[uint32]string{
+		c.IO.AcceptMark: "io.accept_mark",
+		c.IO.DropMark:   "io.drop_mark",
+	}
+	for i := range c.Routing.Targets {
+		t := &c.Routing.Targets[i]
+		t.Name = strings.TrimSpace(t.Name)
+		if t.Name == "" {
+			return fmt.Errorf("routing.targets[%d].name must not be empty", i)
+		}
+		if _, dup := seenNames[t.Name]; dup {
+			return fmt.Errorf("duplicate routing target name %q", t.Name)
+		}
+		seenNames[t.Name] = struct{}{}
+		if strings.TrimSpace(t.Interface) == "" {
+			return fmt.Errorf("routing target %q: interface must not be empty", t.Name)
+		}
+		if t.TableID <= 0 || t.TableID > 252 {
+			return fmt.Errorf("routing target %q: table_id %d must be in range 1..252", t.Name, t.TableID)
+		}
+		if _, dup := seenTables[t.TableID]; dup {
+			return fmt.Errorf("routing target %q: duplicate table_id %d", t.Name, t.TableID)
+		}
+		seenTables[t.TableID] = struct{}{}
+		if t.Mark == 0 {
+			return fmt.Errorf("routing target %q: mark must be non-zero", t.Name)
+		}
+		if prev, dup := seenMarks[t.Mark]; dup {
+			return fmt.Errorf("routing target %q: mark 0x%x collides with %s", t.Name, t.Mark, prev)
+		}
+		seenMarks[t.Mark] = "target:" + t.Name
+		if t.Mask == 0 {
+			t.Mask = c.Routing.MarkMask
+		}
+		if t.TTL <= 0 {
+			t.TTL = c.Routing.DefaultTTL
+		}
+		if t.Granularity == "" {
+			t.Granularity = protocol.GranularityDstIP
+		}
+		switch t.Granularity {
+		case protocol.GranularityDstIP, protocol.GranularityDstEndpoint, protocol.GranularitySrcDstIP:
+		default:
+			return fmt.Errorf("routing target %q: invalid granularity %q", t.Name, t.Granularity)
+		}
+		if t.Gateway != "" && net.ParseIP(t.Gateway) == nil {
+			return fmt.Errorf("routing target %q: invalid gateway IP %q", t.Name, t.Gateway)
+		}
+		if t.Gateway6 != "" && net.ParseIP(t.Gateway6) == nil {
+			return fmt.Errorf("routing target %q: invalid gateway6 IP %q", t.Name, t.Gateway6)
+		}
+	}
+	return nil
+}

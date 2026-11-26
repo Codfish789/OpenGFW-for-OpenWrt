@@ -1,0 +1,45 @@
+{
+  "admin/services/opengfw": {
+    "title": "OpenGFW",
+    "order": 60,
+    "action": {
+      "type": "firstchild"
+    },
+    "depends": {
+      "acl": [ "luci-app-opengfw" ],
+      "uci": { "opengfw": true }
+    }
+  },
+  "admin/services/opengfw/overview": {
+    "title": "Overview & Shields",
+    "order": 10,
+    "action": {
+      "type": "view",
+      "path": "opengfw/overview"
+    }
+  },
+  "admin/services/opengfw/routing": {
+    "title": "Multi-WAN Routing",
+    "order": 20,
+    "action": {
+      "type": "view",
+      "path": "opengfw/routing"
+    }
+  },
+  "admin/services/opengfw/rules": {
+    "title": "Rules & Hardening",
+    "order": 30,
+    "action": {
+      "type": "view",
+      "path": "opengfw/rules"
+    }
+  },
+  "admin/services/opengfw/audit": {
+    "title": "Live Audit",
+    "order": 40,
+    "action": {
+      "type": "view",
+      "path": "opengfw/audit"
+    }
+  }
+}

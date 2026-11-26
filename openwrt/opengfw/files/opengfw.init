@@ -1,0 +1,314 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG="/usr/bin/opengfwd"
+RUN_DIR="/var/etc/opengfw"
+CFG_FILE="${RUN_DIR}/config.yaml"
+RULES_FILE="${RUN_DIR}/rules.yaml"
+FW_HELPER="/usr/libexec/opengfw/fw-helper.sh"
+
+bool_yaml() {
+	[ "$1" = "1" ] && echo "true" || echo "false"
+}
+
+append_target_yaml() {
+	local cfg="$1"
+	local enabled name iface gw table_id mark ttl reset_tcp gran
+	config_get_bool enabled "$cfg" enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get name "$cfg" name "$cfg"
+	config_get iface "$cfg" interface ""
+	config_get gw "$cfg" gateway ""
+	config_get table_id "$cfg" table_id "201"
+	config_get mark "$cfg" mark "0x00030000"
+	config_get ttl "$cfg" ttl "30m"
+	config_get_bool reset_tcp "$cfg" reset_tcp 1
+	config_get gran "$cfg" granularity "dst_ip"
+
+	[ -n "$iface" ] || return 0
+	cat >> "$CFG_FILE" <<EOF
+    - name: "${name}"
+      interface: "${iface}"
+      gateway: "${gw}"
+      table_id: ${table_id}
+      mark: ${mark}
+      ttl: "${ttl}"
+      reset_tcp_on_reroute: $(bool_yaml "$reset_tcp")
+      granularity: "${gran}"
+EOF
+}
+
+append_device_rule() {
+	local cfg="$1"
+	local enabled src action target
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get src "$cfg" src ""
+	config_get action "$cfg" action "allow"
+	config_get target "$cfg" route_target ""
+	[ -n "$src" ] || return 0
+
+	local expr_str="ip.src == \"${src}\""
+	case "$src" in
+		*/*) expr_str="cidr(ip.src, \"${src}\")" ;;
+	esac
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "device-${cfg}"
+  protocol: device
+  action: "${action}"
+EOF
+	[ "$action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	cat >> "$RULES_FILE" <<EOF
+  log: true
+  expr: '${expr_str}'
+EOF
+}
+
+append_domain_rule() {
+	local cfg="$1"
+	local enabled pattern action target sinkhole
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get pattern "$cfg" domain ""
+	config_get action "$cfg" action "block"
+	config_get target "$cfg" route_target ""
+	config_get sinkhole "$cfg" sinkhole_ip "0.0.0.0"
+	[ -n "$pattern" ] || return 0
+
+	if [ "$action" = "dns_sinkhole" ]; then
+		cat >> "$RULES_FILE" <<EOF
+- name: "domain-sinkhole-${cfg}"
+  protocol: dns
+  action: modify
+  log: true
+  modifier:
+    name: dns_rewrite
+    args:
+      a: "${sinkhole}"
+      aaaa: "::"
+      ttl: 60
+  expr: 'domain_match(dns.qname, "${pattern}")'
+EOF
+		return 0
+	fi
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "domain-${cfg}"
+  protocol: domain
+  action: "${action}"
+EOF
+	[ "$action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	cat >> "$RULES_FILE" <<EOF
+  log: true
+  expr: '(tls != nil && domain_match(tls.sni, "${pattern}")) || (quic != nil && domain_match(quic.sni, "${pattern}")) || (http != nil && domain_match(http.host, "${pattern}"))'
+EOF
+}
+
+emit_shield_rule() {
+	local id="$1"
+	local expr_main="$2"
+	local expr_strict="$3"
+	local action target strict_suspect
+
+	config_get action "$id" action "off"
+	config_get target "$id" route_target "wan2"
+	config_get_bool strict_suspect "$id" strict_suspect 0
+
+	[ "$action" = "off" ] && return 0
+
+	local yaml_action="$action"
+	if [ "$action" = "audit" ]; then
+		yaml_action=""
+	fi
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "shield-${id}"
+  protocol: "${id}"
+EOF
+	[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
+	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	cat >> "$RULES_FILE" <<EOF
+  log: true
+  expr: '${expr_main}'
+EOF
+
+	if [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
+		cat >> "$RULES_FILE" <<EOF
+- name: "shield-${id}-strict"
+  protocol: "${id}"
+  strict_only: true
+EOF
+		[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
+		[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+		cat >> "$RULES_FILE" <<EOF
+  log: true
+  expr: '${expr_strict}'
+EOF
+	fi
+}
+
+generate_runtime_configs() {
+	local mode hook_mode fw_backend dns_snoop rst qnum qsize ring_size log_level
+	local upstream_verify upstream_dns hop_thresh routing_enabled loose_rp custom_rules
+
+	mkdir -p "$RUN_DIR"
+
+	config_load opengfw
+	config_get mode main mode "smart"
+	config_get hook_mode main hook_mode "prerouting"
+	config_get fw_backend main firewall_backend "auto"
+	config_get_bool dns_snoop main enable_dns_snoop 1
+	config_get_bool rst main rst 1
+	config_get qnum main queue_num "100"
+	config_get qsize main queue_size "512"
+	config_get ring_size main ring_size "1024"
+	config_get log_level main log_level "info"
+	config_get_bool upstream_verify main enable_upstream_verify 1
+	config_get upstream_dns main upstream_dns "127.0.0.1:53"
+	config_get hop_thresh main port_hop_threshold "4"
+	config_get_bool routing_enabled main routing_enabled 1
+	config_get_bool loose_rp main loose_rp_filter 1
+	config_get custom_rules main custom_rules_file "/etc/opengfw/custom-rules.yaml"
+
+	cat > "$CFG_FILE" <<EOF
+# Auto-generated in RAM by /etc/init.d/opengfw (zero flash wear)
+mode: "${mode}"
+rules_file: "${RULES_FILE}"
+io:
+  queue_num: ${qnum}
+  queue_size: ${qsize}
+  read_buffer: 2097152
+  write_buffer: 2097152
+  hook_mode: "${hook_mode}"
+  firewall_backend: "${fw_backend}"
+  enable_dns_snoop: $(bool_yaml "$dns_snoop")
+  rst: $(bool_yaml "$rst")
+  accept_mark: 0x00010000
+  drop_mark: 0x00020000
+  mark_mask: 0x00FF0000
+  manage_firewall: true
+workers:
+  count: 0
+  queue_size: 128
+  tcp_max_buffered_pages_total: 4096
+  tcp_max_buffered_pages_per_conn: 48
+  udp_max_streams: 4096
+intel:
+  dns_cache_max_entries: 8192
+  dns_min_ttl: "2m"
+  dns_max_ttl: "1h"
+  enable_upstream_verify: $(bool_yaml "$upstream_verify")
+  upstream_dns: "${upstream_dns}"
+  verify_timeout: "1200ms"
+  port_hop_window: "60s"
+  port_hop_threshold: ${hop_thresh}
+  port_hop_max_tracked: 4096
+routing:
+  enabled: $(bool_yaml "$routing_enabled")
+  firewall_backend: "${fw_backend}"
+  mark_mask: 0x00FF0000
+  default_ttl: "30m"
+  loose_rp_filter: $(bool_yaml "$loose_rp")
+  targets:
+EOF
+	config_foreach append_target_yaml wan_target
+
+	cat >> "$CFG_FILE" <<EOF
+audit:
+  ring_size: ${ring_size}
+  log_level: "${log_level}"
+  json_logs: false
+api:
+  enabled: true
+  unix_socket: "/var/run/opengfw.sock"
+EOF
+
+	# Generate rules.yaml in RAM
+	cat > "$RULES_FILE" <<EOF
+# Auto-generated in RAM by /etc/init.d/opengfw
+- name: "allow-private-destinations"
+  protocol: system
+  action: allow
+  log: false
+  expr: 'is_private(ip.dst)'
+EOF
+
+	config_foreach append_device_rule device_policy
+	config_foreach append_domain_rule domain_rule
+
+	emit_shield_rule "reality" "reality.detected == true" "reality.suspect == true"
+	emit_shield_rule "hysteria2" "hysteria2.detected == true" "hysteria2.suspect == true"
+	emit_shield_rule "fet" "fet.yes == true" ""
+	emit_shield_rule "udp_fet" "udp_fet.yes == true" ""
+	emit_shield_rule "trojan" "trojan.detected == true" ""
+	emit_shield_rule "wireguard" "wireguard.detected == true" ""
+	emit_shield_rule "openvpn" "openvpn.detected == true" ""
+	emit_shield_rule "ipsec" "ipsec.detected == true" ""
+	emit_shield_rule "socks" "socks.detected == true" ""
+	emit_shield_rule "http_connect" "http.is_connect == true" ""
+	emit_shield_rule "ssh" "ssh.detected == true" ""
+
+	if [ -f "$custom_rules" ] && grep -q '^[[:space:]]*-' "$custom_rules" 2>/dev/null; then
+		echo "" >> "$RULES_FILE"
+		cat "$custom_rules" >> "$RULES_FILE"
+	fi
+}
+
+start_service() {
+	local enabled
+	config_load opengfw
+	config_get_bool enabled main enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	generate_runtime_configs
+
+	if ! "$PROG" validate -c "$CFG_FILE" -r "$RULES_FILE" >/dev/null 2>&1; then
+		logger -t opengfw -p daemon.err "configuration/rules validation failed; aborting start to preserve connectivity"
+		return 1
+	fi
+
+	[ -x "$FW_HELPER" ] && "$FW_HELPER" apply
+
+	procd_open_instance opengfwd
+	procd_set_param command "$PROG" run -c "$CFG_FILE" -r "$RULES_FILE"
+	procd_set_param respawn 3600 5 5
+	procd_set_param limits nofile="16384 16384"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	[ -x "$FW_HELPER" ] && "$FW_HELPER" clear
+}
+
+reload_service() {
+	local enabled
+	config_load opengfw
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		stop
+		return 0
+	fi
+	generate_runtime_configs
+	if ! "$PROG" validate -c "$CFG_FILE" -r "$RULES_FILE" >/dev/null 2>&1; then
+		logger -t opengfw -p daemon.err "reload validation failed; retaining active running ruleset"
+		return 1
+	fi
+	[ -x "$FW_HELPER" ] && "$FW_HELPER" apply
+	if [ -S "/var/run/opengfw.sock" ]; then
+		"$PROG" ctl reload >/dev/null 2>&1 || restart
+	else
+		restart
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "opengfw"
+}

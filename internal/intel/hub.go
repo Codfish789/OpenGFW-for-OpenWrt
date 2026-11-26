@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package intel
+
+import (
+	"context"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
+)
+
+var _ pkgintel.Hub = (*Hub)(nil)
+
+// DialFunc performs a protected outbound dial that bypasses NFQUEUE.
+type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+// Built-in well-known shared CDN prefixes to minimize false positives when
+// DNS edge nodes rotate across a shared CDN pool.
+var defaultSharedCDNCIDRs = []string{
+	// Cloudflare IPv4
+	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+	"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+	// Cloudflare IPv6
+	"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+	"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+	// Fastly
+	"23.235.32.0/20", "43.249.72.0/22", "103.244.50.0/24", "104.156.80.0/20",
+	"146.75.0.0/17", "151.101.0.0/16", "157.52.64.0/18", "167.82.0.0/17",
+	"185.31.16.0/22", "199.27.72.0/21", "199.232.0.0/16", "2a04:4e40::/32", "2a04:4e42::/32",
+}
+
+var privateNets []*net.IPNet
+
+func init() {
+	cidrs := []string{
+		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+		"127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10",
+		"224.0.0.0/4", "240.0.0.0/4",
+		"::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+	}
+	for _, c := range cidrs {
+		_, ipNet, err := net.ParseCIDR(c)
+		if err == nil {
+			privateNets = append(privateNets, ipNet)
+		}
+	}
+}
+
+type ipRecord struct {
+	domains   map[string]time.Time
+	lastTouch time.Time
+}
+
+type verifyEntry struct {
+	ips       map[string]struct{}
+	prefixes  map[string]struct{} // /24 for IPv4, /48 for IPv6
+	expiresAt time.Time
+}
+
+type portObservation struct {
+	port uint16
+	ts   time.Time
+}
+
+type hopTracker struct {
+	obs       []portObservation
+	lastTouch time.Time
+}
+
+// Hub implements pkg/intel.Hub with strict memory bounds and thread safety.
+type Hub struct {
+	cfg      config.IntelConfig
+	resolver *net.Resolver
+	cdnNets  []*net.IPNet
+
+	dnsMu   sync.RWMutex
+	ipIndex map[string]*ipRecord
+
+	verifyMu    sync.RWMutex
+	verifyCache map[string]*verifyEntry
+
+	hopMu      sync.Mutex
+	hopTrackers map[string]*hopTracker
+}
+
+// NewHub constructs a bounded cross-layer intelligence hub.
+func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
+	if cfg.DNSCacheMaxEntries <= 0 {
+		cfg.DNSCacheMaxEntries = 8192
+	}
+	if cfg.DNSMinTTL <= 0 {
+		cfg.DNSMinTTL = 2 * time.Minute
+	}
+	if cfg.DNSMaxTTL <= 0 {
+		cfg.DNSMaxTTL = time.Hour
+	}
+	if cfg.VerifyTimeout <= 0 {
+		cfg.VerifyTimeout = 1200 * time.Millisecond
+	}
+	if cfg.PortHopWindow <= 0 {
+		cfg.PortHopWindow = 60 * time.Second
+	}
+	if cfg.PortHopThreshold <= 1 {
+		cfg.PortHopThreshold = 4
+	}
+	if cfg.PortHopMaxTracked <= 0 {
+		cfg.PortHopMaxTracked = 4096
+	}
+
+	cdnNets := make([]*net.IPNet, 0, len(defaultSharedCDNCIDRs)+len(cfg.SharedCDNCIDRs))
+	for _, c := range append(append([]string{}, defaultSharedCDNCIDRs...), cfg.SharedCDNCIDRs...) {
+		if _, ipNet, err := net.ParseCIDR(c); err == nil {
+			cdnNets = append(cdnNets, ipNet)
+		}
+	}
+
+	var res *net.Resolver
+	if cfg.EnableUpstreamVerify {
+		upstream := strings.TrimSpace(cfg.UpstreamDNS)
+		res = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				target := address
+				if upstream != "" {
+					target = upstream
+				}
+				if protectedDial != nil {
+					return protectedDial(ctx, network, target)
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, target)
+			},
+		}
+	}
+
+	return &Hub{
+		cfg:         cfg,
+		resolver:    res,
+		cdnNets:     cdnNets,
+		ipIndex:     make(map[string]*ipRecord, 256),
+		verifyCache: make(map[string]*verifyEntry, 128),
+		hopTrackers: make(map[string]*hopTracker, 128),
+	}
+}
+
+func normalizeDomain(d string) string {
+	d = strings.ToLower(strings.TrimSpace(d))
+	return strings.TrimSuffix(d, ".")
+}
+
+// RecordDNS stores observed domain -> IP mappings from live DNS responses.
+func (h *Hub) RecordDNS(domain string, ips []net.IP, ttl time.Duration) {
+	dom := normalizeDomain(domain)
+	if dom == "" || len(ips) == 0 {
+		return
+	}
+	if ttl < h.cfg.DNSMinTTL {
+		ttl = h.cfg.DNSMinTTL
+	}
+	if ttl > h.cfg.DNSMaxTTL {
+		ttl = h.cfg.DNSMaxTTL
+	}
+	now := time.Now()
+	exp := now.Add(ttl)
+
+	h.dnsMu.Lock()
+	defer h.dnsMu.Unlock()
+
+	if len(h.ipIndex) >= h.cfg.DNSCacheMaxEntries {
+		h.evictDNSEntriesLocked(now)
+	}
+
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		key := ip.String()
+		rec, ok := h.ipIndex[key]
+		if !ok {
+			rec = &ipRecord{domains: make(map[string]time.Time, 2)}
+			h.ipIndex[key] = rec
+		}
+		rec.domains[dom] = exp
+		rec.lastTouch = now
+	}
+}
+
+func (h *Hub) evictDNSEntriesLocked(now time.Time) {
+	// Pass 1: prune expired entries.
+	for ip, rec := range h.ipIndex {
+		for dom, exp := range rec.domains {
+			if now.After(exp) {
+				delete(rec.domains, dom)
+			}
+		}
+		if len(rec.domains) == 0 {
+			delete(h.ipIndex, ip)
+		}
+	}
+	// Pass 2: if still above 85% capacity, drop oldest quarter.
+	limit := (h.cfg.DNSCacheMaxEntries * 85) / 100
+	if len(h.ipIndex) < limit {
+		return
+	}
+	toRemove := len(h.ipIndex) - limit
+	for ip := range h.ipIndex {
+		delete(h.ipIndex, ip)
+		toRemove--
+		if toRemove <= 0 {
+			break
+		}
+	}
+}
+
+func (h *Hub) LookupIPDomains(ip net.IP) []string {
+	if ip == nil {
+		return nil
+	}
+	now := time.Now()
+	h.dnsMu.RLock()
+	defer h.dnsMu.RUnlock()
+	rec, ok := h.ipIndex[ip.String()]
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(rec.domains))
+	for dom, exp := range rec.domains {
+		if now.Before(exp) {
+			out = append(out, dom)
+		}
+	}
+	return out
+}
+
+func (h *Hub) HasAnyDNSRecord(ip net.IP) bool {
+	return len(h.LookupIPDomains(ip)) > 0
+}
+
+func (h *Hub) MatchesDNS(domain string, ip net.IP) bool {
+	dom := normalizeDomain(domain)
+	if dom == "" || ip == nil {
+		return false
+	}
+	domains := h.LookupIPDomains(ip)
+	for _, observed := range domains {
+		if domainsShareRegistrableOrMatch(dom, observed) {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifySNIConsistency correlates a TLS/QUIC SNI with observed local DNS answers
+// and (when enabled) protected upstream DNS verification.
+func (h *Hub) VerifySNIConsistency(sni string, dstIP net.IP) (pkgintel.SNIConsistency, string) {
+	dom := normalizeDomain(sni)
+	if dom == "" || dstIP == nil {
+		return pkgintel.SNIUnknown, "empty_sni_or_ip"
+	}
+	if h.IsPrivateOrLocal(dstIP) {
+		return pkgintel.SNIConsistent, "private_ip"
+	}
+
+	// Fast path 1: exact or same-zone match in local snooped DNS cache.
+	observed := h.LookupIPDomains(dstIP)
+	for _, obs := range observed {
+		if domainsShareRegistrableOrMatch(dom, obs) {
+			return pkgintel.SNIConsistent, "dns_cache_match"
+		}
+	}
+
+	// Fast path 2: shared CDN pool (e.g., Cloudflare/Fastly anycast rotation).
+	if h.IsKnownCDN(dstIP) {
+		return pkgintel.SNIConsistent, "known_shared_cdn"
+	}
+
+	// Fast path 3: destination IP WAS resolved locally, but for a DIFFERENT domain!
+	// Example: client resolved my-vps.example.com -> 1.2.3.4, then sent SNI=www.microsoft.com.
+	if len(observed) > 0 {
+		// Double-check upstream resolution of SNI in case it is a legitimate virtual-hosted alias.
+		if h.verifyAgainstUpstream(dom, dstIP) {
+			return pkgintel.SNIConsistent, "upstream_verified_alias"
+		}
+		return pkgintel.SNIMismatch, "resolved_as_" + observed[0]
+	}
+
+	// No local DNS record for dstIP at all (bare-IP connection or bypassed DNS/DoH).
+	if h.cfg.EnableUpstreamVerify && h.resolver != nil {
+		matched, verified := h.lookupUpstreamVerified(dom, dstIP)
+		if verified {
+			if matched {
+				return pkgintel.SNIConsistent, "upstream_verified"
+			}
+			// Upstream returned legitimate IPs for SNI, and dstIP is nowhere near them.
+			return pkgintel.SNIMismatch, "sni_ip_mismatch_upstream"
+		}
+	}
+
+	return pkgintel.SNIBareIP, "no_dns_record"
+}
+
+func (h *Hub) verifyAgainstUpstream(dom string, dstIP net.IP) bool {
+	if !h.cfg.EnableUpstreamVerify || h.resolver == nil {
+		return false
+	}
+	matched, verified := h.lookupUpstreamVerified(dom, dstIP)
+	return verified && matched
+}
+
+func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, verified bool) {
+	now := time.Now()
+	h.verifyMu.RLock()
+	entry, ok := h.verifyCache[dom]
+	h.verifyMu.RUnlock()
+
+	if !ok || now.After(entry.expiresAt) {
+		ctx, cancel := context.WithTimeout(context.Background(), h.cfg.VerifyTimeout)
+		defer cancel()
+		addrs, err := h.resolver.LookupIPAddr(ctx, dom)
+		if err != nil || len(addrs) == 0 {
+			return false, false
+		}
+		entry = &verifyEntry{
+			ips:       make(map[string]struct{}, len(addrs)),
+			prefixes:  make(map[string]struct{}, len(addrs)),
+			expiresAt: now.Add(5 * time.Minute),
+		}
+		for _, a := range addrs {
+			if a.IP == nil {
+				continue
+			}
+			entry.ips[a.IP.String()] = struct{}{}
+			if p := coarsePrefix(a.IP); p != "" {
+				entry.prefixes[p] = struct{}{}
+			}
+		}
+		h.verifyMu.Lock()
+		if len(h.verifyCache) >= 2048 {
+			for k, v := range h.verifyCache {
+				if now.After(v.expiresAt) {
+					delete(h.verifyCache, k)
+				}
+			}
+		}
+		h.verifyCache[dom] = entry
+		h.verifyMu.Unlock()
+	}
+
+	if _, ok := entry.ips[dstIP.String()]; ok {
+		return true, true
+	}
+	if p := coarsePrefix(dstIP); p != "" {
+		if _, ok := entry.prefixes[p]; ok {
+			// Same /24 (IPv4) or /48 (IPv6) block -> likely same CDN/cluster.
+			return true, true
+		}
+	}
+	return false, true
+}
+
+func coarsePrefix(ip net.IP) string {
+	if v4 := ip.To4(); v4 != nil {
+		masked := v4.Mask(net.CIDRMask(24, 32))
+		return masked.String() + "/24"
+	}
+	if v6 := ip.To16(); v6 != nil {
+		masked := v6.Mask(net.CIDRMask(48, 128))
+		return masked.String() + "/48"
+	}
+	return ""
+}
+
+// RecordUDPPort tracks distinct destination UDP ports between srcIP and dstIP
+// inside a sliding time window to flag Hysteria 2 / port-hopping tunnels.
+func (h *Hub) RecordUDPPort(srcIP, dstIP net.IP, dstPort uint16, now time.Time) (int, bool) {
+	if srcIP == nil || dstIP == nil || dstPort == 0 {
+		return 0, false
+	}
+	if h.IsPrivateOrLocal(dstIP) {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	key := srcIP.String() + "->" + dstIP.String()
+	cutoff := now.Add(-h.cfg.PortHopWindow)
+
+	h.hopMu.Lock()
+	defer h.hopMu.Unlock()
+
+	if len(h.hopTrackers) >= h.cfg.PortHopMaxTracked {
+		for k, tr := range h.hopTrackers {
+			if tr.lastTouch.Before(cutoff) {
+				delete(h.hopTrackers, k)
+			}
+		}
+	}
+
+	tr, ok := h.hopTrackers[key]
+	if !ok {
+		tr = &hopTracker{obs: make([]portObservation, 0, 8)}
+		h.hopTrackers[key] = tr
+	}
+	tr.lastTouch = now
+
+	// Prune expired observations and update existing port timestamp.
+	kept := tr.obs[:0]
+	found := false
+	for _, o := range tr.obs {
+		if o.ts.Before(cutoff) {
+			continue
+		}
+		if o.port == dstPort {
+			o.ts = now
+			found = true
+		}
+		kept = append(kept, o)
+	}
+	if !found {
+		kept = append(kept, portObservation{port: dstPort, ts: now})
+	}
+	// Bound per-pair observations to prevent abuse.
+	if len(kept) > 64 {
+		kept = kept[len(kept)-64:]
+	}
+	tr.obs = kept
+	distinct := len(tr.obs)
+	return distinct, distinct >= h.cfg.PortHopThreshold
+}
+
+func (h *Hub) IsKnownCDN(ip net.IP) bool {
+	for _, n := range h.cdnNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Hub) IsPrivateOrLocal(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	for _, n := range privateNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func domainsShareRegistrableOrMatch(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if strings.HasSuffix(a, "."+b) || strings.HasSuffix(b, "."+a) {
+		return true
+	}
+	// Compare effective second-level domain (e.g., api.apple.com vs cdn.apple.com)
+	return baseZone(a) != "" && baseZone(a) == baseZone(b)
+}
+
+func baseZone(d string) string {
+	parts := strings.Split(d, ".")
+	if len(parts) < 2 {
+		return d
+	}
+	// Handle common two-label public suffixes such as .co.uk / .com.cn.
+	last := parts[len(parts)-1]
+	prev := parts[len(parts)-2]
+	if len(parts) >= 3 && len(last) == 2 && (prev == "co" || prev == "com" || prev == "net" || prev == "org" || prev == "gov" || prev == "edu") {
+		return strings.Join(parts[len(parts)-3:], ".")
+	}
+	return strings.Join(parts[len(parts)-2:], ".")
+}

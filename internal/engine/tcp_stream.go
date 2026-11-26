@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package engine
+
+import (
+	"net"
+	"time"
+
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/reassembly"
+)
+
+type tcpContext struct {
+	*gopacket.PacketMetadata
+	decision protocol.VerdictDecision
+}
+
+func (c *tcpContext) GetCaptureInfo() gopacket.CaptureInfo {
+	if c.PacketMetadata == nil {
+		return gopacket.CaptureInfo{Timestamp: time.Now()}
+	}
+	return c.CaptureInfo
+}
+
+type tcpStreamFactory struct {
+	worker     *worker
+	nextStream func() int64
+}
+
+func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reassembly.AssemblerContext) reassembly.Stream {
+	srcIP := append(net.IP(nil), ipFlow.Src().Raw()...)
+	dstIP := append(net.IP(nil), ipFlow.Dst().Raw()...)
+	meta := protocol.FlowMeta{
+		StreamID:  f.nextStream(),
+		Proto:     protocol.ProtoTCP,
+		SrcIP:     srcIP,
+		DstIP:     dstIP,
+		SrcPort:   uint16(tcp.SrcPort),
+		DstPort:   uint16(tcp.DstPort),
+		FirstSeen: time.Now(),
+	}
+	if f.worker.audit != nil {
+		f.worker.audit.IncStream()
+	}
+
+	pol := f.worker.getPolicy()
+	ctx := pkganalyzer.Context{
+		Flow:   meta,
+		Logger: f.worker.logger,
+		Intel:  f.worker.intel,
+	}
+
+	var entries []*tcpAnalyzerEntry
+	for _, a := range pol.ActiveAnalyzers() {
+		ta, ok := a.(pkganalyzer.TCPAnalyzer)
+		if !ok {
+			continue
+		}
+		entries = append(entries, &tcpAnalyzerEntry{
+			name:     ta.Name(),
+			stream:   ta.NewTCPStream(ctx),
+			hasLimit: ta.ByteLimit() > 0,
+			quota:    ta.ByteLimit(),
+		})
+	}
+
+	return &tcpStream{
+		worker:   f.worker,
+		policy:   pol,
+		meta:     meta,
+		bag:      make(protocol.PropertyBag),
+		active:   entries,
+		virgin:   true,
+		finalDec: protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
+	}
+}
+
+type tcpAnalyzerEntry struct {
+	name     string
+	stream   pkganalyzer.TCPStream
+	hasLimit bool
+	quota    int
+}
+
+type tcpStream struct {
+	worker   *worker
+	policy   pkgpolicy.Engine
+	meta     protocol.FlowMeta
+	bag      protocol.PropertyBag
+	active   []*tcpAnalyzerEntry
+	virgin   bool
+	finalized bool
+	finalDec protocol.VerdictDecision
+}
+
+func (s *tcpStream) Accept(_ *layers.TCP, _ gopacket.CaptureInfo, _ reassembly.TCPFlowDirection, _ reassembly.Sequence, _ *bool, ac reassembly.AssemblerContext) bool {
+	if !s.finalized && (len(s.active) > 0 || s.virgin) {
+		return true
+	}
+	ctx := ac.(*tcpContext)
+	ctx.decision = s.finalDec
+	return false
+}
+
+func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.AssemblerContext) {
+	dir, start, end, skip := sg.Info()
+	aDir := pkganalyzer.DirClientToServer
+	if dir == reassembly.TCPDirServerToClient {
+		aDir = pkganalyzer.DirServerToClient
+	}
+	avail, _ := sg.Lengths()
+	data := sg.Fetch(avail)
+
+	updated := false
+	for i := len(s.active) - 1; i >= 0; i-- {
+		entry := s.active[i]
+		upd, closeUpd, done := s.feedEntry(entry, aDir, start, end, skip, data)
+		if applyPropUpdate(s.bag, entry.name, upd) {
+			updated = true
+		}
+		if applyPropUpdate(s.bag, entry.name, closeUpd) {
+			updated = true
+		}
+		if done {
+			s.active = append(s.active[:i], s.active[i+1:]...)
+		}
+	}
+
+	ctx := ac.(*tcpContext)
+	if updated || s.virgin {
+		s.virgin = false
+		res := s.policy.Evaluate(s.meta, s.bag)
+		if res.Action != protocol.ActionMaybe && res.Action != protocol.ActionModify {
+			vd, final := s.worker.resolveDisposition(s.meta, res, s.policy.Mode())
+			ctx.decision = vd
+			if final {
+				s.finalized = true
+				s.finalDec = vd
+				s.closeRemaining()
+				return
+			}
+		}
+	}
+
+	if len(s.active) == 0 && !s.finalized {
+		s.finalized = true
+		s.finalDec = protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
+		ctx.decision = s.finalDec
+		if s.worker.audit != nil {
+			s.worker.audit.IncDisposition(protocol.ActionAllow, "", "", true)
+		}
+	}
+}
+
+func (s *tcpStream) ReassemblyComplete(_ reassembly.AssemblerContext) bool {
+	s.closeRemaining()
+	return true
+}
+
+func (s *tcpStream) closeRemaining() {
+	for _, entry := range s.active {
+		if upd := entry.stream.Close(false); upd != nil {
+			applyPropUpdate(s.bag, entry.name, upd)
+		}
+	}
+	s.active = nil
+}
+
+func (s *tcpStream) feedEntry(entry *tcpAnalyzerEntry, dir pkganalyzer.Direction, start, end bool, skip int, data []byte) (*protocol.PropUpdate, *protocol.PropUpdate, bool) {
+	if !entry.hasLimit {
+		u, done := entry.stream.Feed(dir, start, end, skip, data)
+		return u, nil, done
+	}
+	n := len(data)
+	if n > entry.quota {
+		n = entry.quota
+	}
+	u, done := entry.stream.Feed(dir, start, end, skip, data[:n])
+	entry.quota -= n
+	if !done && entry.quota <= 0 {
+		return u, entry.stream.Close(true), true
+	}
+	return u, nil, done
+}
+
+func (w *worker) handleTCP(ipFlow gopacket.Flow, meta *gopacket.PacketMetadata, tcp *layers.TCP) protocol.VerdictDecision {
+	ctx := &tcpContext{
+		PacketMetadata: meta,
+		decision:       protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
+	}
+	w.tcpAssembler.AssembleWithContext(ipFlow, tcp, ctx)
+	return ctx.decision
+}

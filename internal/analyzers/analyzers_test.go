@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package analyzers_test
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/classic"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/hysteria2"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/reality"
+	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/trojan"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/vpn"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+)
+
+// buildTLS13ClientHello constructs a standards-compliant TLS 1.3 ClientHello
+// (either wrapped in a TLS Handshake record or raw handshake message for QUIC).
+func buildTLS13ClientHello(sni string, alpn []string, wrapRecord bool) []byte {
+	var body []byte
+	body = append(body, 0x03, 0x03) // Legacy version TLS 1.2
+	random := make([]byte, 32)
+	_, _ = rand.Read(random)
+	body = append(body, random...)
+
+	// 32-byte high-entropy SessionID (used by browsers and VLESS+REALITY).
+	sid := make([]byte, 32)
+	for i := range sid {
+		sid[i] = byte((i*37 + 19) ^ (i * 11))
+	}
+	body = append(body, 32)
+	body = append(body, sid...)
+
+	// Cipher suites: TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256
+	body = append(body, 0x00, 0x04, 0x13, 0x01, 0x13, 0x03)
+	// Compression methods: null
+	body = append(body, 0x01, 0x00)
+
+	var exts []byte
+	// SNI extension (0x0000)
+	if sni != "" {
+		sniBytes := []byte(sni)
+		entryLen := 1 + 2 + len(sniBytes)
+		exts = binary.BigEndian.AppendUint16(exts, 0x0000)
+		exts = binary.BigEndian.AppendUint16(exts, uint16(2+entryLen))
+		exts = binary.BigEndian.AppendUint16(exts, uint16(entryLen))
+		exts = append(exts, 0x00)
+		exts = binary.BigEndian.AppendUint16(exts, uint16(len(sniBytes)))
+		exts = append(exts, sniBytes...)
+	}
+	// ALPN extension (0x0010)
+	if len(alpn) > 0 {
+		var list []byte
+		for _, a := range alpn {
+			list = append(list, byte(len(a)))
+			list = append(list, []byte(a)...)
+		}
+		exts = binary.BigEndian.AppendUint16(exts, 0x0010)
+		exts = binary.BigEndian.AppendUint16(exts, uint16(2+len(list)))
+		exts = binary.BigEndian.AppendUint16(exts, uint16(len(list)))
+		exts = append(exts, list...)
+	}
+	// Supported versions extension (0x002b): TLS 1.3 (0x0304)
+	exts = binary.BigEndian.AppendUint16(exts, 0x002b)
+	exts = binary.BigEndian.AppendUint16(exts, 3)
+	exts = append(exts, 2, 0x03, 0x04)
+
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	// Handshake header: ClientHello (0x01) + 24-bit length
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x01
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	if !wrapRecord {
+		return hs
+	}
+	rec := make([]byte, 5+len(hs))
+	rec[0] = 0x16 // Handshake
+	rec[1] = 0x03
+	rec[2] = 0x01
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
+	copy(rec[5:], hs)
+	return rec
+}
+
+// buildQUICv1Initial encrypts a TLS ClientHello inside a valid RFC 9001 QUIC v1 Initial packet.
+func buildQUICv1Initial(dcid []byte, sni string, alpn []string) []byte {
+	ch := buildTLS13ClientHello(sni, alpn, false)
+	// Build CRYPTO frame (type 0x06, offset 0, len(ch), ch) + padding to >= 1200 bytes.
+	plain := []byte{0x06, 0x00}
+	if len(ch) < 64 {
+		plain = append(plain, byte(len(ch)))
+	} else {
+		plain = append(plain, byte(0x40|(len(ch)>>8)), byte(len(ch)))
+	}
+	plain = append(plain, ch...)
+	for len(plain) < 1100 {
+		plain = append(plain, 0x00)
+	}
+
+	// Derive RFC 9001 v1 Initial keys.
+	salt := []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
+	hkdfExtract := func(s, ikm []byte) []byte {
+		m := hmac.New(sha256.New, s)
+		m.Write(ikm)
+		return m.Sum(nil)
+	}
+	hkdfExpandLabel := func(sec []byte, lbl string, l int) []byte {
+		fl := "tls13 " + lbl
+		info := append([]byte{byte(l >> 8), byte(l), byte(len(fl))}, []byte(fl)...)
+		info = append(info, 0)
+		m := hmac.New(sha256.New, sec)
+		m.Write(info)
+		m.Write([]byte{1})
+		return m.Sum(nil)[:l]
+	}
+
+	initSec := hkdfExtract(salt, dcid)
+	cliSec := hkdfExpandLabel(initSec, "client in", 32)
+	key := hkdfExpandLabel(cliSec, "quic key", 16)
+	iv := hkdfExpandLabel(cliSec, "quic iv", 12)
+	hpKey := hkdfExpandLabel(cliSec, "quic hp", 16)
+
+	// Unprotected header with 2-byte packet number = 1.
+	pnBytes := []byte{0x00, 0x01}
+	payloadLen := len(pnBytes) + len(plain) + 16 // +16 GCM tag
+	var hdr []byte
+	hdr = append(hdr, 0xC1) // Long header + Fixed bit + Initial(00) + pnLen-1 (01 => 2 bytes)
+	hdr = binary.BigEndian.AppendUint32(hdr, quic.VersionV1)
+	hdr = append(hdr, byte(len(dcid)))
+	hdr = append(hdr, dcid...)
+	hdr = append(hdr, 0x00) // SCID len 0
+	hdr = append(hdr, 0x00) // Token len 0
+	hdr = append(hdr, byte(0x40|(payloadLen>>8)), byte(payloadLen))
+	pnOffset := len(hdr)
+	hdr = append(hdr, pnBytes...)
+
+	var nonce [12]byte
+	copy(nonce[:], iv)
+	nonce[10] ^= pnBytes[0]
+	nonce[11] ^= pnBytes[1]
+
+	blk, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(blk)
+	ct := gcm.Seal(nil, nonce[:], plain, hdr)
+
+	pkt := append(append([]byte(nil), hdr...), ct...)
+	// Apply header protection.
+	hpBlk, _ := aes.NewCipher(hpKey)
+	var mask [16]byte
+	hpBlk.Encrypt(mask[:], pkt[pnOffset+4:pnOffset+20])
+	pkt[0] ^= mask[0] & 0x0F
+	pkt[pnOffset] ^= mask[1]
+	pkt[pnOffset+1] ^= mask[2]
+	return pkt
+}
+
+func TestTLSAndVLESSRealityDetection(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	msIP := net.ParseIP("20.112.52.29")
+	vpsIP := net.ParseIP("198.51.100.42")
+
+	// Simulate snooped DNS answers.
+	hub.RecordDNS("www.microsoft.com", []net.IP{msIP}, 5*time.Minute)
+	hub.RecordDNS("edge.my-vps.example", []net.IP{vpsIP}, 5*time.Minute)
+
+	ch := buildTLS13ClientHello("www.microsoft.com", []string{"h2", "http/1.1"}, true)
+
+	// 1. TLS analyzer extracts SNI, ALPN, JA3, TLS 1.3.
+	tlsAn := &tlsanalyzer.Analyzer{}
+	ts := tlsAn.NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: msIP, DstPort: 443}, Intel: hub})
+	upd, done := ts.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+	if !done || upd == nil || upd.Props.String("sni") != "www.microsoft.com" || !upd.Props.Bool("tls13") {
+		t.Fatalf("TLS parse failed: done=%v upd=%+v", done, upd)
+	}
+
+	// 2. Legitimate connection to Microsoft IP -> REALITY must NOT trigger.
+	realAn := &reality.Analyzer{}
+	legit := realAn.NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: msIP, DstPort: 443}, Intel: hub})
+	updLegit, done := legit.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+	if !done || updLegit == nil || updLegit.Props.Bool("detected") {
+		t.Fatalf("false positive on legitimate Microsoft TLS: %+v", updLegit)
+	}
+
+	// 3. VLESS+REALITY connection: spoofed www.microsoft.com SNI sent to VPS IP -> MUST detect!
+	fake := realAn.NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 443}, Intel: hub})
+	updReal, done := fake.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+	if !done || updReal == nil || !updReal.Props.Bool("detected") || !updReal.Props.Bool("sni_mismatch") {
+		t.Fatalf("failed to detect VLESS+REALITY spoofed SNI: %+v", updReal)
+	}
+}
+
+func TestQUICInitialAndHysteria2Detection(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{
+		EnableUpstreamVerify: false,
+		PortHopWindow:        60 * time.Second,
+		PortHopThreshold:     3,
+	}, nil)
+	vpsIP := net.ParseIP("198.51.100.99")
+	clientIP := net.ParseIP("192.168.1.25")
+	hub.RecordDNS("hy2.vps.example", []net.IP{vpsIP}, 5*time.Minute)
+
+	// 1. QUIC v1 Initial decryption extracts SNI & ALPN.
+	dcid := []byte{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
+	quicPkt := buildQUICv1Initial(dcid, "www.apple.com", []string{"h3"})
+	qAn := &quic.Analyzer{}
+	qs := qAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 8443}, Intel: hub})
+	qUpd, done := qs.Feed(pkganalyzer.DirClientToServer, quicPkt)
+	if !done || qUpd == nil || qUpd.Props.String("sni") != "www.apple.com" {
+		t.Fatalf("QUIC Initial decryption failed: done=%v upd=%+v", done, qUpd)
+	}
+
+	// 2. Hysteria 2 QUIC masquerade with mismatched SNI on non-443 port -> detected=true!
+	h2An := &hysteria2.Analyzer{}
+	h2s := h2An.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 8443}, Intel: hub})
+	h2Upd, done := h2s.Feed(pkganalyzer.DirClientToServer, quicPkt)
+	if !done || h2Upd == nil || !h2Upd.Props.Bool("detected") {
+		t.Fatalf("Hysteria 2 QUIC SNI mismatch not detected: %+v", h2Upd)
+	}
+
+	// 3. Hysteria 2 Salamander obfuscation (3 uniform high-entropy non-QUIC UDP packets).
+	salIP := net.ParseIP("203.0.113.88")
+	salStream := h2An.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: salIP, DstPort: 23456}, Intel: hub})
+	var salUpd *protocol.PropUpdate
+	for i := 0; i < 4; i++ {
+		pkt := make([]byte, 1250)
+		_, _ = rand.Read(pkt)
+		pkt[0] = 0x55 // Ensure non-QUIC, non-DTLS, non-WG header
+		var d bool
+		salUpd, d = salStream.Feed(pkganalyzer.DirClientToServer, pkt)
+		if d {
+			break
+		}
+	}
+	if salUpd == nil || !salUpd.Props.Bool("detected") || !salUpd.Props.Bool("salamander") {
+		t.Fatalf("Hysteria 2 Salamander UDP-FET not detected: %+v", salUpd)
+	}
+}
+
+func TestFETTrojanVPNAndClassicAnalyzers(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{}, nil)
+	pubIP := net.ParseIP("198.51.100.12")
+
+	// TCP FET: random Shadowsocks-like payload vs HTTP GET.
+	randPayload := make([]byte, 256)
+	_, _ = rand.Read(randPayload)
+	randPayload[0] = 0xAA // Non-TLS
+	if !fet.AnalyzeTCP(randPayload).IsFullyEncrypted {
+		t.Fatalf("expected random payload to match TCP FET")
+	}
+	if fet.AnalyzeTCP([]byte("GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n")).IsFullyEncrypted {
+		t.Fatalf("HTTP must be exempted from TCP FET")
+	}
+
+	// Trojan TLS-in-TLS burst sequence.
+	trAn := &trojan.Analyzer{}
+	ts := trAn.NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: pubIP, DstPort: 443}, Intel: hub})
+	ch := buildTLS13ClientHello("trojan.example.com", []string{"h2"}, true)
+	ts.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+	// Outer CCS + Server AppData
+	ts.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(120))
+	ts.Feed(pkganalyzer.DirClientToServer, false, false, 0, append([]byte{20, 3, 3, 0, 1, 1}, makeTLSAppData(580)...))
+	ts.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(3400))
+	ts.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(120))
+	trUpd, done := ts.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(600))
+	if !done || trUpd == nil || !trUpd.Props.Bool("detected") {
+		t.Fatalf("Trojan TLS-in-TLS turns not detected: done=%v upd=%+v", done, trUpd)
+	}
+
+	// WireGuard initiation + response correlation.
+	wgAn := &vpn.WireGuardAnalyzer{}
+	wgs := wgAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: pubIP, DstPort: 51820}})
+	wgInit := make([]byte, 148)
+	wgInit[0] = 1
+	binary.LittleEndian.PutUint32(wgInit[4:8], 0x11223344)
+	u1, _ := wgs.Feed(pkganalyzer.DirClientToServer, wgInit)
+	if u1 == nil || !u1.Props.Bool("detected") {
+		t.Fatalf("WireGuard initiation not detected")
+	}
+	wgResp := make([]byte, 92)
+	wgResp[0] = 2
+	binary.LittleEndian.PutUint32(wgResp[4:8], 0x55667788)
+	binary.LittleEndian.PutUint32(wgResp[8:12], 0x11223344)
+	u2, _ := wgs.Feed(pkganalyzer.DirServerToClient, wgResp)
+	if u2 == nil || !u2.Props.Bool("index_matched") {
+		t.Fatalf("WireGuard handshake index match failed: %+v", u2)
+	}
+
+	// OpenVPN UDP handshake.
+	ovAn := &vpn.OpenVPNAnalyzer{}
+	ovs := ovAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: pubIP, DstPort: 1194}})
+	ovC := make([]byte, 42)
+	ovC[0] = 7 << 3 // P_CONTROL_HARD_RESET_CLIENT_V2
+	ovs.Feed(pkganalyzer.DirClientToServer, ovC)
+	ovS := make([]byte, 42)
+	ovS[0] = 8 << 3 // P_CONTROL_HARD_RESET_SERVER_V2
+	ovUpd, done := ovs.Feed(pkganalyzer.DirServerToClient, ovS)
+	if !done || ovUpd == nil || !ovUpd.Props.Bool("detected") {
+		t.Fatalf("OpenVPN UDP not detected: %+v", ovUpd)
+	}
+
+	// IPsec IKEv2 over NAT-T 4500.
+	ipsecAn := &vpn.IPsecAnalyzer{}
+	is := ipsecAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: pubIP, DstPort: 4500}})
+	ike := make([]byte, 4+28)
+	binary.BigEndian.PutUint64(ike[4:12], 0xDEADBEEFCAFEBABE)
+	ike[4+17] = 0x20 // IKEv2.0
+	ike[4+18] = 34   // IKE_SA_INIT
+	binary.BigEndian.PutUint32(ike[4+24:4+28], 28)
+	ipUpd, _ := is.Feed(pkganalyzer.DirClientToServer, ike)
+	if ipUpd == nil || !ipUpd.Props.Bool("detected") || !ipUpd.Props.Bool("nat_t") {
+		t.Fatalf("IPsec IKEv2 NAT-T not detected: %+v", ipUpd)
+	}
+
+	// DNS analyzer live-populates intel.Hub!
+	dnsMsg := layers.DNS{
+		ID: 0x4242, QR: true, OpCode: layers.DNSOpCodeQuery,
+		Questions: []layers.DNSQuestion{{Name: []byte("api.service.example"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}},
+		Answers:   []layers.DNSResourceRecord{{Name: []byte("api.service.example"), Type: layers.DNSTypeA, Class: layers.DNSClassIN, TTL: 120, IP: net.ParseIP("198.51.100.200")}},
+	}
+	sb := gopacket.NewSerializeBuffer()
+	_ = dnsMsg.SerializeTo(sb, gopacket.SerializeOptions{FixLengths: true})
+	dnsAn := &classic.DNSAnalyzer{}
+	ds := dnsAn.NewUDPStream(pkganalyzer.Context{Intel: hub})
+	ds.Feed(pkganalyzer.DirServerToClient, sb.Bytes())
+	if !hub.MatchesDNS("api.service.example", net.ParseIP("198.51.100.200")) {
+		t.Fatalf("DNS analyzer did not populate intel.Hub DNS cache")
+	}
+
+	// SOCKS5, SSH, HTTP CONNECT.
+	socksUpd, _ := (&classic.SOCKSAnalyzer{}).NewTCPStream(pkganalyzer.Context{}).Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x05, 0x01, 0x00})
+	if socksUpd == nil || !socksUpd.Props.Bool("detected") {
+		t.Fatalf("SOCKS5 not detected")
+	}
+	sshUpd, _ := (&classic.SSHAnalyzer{}).NewTCPStream(pkganalyzer.Context{}).Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte("SSH-2.0-OpenSSH_9.6\r\n"))
+	if sshUpd == nil || !sshUpd.Props.Bool("detected") {
+		t.Fatalf("SSH not detected")
+	}
+	httpUpd, _ := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{}).Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+	if httpUpd == nil || !httpUpd.Props.Bool("is_connect") {
+		t.Fatalf("HTTP CONNECT not detected")
+	}
+}
+
+func makeTLSAppData(payloadLen int) []byte {
+	b := make([]byte, 5+payloadLen)
+	b[0] = 0x17
+	b[1] = 0x03
+	b[2] = 0x03
+	binary.BigEndian.PutUint16(b[3:5], uint16(payloadLen))
+	return b
+}

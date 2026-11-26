@@ -1,0 +1,9 @@
+# Custom YAML Rules for OpenGFW-for-OpenWrt
+# Appended after UCI-generated shield, device, and domain rules.
+# Example:
+# - name: route-custom-subnet-to-wan2
+#   protocol: custom
+#   action: route
+#   route_target: wan2
+#   log: true
+#   expr: cidr(ip.dst, "198.51.100.0/24")

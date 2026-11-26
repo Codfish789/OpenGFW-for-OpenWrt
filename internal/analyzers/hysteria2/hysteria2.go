@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package hysteria2
+
+import (
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+const (
+	maxObservePackets  = 10
+	detectedThreshold  = 70
+	suspectThreshold   = 45
+)
+
+// Analyzer provides multi-vector detection for Hysteria 2 and similar QUIC/UDP
+// proxy tunnels (TUIC, Naive-QUIC):
+//  1. RFC 9001 QUIC Initial decryption -> SNI/ALPN extraction + DNS-SNI-IP verification
+//  2. Sliding-window UDP port-hopping detection (srcIP -> dstIP across distinct UDP ports)
+//  3. Salamander obfuscation detection (sustained high-entropy non-QUIC UDP-FET)
+//  4. Non-443 HTTP/3 QUIC anomaly correlation
+type Analyzer struct{}
+
+var _ pkganalyzer.UDPAnalyzer = (*Analyzer)(nil)
+
+func (a *Analyzer) Name() string   { return "hysteria2" }
+func (a *Analyzer) ByteLimit() int { return 32768 }
+
+func (a *Analyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
+	return &stream{ctx: ctx}
+}
+
+type stream struct {
+	ctx             pkganalyzer.Context
+	pkts            int
+	quicParsed      bool
+	crypto          quic.CryptoReassembler
+	salamanderHits  int
+	largePkts       int
+	hopRecorded     bool
+	distinctPorts   int
+	portHopping     bool
+	sni             string
+	hasH3ALPN       bool
+	sniConsistency  pkgintel.SNIConsistency
+	sniDetail       string
+}
+
+func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
+	if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "private_destination"},
+		}, true
+	}
+	// Exempt core infrastructure UDP ports.
+	switch s.ctx.Flow.DstPort {
+	case 53, 67, 68, 123, 161, 500, 4500, 5353:
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "infra_port"},
+		}, true
+	}
+
+	s.pkts++
+	if len(payload) >= 1100 {
+		s.largePkts++
+	}
+
+	// Track UDP port-hopping once per flow for client-initiated non-infra UDP flows.
+	if !s.hopRecorded && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil {
+		s.hopRecorded = true
+		s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
+			s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
+		)
+	}
+
+	// Path A: Try decrypting QUIC Initial packet to inspect embedded ClientHello SNI & ALPN.
+	if dir == pkganalyzer.DirClientToServer && !s.quicParsed {
+		_, _, _, cryptoData, off, err := quic.DecryptInitial(payload)
+		if err == nil {
+			if len(cryptoData) > 0 {
+				s.crypto.Insert(off, cryptoData)
+			}
+			if ch, ok := s.crypto.TryClientHello(); ok {
+				s.quicParsed = true
+				s.sni = ch.SNI
+				for _, a := range ch.ALPN {
+					if a == "h3" || a == "h3-29" {
+						s.hasH3ALPN = true
+						break
+					}
+				}
+				if s.ctx.Intel != nil && s.sni != "" {
+					s.sniConsistency, s.sniDetail = s.ctx.Intel.VerifySNIConsistency(s.sni, s.ctx.Flow.DstIP)
+				}
+				return s.emit(), true
+			}
+		}
+	}
+
+	// Path B: If not valid QUIC, test for Hysteria 2 Salamander obfuscation (UDP-FET).
+	if !s.quicParsed {
+		m := fet.AnalyzeUDP(payload)
+		if m.IsFullyEncrypted {
+			s.salamanderHits++
+		} else if m.KnownProtocol && !s.portHopping {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "known_udp_proto"},
+			}, true
+		}
+	}
+
+	// Emit early if port-hopping or Salamander obfuscation hits high confidence.
+	if s.portHopping && (s.salamanderHits >= 1 || s.quicParsed || s.largePkts >= 1) {
+		return s.emit(), true
+	}
+	if s.salamanderHits >= 3 {
+		return s.emit(), true
+	}
+	if s.pkts >= maxObservePackets {
+		return s.emit(), true
+	}
+	return nil, false
+}
+
+func (s *stream) emit() *protocol.PropUpdate {
+	score := 0
+	mode := "none"
+	reason := "normal"
+	nonStdPort := s.ctx.Flow.DstPort != 443
+
+	if s.portHopping {
+		score += 75
+		mode = "port_hopping"
+		reason = "udp_port_hopping"
+	}
+
+	if s.quicParsed {
+		switch s.sniConsistency {
+		case pkgintel.SNIMismatch:
+			score += 75
+			mode = "quic_proxy"
+			reason = "quic_" + s.sniDetail
+		case pkgintel.SNIBareIP:
+			score += 40
+			if mode == "none" {
+				mode = "quic_proxy"
+				reason = "quic_bare_ip"
+			}
+		}
+		if s.hasH3ALPN && nonStdPort {
+			score += 35
+			if mode == "none" {
+				mode = "quic_proxy"
+				reason = "h3_non_standard_port"
+			}
+		}
+	} else if s.salamanderHits >= 3 {
+		score += 70
+		if s.largePkts >= 2 {
+			score += 15
+		}
+		if mode == "none" {
+			mode = "salamander"
+			reason = "udp_salamander_fet"
+		}
+	}
+
+	if score > 100 {
+		score = 100
+	}
+
+	return &protocol.PropUpdate{
+		Op: protocol.UpdateReplace,
+		Props: protocol.Props{
+			"detected":          score >= detectedThreshold,
+			"suspect":           score >= suspectThreshold,
+			"score":             score,
+			"mode":              mode,
+			"reason":            reason,
+			"quic":              s.quicParsed,
+			"sni":               s.sni,
+			"h3_alpn":           s.hasH3ALPN,
+			"sni_consistency":   string(s.sniConsistency),
+			"port_hopping":      s.portHopping,
+			"distinct_ports":    s.distinctPorts,
+			"salamander":        s.salamanderHits >= 3,
+			"non_standard_port": nonStdPort,
+		},
+	}
+}
+
+func (s *stream) Close(_ bool) *protocol.PropUpdate {
+	s.crypto = quic.CryptoReassembler{}
+	return nil
+}

@@ -1,0 +1,86 @@
+# OpenGFW-for-OpenWrt — Production Router Configuration
+# Supports OpenWrt (fw4/nftables & fw3/iptables), iStoreOS, ImmortalWrt, LEDE.
+
+# Global enforcement mode:
+#   smart  - Enforce rules normally (block or multi-WAN route as configured)
+#   audit  - Observe & record detections in memory without blocking or rerouting
+#   strict - Enable strict_only heuristic rules for maximum defense
+mode: smart
+rules_file: /etc/opengfw/rules.yaml
+
+io:
+  queue_num: 100
+  queue_size: 512
+  read_buffer: 2097152     # 2 MiB netlink receive buffer
+  write_buffer: 2097152    # 2 MiB netlink send buffer
+  # "prerouting" enables first-packet multi-WAN PBR + full LAN DPI.
+  # Use "forward" if you only need forwarding inspection without PREROUTING marks.
+  hook_mode: prerouting
+  # "auto" prefers nftables (OpenWrt fw4) and falls back to iptables (fw3).
+  firewall_backend: auto
+  # Capture local dnsmasq/AdGuardHome replies so DNS-SNI-IP checks work accurately.
+  enable_dns_snoop: true
+  # Send TCP RST for blocked/rerouted TCP streams for instant client feedback.
+  rst: true
+  # Bitmask-isolated marks avoid colliding with mwan3 / pbr / VPN marks.
+  mark_mask: 0x00FF0000
+  accept_mark: 0x00010000
+  drop_mark: 0x00020000
+  manage_firewall: true
+  bypass_interfaces:
+    - lo
+  bypass_subnets:
+    - 127.0.0.0/8
+    - ::1/128
+
+workers:
+  count: 0                         # 0 = auto-detect CPU cores
+  queue_size: 128
+  tcp_max_buffered_pages_total: 4096
+  tcp_max_buffered_pages_per_conn: 48
+  udp_max_streams: 4096
+
+intel:
+  dns_cache_max_entries: 8192
+  dns_min_ttl: 2m
+  dns_max_ttl: 1h
+  # Verify suspected SNI/IP mismatches using a protected socket (bypasses NFQUEUE).
+  enable_upstream_verify: true
+  upstream_dns: "127.0.0.1:53"
+  verify_timeout: 1200ms
+  # Sliding-window detector for Hysteria 2 UDP port hopping.
+  port_hop_window: 60s
+  port_hop_threshold: 4
+  port_hop_max_tracked: 4096
+  # Optional extra shared CDN prefixes to avoid false positives:
+  # shared_cdn_cidrs:
+  #   - "1.2.3.0/24"
+
+# Multi-WAN Policy-Based Routing (PBR)
+# Matched rules with `action: route` steer endpoints to these WAN/tunnel interfaces.
+routing:
+  enabled: true
+  firewall_backend: auto
+  mark_mask: 0x00FF0000
+  default_ttl: 30m
+  loose_rp_filter: true
+  targets:
+    - name: wan2
+      interface: eth1              # Secondary WAN / cellular / tunnel interface (e.g. wan2, wwan0, wg0)
+      gateway: ""                  # Leave empty to auto-discover via `ip route` / OpenWrt hotplug
+      table_id: 201
+      mark: 0x00030000
+      ttl: 30m
+      reset_tcp_on_reroute: true   # Send TCP RST once so client immediately reconnects on wan2
+      granularity: dst_ip          # dst_ip | dst_endpoint | src_dst_ip
+
+audit:
+  ring_size: 1024                  # 100% in-memory circular buffer (zero flash wear)
+  log_level: info
+  json_logs: false
+
+api:
+  enabled: true
+  unix_socket: /var/run/opengfw.sock
+  # listen_addr: "127.0.0.1:18080"
+  # auth_token: ""
