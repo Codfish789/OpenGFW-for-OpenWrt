@@ -131,6 +131,10 @@ if [ -d /www/luci-static/resources/view ] || [ -d /usr/share/luci/menu.d ]; then
 		install_file 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json" \
 			/usr/share/istore/apps/opengfw.json
 	fi
+	if [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n/opengfw.zh-cn.lmo" ]; then
+		install_file 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n/opengfw.zh-cn.lmo" \
+			/usr/lib/lua/luci/i18n/opengfw.zh-cn.lmo
+	fi
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
 	/etc/init.d/rpcd restart >/dev/null 2>&1 || true
 fi

@@ -36,19 +36,20 @@ func (a *Analyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
 }
 
 type stream struct {
-	ctx             pkganalyzer.Context
-	pkts            int
-	quicParsed      bool
-	crypto          quic.CryptoReassembler
-	salamanderHits  int
-	largePkts       int
-	hopRecorded     bool
-	distinctPorts   int
-	portHopping     bool
-	sni             string
-	hasH3ALPN       bool
-	sniConsistency  pkgintel.SNIConsistency
-	sniDetail       string
+	ctx              pkganalyzer.Context
+	pkts             int
+	quicParsed       bool
+	quicShortHdrHits int
+	crypto           quic.CryptoReassembler
+	salamanderHits   int
+	largePkts        int
+	hopRecorded      bool
+	distinctPorts    int
+	portHopping      bool
+	sni              string
+	hasH3ALPN        bool
+	sniConsistency   pkgintel.SNIConsistency
+	sniDetail        string
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
@@ -80,12 +81,16 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		s.largePkts++
 	}
 
-	// Track UDP port-hopping once per flow for client-initiated non-infra UDP flows.
-	if !s.hopRecorded && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil {
-		s.hopRecorded = true
-		s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
-			s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
-		)
+	// Mid-stream RFC 9000 QUIC 1-RTT Short Header packets on UDP 443 consistently
+	// have fixed bits (0x40..0x7F); Salamander randomizes byte 0 uniformly across 0..255.
+	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 && (payload[0]&0xC0) == 0x40 {
+		s.quicShortHdrHits++
+		if s.pkts >= 3 && s.quicShortHdrHits == s.pkts {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "quic_1rtt_short_header"},
+			}, true
+		}
 	}
 
 	// Path A: Try decrypting QUIC Initial packet to inspect embedded ClientHello SNI & ALPN.
@@ -107,6 +112,13 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 				if s.ctx.Intel != nil && s.sni != "" {
 					s.sniConsistency, s.sniDetail = s.ctx.Intel.VerifySNIConsistency(s.sni, s.ctx.Flow.DstIP)
 				}
+				// Record UDP port-hopping for suspicious non-443 or SNI-mismatched QUIC flows.
+				if !s.hopRecorded && s.ctx.Intel != nil && (s.ctx.Flow.DstPort != 443 || s.sniConsistency != pkgintel.SNIConsistent) {
+					s.hopRecorded = true
+					s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
+						s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
+					)
+				}
 				return s.emit(), true
 			}
 		}
@@ -117,6 +129,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		m := fet.AnalyzeUDP(payload)
 		if m.IsFullyEncrypted {
 			s.salamanderHits++
+			// Only count port-hopping for genuinely high-entropy encrypted UDP flows
+			// (never for cleartext/media/STUN/PCDN UDP port probing).
+			if !s.hopRecorded && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil && len(payload) >= 800 {
+				s.hopRecorded = true
+				s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
+					s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
+				)
+			}
 		} else if m.KnownProtocol && !s.portHopping {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
@@ -126,10 +146,10 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 	}
 
 	// Emit early if port-hopping or Salamander obfuscation hits high confidence.
-	if s.portHopping && (s.salamanderHits >= 1 || s.quicParsed || s.largePkts >= 1) {
+	if s.portHopping && (s.salamanderHits >= 2 || (s.quicParsed && s.sniConsistency != pkgintel.SNIConsistent)) {
 		return s.emit(), true
 	}
-	if s.salamanderHits >= 3 {
+	if s.salamanderHits >= 3 && (s.ctx.Flow.DstPort != 443 || s.quicShortHdrHits < s.pkts) {
 		return s.emit(), true
 	}
 	if s.pkts >= maxObservePackets {

@@ -190,7 +190,15 @@ func (s *stream) scoreClientHello() {
 
 	switch consistency {
 	case pkgintel.SNIMismatch:
-		score += 70
+		// Local DNS mismatch (`resolved_as_<other_non_cdn_domain>`) is a high-confidence REALITY hit.
+		// Upstream-only mismatch without local DNS (`sni_ip_mismatch_upstream`) can happen on
+		// GeoDNS / Anycast / HTTPDNS / DoH CDNs on port 443, so cap it at `suspect` unless
+		// corroborated by a non-standard port or ServerHello anomaly.
+		if consistencyDetail == "sni_ip_mismatch_upstream" && isStandardTLSPort(s.ctx.Flow.DstPort) {
+			score += 45
+		} else {
+			score += 70
+		}
 		reason = consistencyDetail
 	case pkgintel.SNIBareIP:
 		if s.ctx.Intel != nil && s.ctx.Intel.InWarmup() {

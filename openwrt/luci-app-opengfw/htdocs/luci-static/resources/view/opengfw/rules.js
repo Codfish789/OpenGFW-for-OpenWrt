@@ -212,7 +212,7 @@ return view.extend({
 		// Interactive Zero-Side-Effect Policy Dry-Run Simulator
 		var simResult = E('pre', {
 			'id': 'opengfw-sim-result',
-			'style': 'margin-top:10px; padding:10px; background:#f6f8fa; border:1px solid #d0d7de; border-radius:6px; font-size:12px; display:none; white-space:pre-wrap;'
+			'style': 'margin-top:10px; padding:10px; background:rgba(128,128,128,0.12); border:1px solid rgba(128,128,128,0.35); border-radius:6px; font-size:12px; display:none; white-space:pre-wrap;'
 		});
 
 		var simBox = E('div', { 'class': 'cbi-section', 'style': 'padding:12px 16px;' }, [
@@ -286,7 +286,7 @@ return view.extend({
 					}, _('Export Config Backup'))
 				])
 			]),
-			E('div', { 'style': 'margin-top:8px; font-size:13px; color:#444; display:flex; gap:16px; flex-wrap:wrap;' }, [
+			E('div', { 'style': 'margin-top:8px; font-size:13px; opacity:0.88; display:flex; gap:16px; flex-wrap:wrap;' }, [
 				E('span', {}, 'GeoIP: ' + (geoStats.geoip_loaded ? (geoStats.geoip_codes + ' codes') : _('Not loaded'))),
 				E('span', {}, 'GeoSite: ' + (geoStats.geosite_loaded ? (geoStats.geosite_tags + ' tags') : _('Not loaded'))),
 				E('span', {}, _('Offline Lists') + ': ' + (geoStats.ip_lists_count || 0) + ' IP / ' + (geoStats.domain_lists_count || 0) + ' Domain'),

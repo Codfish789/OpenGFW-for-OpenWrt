@@ -167,17 +167,23 @@ func (s *ovpnUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pro
 			return nil, true
 		}
 	}
-	if len(p) < 14 {
+	// OpenVPN UDP initial HARD_RESET control packets are compact (14..128 bytes)
+	// and always start with key_id == 0 (low 3 bits of byte 0).
+	if len(p) < 14 || len(p) > 128 {
+		return nil, true
+	}
+	if s.ctx.Flow.DstPort == 443 && len(p) > 100 {
 		return nil, true
 	}
 	op := p[0] >> 3
+	keyID := p[0] & 0x07
 	if !isOpenVPNValidOpcode(op) {
 		return nil, true
 	}
 	s.pkts++
-	if dir == pkganalyzer.DirClientToServer && isOpenVPNClientReset(op) {
+	if dir == pkganalyzer.DirClientToServer && isOpenVPNClientReset(op) && keyID == 0 {
 		s.sawCReset = true
-	} else if dir == pkganalyzer.DirServerToClient && s.sawCReset && isOpenVPNServerReset(op) {
+	} else if dir == pkganalyzer.DirServerToClient && s.sawCReset && isOpenVPNServerReset(op) && keyID == 0 {
 		s.sawSReset = true
 		s.confirmed = true
 	} else if !s.sawCReset {

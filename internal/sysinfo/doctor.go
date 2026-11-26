@@ -86,12 +86,27 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 		return false
 	}
 
+	isAFPacket := strings.HasPrefix(opts.Backend, "afpacket")
+	if isAFPacket {
+		rep.Checks = append(rep.Checks, DiagnosticCheck{
+			Name:   "capture_backend",
+			Status: StatusOK,
+			Detail: opts.Backend + " (zero-kmod fallback active: full DPI + nftables block/PBR; install kmod-nfnetlink-queue + kmod-nft-queue for inline NFQUEUE/DNS rewrite)",
+		})
+	}
+
 	// 1. NFQUEUE kernel support
 	if hasMod("nfnetlink_queue") {
 		rep.Checks = append(rep.Checks, DiagnosticCheck{
 			Name:   "kmod_nfnetlink_queue",
 			Status: StatusOK,
 			Detail: "nfnetlink_queue module is loaded",
+		})
+	} else if isAFPacket {
+		rep.Checks = append(rep.Checks, DiagnosticCheck{
+			Name:   "kmod_nfnetlink_queue",
+			Status: StatusWarn,
+			Detail: "nfnetlink_queue absent (running via zero-kmod AF_PACKET fallback; bake kmod-nfnetlink-queue into custom firmware to enable inline NFQUEUE)",
 		})
 	} else {
 		rep.Healthy = false
@@ -121,6 +136,12 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 			Name:   "kmod_queue_hook",
 			Status: StatusOK,
 			Detail: detail,
+		})
+	case isAFPacket:
+		rep.Checks = append(rep.Checks, DiagnosticCheck{
+			Name:   "kmod_queue_hook",
+			Status: StatusWarn,
+			Detail: "nft_queue/xt_NFQUEUE absent (enforcing blocks via stock nftables sets instead)",
 		})
 	default:
 		rep.Healthy = false

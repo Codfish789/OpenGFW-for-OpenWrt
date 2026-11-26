@@ -66,6 +66,31 @@ func TestDNSCacheAndSNIConsistency(t *testing.T) {
 	if cons != pkgintel.SNIConsistent {
 		t.Fatalf("expected consistent for private LAN IP, got %s", cons)
 	}
+
+	// 6. Dynamically learned multi-tenant CDN IP (e.g. Alikunlun / multi-zone CDN) must NOT false-positive.
+	cdnEdgeIP := net.ParseIP("42.56.93.23")
+	hub.RecordDNS("browserplat.vivo.com.cn.m.alikunlun.com", []net.IP{cdnEdgeIP}, 5*time.Minute)
+	if !hub.IsKnownCDN(cdnEdgeIP) {
+		t.Fatalf("expected dynamic Alikunlun CDN IP to be recognized as shared CDN")
+	}
+	cons, reason = hub.VerifySNIConsistency("lf3-reading.fqnovelpic.com", cdnEdgeIP)
+	if cons != pkgintel.SNIConsistent {
+		t.Fatalf("expected SNIConsistent for multi-tenant CDN edge IP, got %s (%s)", cons, reason)
+	}
+
+	// 7. P2P / PCDN high-port fan-out across >= 5 distinct /16 peer prefixes within 15s.
+	p2pClient := net.ParseIP("192.168.1.221")
+	now := time.Now()
+	peers := []string{"36.134.29.77", "223.88.1.253", "36.212.15.181", "111.16.83.160", "182.207.232.24"}
+	for i, p := range peers {
+		fanout := hub.RecordP2PFanout(p2pClient, net.ParseIP(p), uint16(20000+i), now)
+		if i < 4 && fanout {
+			t.Fatalf("unexpected P2P fan-out trigger at peer %d", i+1)
+		}
+		if i == 4 && !fanout {
+			t.Fatalf("expected P2P fan-out trigger on 5th distinct /16 peer subnet")
+		}
+	}
 }
 
 func TestPortHoppingSlidingWindow(t *testing.T) {

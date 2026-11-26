@@ -284,6 +284,79 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 		})
 	}
 
+	// 9. 150 Real-world router calibration benign flows (caught during live OpenWrt burn-in):
+	//    - Multi-tenant regional CDN (Alikunlun CNAME co-hosted IP)
+	//    - Mid-stream RFC 9000 QUIC 1-RTT Short Header packets on UDP 443
+	//    - Mobile HTTPS/HTTP2 JSON API multi-turn requests (C2=520B)
+	//    - Domestic PCDN / BitTorrent MSE high-port fan-out across >=5 distinct /16 peers
+	//    - Oversized UDP:443 packets starting with 0x38 (must not collide with OpenVPN)
+	cdnEdgeIP := net.ParseIP("42.56.93.23")
+	hub.RecordDNS("browserplat.vivo.com.cn.m.alikunlun.com", []net.IP{cdnEdgeIP}, 10*time.Minute)
+	pcdnClient := net.ParseIP("192.168.1.221")
+	pcdnPeers := []string{"36.134.29.77", "223.88.1.253", "36.212.15.181", "111.16.83.160", "182.207.232.24", "120.244.70.187"}
+	for _, pp := range pcdnPeers {
+		hub.RecordP2PFanout(pcdnClient, net.ParseIP(pp), 25000, time.Now())
+	}
+	for i := 0; i < 30; i++ {
+		// Multi-tenant Alikunlun CDN
+		corpus = append(corpus, corpusFlow{
+			name: "benign_regional_cdn", isProxy: false, proto: protocol.ProtoTCP,
+			srcIP: pcdnClient, dstIP: cdnEdgeIP, dstPort: 443,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, buildTLS13ClientHello("lf3-reading.fqnovelpic.com", []string{"h2"}, true)},
+				{pkganalyzer.DirServerToClient, makeTLSAppData(2400)},
+			},
+		})
+		// Mid-stream QUIC 1-RTT Short Header (0x40..0x7F) on UDP 443
+		q1, q2, q3 := make([]byte, 1220), make([]byte, 1220), make([]byte, 1220)
+		_, _ = rand.Read(q1)
+		_, _ = rand.Read(q2)
+		_, _ = rand.Read(q3)
+		q1[0] = (q1[0] & 0x3F) | 0x40
+		q2[0] = (q2[0] & 0x3F) | 0x40
+		q3[0] = (q3[0] & 0x3F) | 0x40
+		corpus = append(corpus, corpusFlow{
+			name: "benign_quic_1rtt_midstream", isProxy: false, proto: protocol.ProtoUDP,
+			srcIP: pcdnClient, dstIP: net.ParseIP("101.126.1.162"), dstPort: 443,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, q1},
+				{pkganalyzer.DirServerToClient, q2},
+				{pkganalyzer.DirClientToServer, q3},
+			},
+		})
+		// Normal HTTPS mobile JSON API (C2=520B exceeds inner TLS Finished window)
+		corpus = append(corpus, corpusFlow{
+			name: "benign_https_api_turns", isProxy: false, proto: protocol.ProtoTCP,
+			srcIP: pcdnClient, dstIP: net.ParseIP("20.112.52.29"), dstPort: 443,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, buildTLS13ClientHello("www.microsoft.com", []string{"h2"}, true)},
+				{pkganalyzer.DirServerToClient, makeTLSAppData(120)},
+				{pkganalyzer.DirClientToServer, append([]byte{20, 3, 3, 0, 1, 1}, makeTLSAppData(480)...)},
+				{pkganalyzer.DirServerToClient, makeTLSAppData(3200)},
+				{pkganalyzer.DirClientToServer, makeTLSAppData(520)},
+				{pkganalyzer.DirServerToClient, makeTLSAppData(1800)},
+			},
+		})
+		// Domestic PCDN / BitTorrent MSE fan-out
+		pcdnBuf := make([]byte, 256)
+		_, _ = rand.Read(pcdnBuf)
+		pcdnBuf[0] = 0xAA
+		corpus = append(corpus, corpusFlow{
+			name: "benign_pcdn_fanout", isProxy: false, proto: protocol.ProtoTCP,
+			srcIP: pcdnClient, dstIP: net.ParseIP(pcdnPeers[i%len(pcdnPeers)]), dstPort: uint16(20000 + i),
+			packets: []corpusPacket{{pkganalyzer.DirClientToServer, pcdnBuf}},
+		})
+		// Oversized UDP:443 packet starting with 0x38 (must not false-positive OpenVPN)
+		ovFakeC, ovFakeS := make([]byte, 1200), make([]byte, 1200)
+		ovFakeC[0] = 7 << 3
+		ovFakeS[0] = 8 << 3
+		corpus = append(corpus, corpusFlow{
+			name: "benign_udp443_0x38_collision", isProxy: false, proto: protocol.ProtoUDP,
+			srcIP: pcdnClient, dstIP: net.ParseIP("60.18.196.167"), dstPort: 443,
+			packets: []corpusPacket{{pkganalyzer.DirClientToServer, ovFakeC}, {pkganalyzer.DirServerToClient, ovFakeS}},
+		})
+	}
+
 	// ======================== PROXY CORPUS (250 flows) ========================
 
 	// 1. 40 VLESS + REALITY (spoofed SNI + bare-IP TLS 1.3 ServerHello echo)

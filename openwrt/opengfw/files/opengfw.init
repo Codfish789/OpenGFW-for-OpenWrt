@@ -194,6 +194,11 @@ emit_shield_rule() {
 		yaml_action=""
 	fi
 
+	local shield_log="true"
+	if [ "$yaml_action" = "allow" ]; then
+		shield_log="false"
+	fi
+
 	cat >> "$RULES_FILE" <<EOF
 - name: "shield-${id}"
   protocol: "${id}"
@@ -201,7 +206,7 @@ EOF
 	[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
 	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
 	cat >> "$RULES_FILE" <<EOF
-  log: true
+  log: ${shield_log}
   expr: '${expr_main}'
 EOF
 

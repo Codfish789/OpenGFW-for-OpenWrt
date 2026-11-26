@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dataplane
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"hash/fnv"
+	"net"
+	"strings"
+)
+
+const nftBlockTableName = "opengfw_block"
+
+// ParsedPacketMeta holds L3/L4 metadata extracted from a raw IPv4/IPv6 packet.
+type ParsedPacketMeta struct {
+	StreamID uint32
+	SrcIP    net.IP
+	DstIP    net.IP
+	SrcPort  uint16
+	DstPort  uint16
+	Proto    uint8
+}
+
+// ParseEthernetToIP strips the Ethernet header (including up to two 802.1Q / 802.1ad
+// VLAN tags) and returns an owned copy of the enclosed IPv4 or IPv6 packet.
+func ParseEthernetToIP(frame []byte) ([]byte, bool) {
+	if len(frame) < 14 {
+		return nil, false
+	}
+	ethType := binary.BigEndian.Uint16(frame[12:14])
+	off := 14
+	for tags := 0; tags < 2 && (ethType == 0x8100 || ethType == 0x88A8); tags++ {
+		if len(frame) < off+4 {
+			return nil, false
+		}
+		ethType = binary.BigEndian.Uint16(frame[off+2 : off+4])
+		off += 4
+	}
+
+	payload := frame[off:]
+	switch ethType {
+	case 0x0800: // IPv4
+		if len(payload) < 20 || (payload[0]>>4) != 4 {
+			return nil, false
+		}
+		totalLen := int(binary.BigEndian.Uint16(payload[2:4]))
+		if totalLen >= 20 && totalLen <= len(payload) {
+			payload = payload[:totalLen]
+		}
+	case 0x86DD: // IPv6
+		if len(payload) < 40 || (payload[0]>>4) != 6 {
+			return nil, false
+		}
+		pLen := int(binary.BigEndian.Uint16(payload[4:6]))
+		if 40+pLen <= len(payload) {
+			payload = payload[:40+pLen]
+		}
+	default:
+		return nil, false
+	}
+
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	return cp, true
+}
+
+// ComputeCanonicalStreamID computes a symmetric bidirectional stream hash so both
+// client->server and server->client packets pin to the exact same DPI worker.
+func ComputeCanonicalStreamID(ipPayload []byte) (ParsedPacketMeta, bool) {
+	if len(ipPayload) < 20 {
+		return ParsedPacketMeta{}, false
+	}
+	var (
+		srcIP, dstIP []byte
+		proto        uint8
+		l4Off        int
+	)
+	switch ipPayload[0] >> 4 {
+	case 4:
+		ihl := int(ipPayload[0]&0x0F) * 4
+		if ihl < 20 || len(ipPayload) < ihl {
+			return ParsedPacketMeta{}, false
+		}
+		proto = ipPayload[9]
+		srcIP = ipPayload[12:16]
+		dstIP = ipPayload[16:20]
+		l4Off = ihl
+	case 6:
+		if len(ipPayload) < 40 {
+			return ParsedPacketMeta{}, false
+		}
+		proto = ipPayload[6]
+		srcIP = ipPayload[8:24]
+		dstIP = ipPayload[24:40]
+		l4Off = 40
+	default:
+		return ParsedPacketMeta{}, false
+	}
+
+	var srcPort, dstPort uint16
+	if (proto == 6 || proto == 17) && len(ipPayload) >= l4Off+4 {
+		srcPort = binary.BigEndian.Uint16(ipPayload[l4Off : l4Off+2])
+		dstPort = binary.BigEndian.Uint16(ipPayload[l4Off+2 : l4Off+4])
+	}
+
+	aIP, bIP := srcIP, dstIP
+	aPort, bPort := srcPort, dstPort
+	cmp := bytes.Compare(aIP, bIP)
+	if cmp > 0 || (cmp == 0 && aPort > bPort) {
+		aIP, bIP = bIP, aIP
+		aPort, bPort = bPort, aPort
+	}
+
+	h := fnv.New32a()
+	_, _ = h.Write(aIP)
+	_, _ = h.Write(bIP)
+	var tail [5]byte
+	binary.BigEndian.PutUint16(tail[0:2], aPort)
+	binary.BigEndian.PutUint16(tail[2:4], bPort)
+	tail[4] = proto
+	_, _ = h.Write(tail[:])
+
+	sCopy := make(net.IP, len(srcIP))
+	copy(sCopy, srcIP)
+	dCopy := make(net.IP, len(dstIP))
+	copy(dCopy, dstIP)
+
+	return ParsedPacketMeta{
+		StreamID: h.Sum32(),
+		SrcIP:    sCopy,
+		DstIP:    dCopy,
+		SrcPort:  srcPort,
+		DstPort:  dstPort,
+		Proto:    proto,
+	}, true
+}
+
+// IsPrivateOrSpecialIP reports whether ip must never be inserted into a dynamic block set.
+func IsPrivateOrSpecialIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// Carrier-grade NAT 100.64.0.0/10
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildNFTBlockEnforcerScript generates a zero-kmod nftables table (using only stock
+// firewall4 modules: nf_tables, nft_hash, nft_reject) to enforce DPI block decisions
+// when running in AF_PACKET fallback mode on kernels without kmod-nft-queue.
+func BuildNFTBlockEnforcerScript(rst bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "table inet %s {\n", nftBlockTableName)
+	b.WriteString("  set blocked_v4 {\n    type ipv4_addr\n    flags timeout\n    timeout 10m\n  }\n")
+	b.WriteString("  set blocked_v6 {\n    type ipv6_addr\n    flags timeout\n    timeout 10m\n  }\n")
+	b.WriteString("  chain forward_block {\n")
+	b.WriteString("    type filter hook forward priority filter - 5; policy accept;\n")
+	if rst {
+		b.WriteString("    ip daddr @blocked_v4 meta l4proto tcp counter reject with tcp reset\n")
+		b.WriteString("    ip6 daddr @blocked_v6 meta l4proto tcp counter reject with tcp reset\n")
+	}
+	b.WriteString("    ip daddr @blocked_v4 counter drop\n")
+	b.WriteString("    ip6 daddr @blocked_v6 counter drop\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	return b.String()
+}

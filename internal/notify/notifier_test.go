@@ -84,7 +84,7 @@ func TestAsyncWebhookAndSyslogDispatcherWithCooldown(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
-	for webhookHits.Load() < 1 && time.Now().Before(deadline) {
+	for (webhookHits.Load() < 1 || d.Stats().Sent < 2) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if webhookHits.Load() != 1 {

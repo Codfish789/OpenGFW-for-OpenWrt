@@ -47,22 +47,24 @@ type NotifyConfig struct {
 	Timeout       time.Duration `yaml:"timeout" json:"timeout"`
 }
 
-// IOConfig controls Linux Netfilter NFQUEUE and firewall hook setup.
+// IOConfig controls Linux packet capture (NFQUEUE / AF_PACKET fallback) and firewall hook setup.
 type IOConfig struct {
-	QueueNum         uint16   `yaml:"queue_num" json:"queue_num"`
-	QueueSize        uint32   `yaml:"queue_size" json:"queue_size"`
-	ReadBuffer       int      `yaml:"read_buffer" json:"read_buffer"`
-	WriteBuffer      int      `yaml:"write_buffer" json:"write_buffer"`
-	HookMode         string   `yaml:"hook_mode" json:"hook_mode"` // "prerouting", "forward", "local"
-	FirewallBackend  string   `yaml:"firewall_backend" json:"firewall_backend"` // "auto", "nftables", "iptables"
-	EnableDNSSnoop   bool     `yaml:"enable_dns_snoop" json:"enable_dns_snoop"`
-	RST              bool     `yaml:"rst" json:"rst"`
-	AcceptMark       uint32   `yaml:"accept_mark" json:"accept_mark"`
-	DropMark         uint32   `yaml:"drop_mark" json:"drop_mark"`
-	MarkMask         uint32   `yaml:"mark_mask" json:"mark_mask"`
-	BypassInterfaces []string `yaml:"bypass_interfaces,omitempty" json:"bypass_interfaces,omitempty"`
-	BypassSubnets    []string `yaml:"bypass_subnets,omitempty" json:"bypass_subnets,omitempty"`
-	ManageFirewall   bool     `yaml:"manage_firewall" json:"manage_firewall"`
+	CaptureMode       string   `yaml:"capture_mode" json:"capture_mode"` // "auto", "nfqueue", "afpacket"
+	CaptureInterfaces []string `yaml:"capture_interfaces,omitempty" json:"capture_interfaces,omitempty"`
+	QueueNum          uint16   `yaml:"queue_num" json:"queue_num"`
+	QueueSize         uint32   `yaml:"queue_size" json:"queue_size"`
+	ReadBuffer        int      `yaml:"read_buffer" json:"read_buffer"`
+	WriteBuffer       int      `yaml:"write_buffer" json:"write_buffer"`
+	HookMode          string   `yaml:"hook_mode" json:"hook_mode"`               // "prerouting", "forward", "local"
+	FirewallBackend   string   `yaml:"firewall_backend" json:"firewall_backend"` // "auto", "nftables", "iptables"
+	EnableDNSSnoop    bool     `yaml:"enable_dns_snoop" json:"enable_dns_snoop"`
+	RST               bool     `yaml:"rst" json:"rst"`
+	AcceptMark        uint32   `yaml:"accept_mark" json:"accept_mark"`
+	DropMark          uint32   `yaml:"drop_mark" json:"drop_mark"`
+	MarkMask          uint32   `yaml:"mark_mask" json:"mark_mask"`
+	BypassInterfaces  []string `yaml:"bypass_interfaces,omitempty" json:"bypass_interfaces,omitempty"`
+	BypassSubnets     []string `yaml:"bypass_subnets,omitempty" json:"bypass_subnets,omitempty"`
+	ManageFirewall    bool     `yaml:"manage_firewall" json:"manage_firewall"`
 }
 
 // WorkersConfig tunes sharded worker pools and bounded memory limits.
@@ -127,6 +129,7 @@ func Default() *Config {
 		Mode:      protocol.ModeSmart,
 		RulesFile: "/etc/opengfw/rules.yaml",
 		IO: IOConfig{
+			CaptureMode:     "auto",
 			QueueNum:        100,
 			QueueSize:       512,
 			ReadBuffer:      2 * 1024 * 1024,
@@ -210,6 +213,20 @@ func (c *Config) Validate() error {
 	}
 	if !c.Mode.Valid() {
 		return fmt.Errorf("invalid mode %q (expected smart|audit|strict)", c.Mode)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.IO.CaptureMode)) {
+	case "", "auto":
+		c.IO.CaptureMode = "auto"
+	case "nfqueue", "afpacket":
+		c.IO.CaptureMode = strings.ToLower(strings.TrimSpace(c.IO.CaptureMode))
+	default:
+		return fmt.Errorf("invalid io.capture_mode %q (expected auto|nfqueue|afpacket)", c.IO.CaptureMode)
+	}
+	for _, iface := range c.IO.CaptureInterfaces {
+		iface = strings.TrimSpace(iface)
+		if iface != "" && !ValidInterfaceName(iface) {
+			return fmt.Errorf("invalid io.capture_interfaces entry %q", iface)
+		}
 	}
 	switch strings.ToLower(c.IO.HookMode) {
 	case "", "prerouting":

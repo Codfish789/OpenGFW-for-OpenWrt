@@ -59,9 +59,20 @@ type ipRecord struct {
 
 type verifyEntry struct {
 	ips       map[string]struct{}
-	prefixes  map[string]struct{} // /24 for IPv4, /48 for IPv6
+	prefixes  map[string]struct{} // /16 for IPv4 GeoDNS clusters, /48 for IPv6
+	isCDN     bool                // upstream CNAME resolves into a known multi-tenant CDN
 	failed    bool                // negative cache entry to prevent repeat DoS queries
 	expiresAt time.Time
+}
+
+type peerObs struct {
+	prefix string
+	ts     time.Time
+}
+
+type fanoutTracker struct {
+	obs       []peerObs
+	lastTouch time.Time
 }
 
 type portObservation struct {
@@ -105,6 +116,9 @@ type Hub struct {
 
 	splitMu    sync.Mutex
 	splitPairs map[string]splitPairObs
+
+	fanoutMu       sync.Mutex
+	fanoutTrackers map[string]*fanoutTracker
 
 	listMu      sync.RWMutex
 	ipLists     map[string]*IPSet
@@ -185,8 +199,9 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		ipIndex:       make(map[string]*ipRecord, 256),
 		verifyCache:   make(map[string]*verifyEntry, 128),
 		lookupCache:   make(map[string]*lookupEntry, 64),
-		hopTrackers:   make(map[string]*hopTracker, 128),
-		splitPairs:    make(map[string]splitPairObs, 64),
+		hopTrackers:    make(map[string]*hopTracker, 128),
+		splitPairs:     make(map[string]splitPairObs, 64),
+		fanoutTrackers: make(map[string]*fanoutTracker, 64),
 		ipLists:       make(map[string]*IPSet),
 		domainLists:   make(map[string]*DomainTrie),
 		accel:         newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
@@ -668,9 +683,13 @@ func (h *Hub) VerifySNIConsistency(sni string, dstIP net.IP) (pkgintel.SNIConsis
 		}
 	}
 
-	// Fast path 2: shared CDN pool (e.g., Cloudflare/Fastly anycast rotation).
+	// Fast path 2: shared CDN pool (static CIDRs OR dynamically learned multi-tenant CDN IP
+	// whose DNS records include a CDN CNAME suffix or >=2 unrelated base zones).
 	if h.IsKnownCDN(dstIP) {
 		return pkgintel.SNIConsistent, "known_shared_cdn"
+	}
+	if isSharedCDNSuffix(dom) {
+		return pkgintel.SNIConsistent, "cdn_domain_suffix"
 	}
 
 	// Fast path 3: destination IP WAS resolved locally, but for a DIFFERENT domain!
@@ -683,7 +702,7 @@ func (h *Hub) VerifySNIConsistency(sni string, dstIP net.IP) (pkgintel.SNIConsis
 		return pkgintel.SNIMismatch, "resolved_as_" + observed[0]
 	}
 
-	// No local DNS record for dstIP at all (bare-IP connection or bypassed DNS/DoH).
+	// No local DNS record for dstIP at all (bare-IP connection or bypassed DNS/DoH/HTTPDNS).
 	if h.cfg.EnableUpstreamVerify && h.resolver != nil {
 		matched, verified := h.lookupUpstreamVerified(dom, dstIP)
 		if verified {
@@ -741,9 +760,16 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 		h.storeVerifyEntry(dom, &verifyEntry{failed: true, expiresAt: now.Add(30 * time.Second)}, now)
 		return false, false
 	}
+	isCDN := isSharedCDNSuffix(dom)
+	if !isCDN {
+		if cname, cerr := h.resolver.LookupCNAME(ctx, dom); cerr == nil && isSharedCDNSuffix(normalizeDomain(cname)) {
+			isCDN = true
+		}
+	}
 	entry = &verifyEntry{
 		ips:       make(map[string]struct{}, len(addrs)),
 		prefixes:  make(map[string]struct{}, len(addrs)),
+		isCDN:     isCDN,
 		expiresAt: now.Add(5 * time.Minute),
 	}
 	for _, a := range addrs {
@@ -783,6 +809,9 @@ func (h *Hub) storeVerifyEntry(dom string, entry *verifyEntry, now time.Time) {
 }
 
 func matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
+	if entry.isCDN {
+		return true
+	}
 	if _, ok := entry.ips[dstIP.String()]; ok {
 		return true
 	}
@@ -796,8 +825,9 @@ func matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
 
 func coarsePrefix(ip net.IP) string {
 	if v4 := ip.To4(); v4 != nil {
-		masked := v4.Mask(net.CIDRMask(24, 32))
-		return masked.String() + "/24"
+		// /16 absorbs ISP/CDN GeoDNS PoP rotation across sibling edge nodes.
+		masked := v4.Mask(net.CIDRMask(16, 32))
+		return masked.String() + "/16"
 	}
 	if v6 := ip.To16(); v6 != nil {
 		masked := v6.Mask(net.CIDRMask(48, 128))
@@ -902,9 +932,110 @@ func (h *Hub) RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, no
 	return obs.sawGET && obs.sawPOST
 }
 
+// RecordP2PFanout detects high-port (>1024) P2P/PCDN/BitTorrent MSE fan-out bursts
+// where a single LAN client contacts >= 5 distinct /16 peer prefixes within 15 seconds.
+// Dedicated Shadowsocks/VMess proxy clients talk to 1-3 VPS IPs and never trip this guard.
+func (h *Hub) RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time) bool {
+	if srcIP == nil || dstIP == nil || dstPort <= 1024 || h.IsPrivateOrLocal(dstIP) {
+		return false
+	}
+	prefix := coarsePrefix(dstIP)
+	if prefix == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-15 * time.Second)
+	key := srcIP.String()
+
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+	if len(h.fanoutTrackers) >= 1024 {
+		for k, tr := range h.fanoutTrackers {
+			if tr.lastTouch.Before(cutoff) {
+				delete(h.fanoutTrackers, k)
+			}
+		}
+	}
+	tr, ok := h.fanoutTrackers[key]
+	if !ok {
+		tr = &fanoutTracker{obs: make([]peerObs, 0, 8)}
+		h.fanoutTrackers[key] = tr
+	}
+	tr.lastTouch = now
+	kept := tr.obs[:0]
+	found := false
+	for _, o := range tr.obs {
+		if o.ts.Before(cutoff) {
+			continue
+		}
+		if o.prefix == prefix {
+			o.ts = now
+			found = true
+		}
+		kept = append(kept, o)
+	}
+	if !found {
+		kept = append(kept, peerObs{prefix: prefix, ts: now})
+	}
+	if len(kept) > 64 {
+		kept = kept[len(kept)-64:]
+	}
+	tr.obs = kept
+	return len(tr.obs) >= 5
+}
+
+// Well-known global and regional multi-tenant CDN / cloud front-door CNAME suffixes.
+var sharedCDNSuffixes = []string{
+	".alikunlun.com", ".kunlunar.com", ".kunlunsl.com", ".kunlunca.com", ".kunlungr.com",
+	".alicdn.com", ".tbcdn.cn", ".aliyuncs.com", ".cdngslb.com", ".cdnhwc1.com", ".cdnhwc2.com",
+	".wscdns.com", ".wsglb0.com", ".lxdns.com", ".ourdvs.com", ".qcloudcdn.com", ".dnsv1.com",
+	".bytedns.net", ".bytedns1.com", ".bytefcdn.com", ".bytecdntp.com", ".bdydns.com", ".jomodns.com",
+	".akamaiedge.net", ".akadns.net", ".edgekey.net", ".edgesuite.net", ".cloudfront.net",
+	".fastly.net", ".cloudflare.net", ".msedge.net", ".trafficmanager.net", ".azureedge.net",
+	".azurefd.net", ".1e100.net", ".gvt1.com",
+}
+
+func isSharedCDNSuffix(dom string) bool {
+	if dom == "" {
+		return false
+	}
+	for _, suf := range sharedCDNSuffixes {
+		if strings.HasSuffix(dom, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Hub) IsKnownCDN(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
 	for _, n := range h.cdnNets {
 		if n.Contains(ip) {
+			return true
+		}
+	}
+	// Dynamic multi-tenant CDN learning from observed live DNS cache:
+	// an IP mapped to a known CDN CNAME suffix OR >= 2 unrelated registrable zones is a shared CDN node.
+	domains := h.LookupIPDomains(ip)
+	if len(domains) == 0 {
+		return false
+	}
+	firstZone := ""
+	for _, d := range domains {
+		if isSharedCDNSuffix(d) {
+			return true
+		}
+		z := baseZone(d)
+		if z == "" {
+			continue
+		}
+		if firstZone == "" {
+			firstZone = z
+		} else if z != firstZone {
 			return true
 		}
 	}

@@ -56,7 +56,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			data[0] != tlsanalyzer.RecordHandshake || data[1] != 0x03 || data[2] > 0x04 {
 			return nil, true
 		}
-		if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
+		if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)) {
 			return nil, true
 		}
 		if s.ctx.Intel != nil {
@@ -138,19 +138,21 @@ func evaluateTLSInTLSTurns(t [maxTurns]int) (detected bool, score int, reason st
 	c1, s1, c2, s2 := t[0], t[1], t[2], t[3]
 
 	// Inner TLS 1.2/1.3 handshake over Trojan typically produces:
-	// C1 in [240, 1100], S1 in [1500, 7500], C2 in [45, 950], S2 >= 120.
-	if c1 >= 240 && c1 <= 1100 && s1 >= 1500 && s1 <= 7500 && c2 >= 45 && c2 <= 950 && s2 >= 120 {
+	//   C1 (58B Trojan hdr + inner ClientHello): [240, 1000]
+	//   S1 (inner ServerHello + Certificate + Finished): [1600, 7200]
+	//   C2 (inner Client Finished / CCS — tightly bounded, unlike HTTP/2 API requests): [55, 240]
+	//   S2 (inner server response burst): >= 120
+	if c1 >= 240 && c1 <= 1000 && s1 >= 1600 && s1 <= 7200 && c2 >= 55 && c2 <= 240 && s2 >= 120 {
 		score = 75
 		reason = "tls_in_tls_handshake_turns"
-		// Tighter match for standard browser ClientHello + Trojan 58-byte header (~517+58..~700)
-		if c1 >= 300 && c1 <= 850 && s1 >= 2200 && s1 <= 6200 && c2 >= 50 && c2 <= 420 {
+		if c1 >= 300 && c1 <= 850 && s1 >= 2200 && s1 <= 6200 && c2 >= 60 && c2 <= 210 {
 			score = 90
 		}
 		return true, score, reason
 	}
 
-	// Secondary signature: outer Finished coalesced with inner ClientHello (slightly larger C1).
-	if c1 >= 180 && c1 <= 1500 && s1 >= 2400 && s1 <= 9200 && c2 >= 50 && c2 <= 650 && s2 >= 200 {
+	// Secondary signature: outer Finished coalesced with inner ClientHello.
+	if c1 >= 220 && c1 <= 1350 && s1 >= 2400 && s1 <= 8800 && c2 >= 55 && c2 <= 220 && s2 >= 200 {
 		return true, 70, "tls_in_tls_coalesced_turns"
 	}
 	return false, 0, "normal"

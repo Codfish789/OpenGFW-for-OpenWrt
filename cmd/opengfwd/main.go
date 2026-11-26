@@ -185,7 +185,7 @@ func cmdRun(args []string) error {
 	}
 	logger := newLogger(cfg.Audit)
 
-	pktIO, err := dataplane.NewNFQueueIO(cfg.IO, logger)
+	pktIO, err := dataplane.NewPacketIO(cfg.IO, logger)
 	if err != nil {
 		return fmt.Errorf("initialize dataplane: %w", err)
 	}

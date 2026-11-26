@@ -5,6 +5,7 @@ package fet
 import (
 	"bytes"
 	"math/bits"
+	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
@@ -131,10 +132,10 @@ func isKnownUDPProtocol(b []byte) bool {
 	if len(b) < 4 {
 		return true
 	}
-	// QUIC v1 / v2 Long Header (bit7=1, bit6=1)
+	// QUIC v1 / v2 / draft-29+ Long Header (bit7=1, bit6=1)
 	if (b[0]&0xC0) == 0xC0 && len(b) >= 5 {
 		v := uint32(b[1])<<24 | uint32(b[2])<<16 | uint32(b[3])<<8 | uint32(b[4])
-		if v == 0x00000001 || v == 0x6b3343cf || (v&0x0f0f0f0f) == 0x0a0a0a0a {
+		if v == 0x00000001 || v == 0x6b3343cf || (v&0xffffff00) == 0xff000000 || (v&0x0f0f0f0f) == 0x0a0a0a0a {
 			return true
 		}
 	}
@@ -228,10 +229,20 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	}
 
 	m := AnalyzeTCP(s.buf)
+	yes := m.IsFullyEncrypted
+	reason := ""
+	if yes && s.ctx.Intel != nil && s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()) {
+		// High-port encrypted TCP burst to >= 5 distinct /16 peer subnets in 15s is
+		// characteristic of domestic PCDN / BitTorrent MSE rather than a dedicated proxy VPS.
+		yes = false
+		reason = "p2p_pcdn_fanout"
+	}
 	return &protocol.PropUpdate{
 		Op: protocol.UpdateReplace,
 		Props: protocol.Props{
-			"yes":        m.IsFullyEncrypted,
+			"yes":        yes,
+			"suspect":    m.IsFullyEncrypted,
+			"reason":     reason,
 			"popcount":   m.PopCount,
 			"entropy":    m.ShannonEntropy,
 			"printable":  m.PrintableRatio,
@@ -267,14 +278,15 @@ func (a *UDPAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStrea
 }
 
 type udpStream struct {
-	ctx           pkganalyzer.Context
-	pkts          int
-	highEntHits   int
-	totalBytes    int
-	maxPktLen     int
-	bidirectional bool
-	sawClient     bool
-	sawServer     bool
+	ctx              pkganalyzer.Context
+	pkts             int
+	highEntHits      int
+	quicShortHdrHits int
+	totalBytes       int
+	maxPktLen        int
+	bidirectional    bool
+	sawClient        bool
+	sawServer        bool
 }
 
 func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
@@ -313,6 +325,16 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	s.totalBytes += len(payload)
 	if len(payload) > s.maxPktLen {
 		s.maxPktLen = len(payload)
+	}
+	// RFC 9000 QUIC 1-RTT Short Header invariant on UDP 443: bit7=0, bit6=1 (0x40..0x7F).
+	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 && (payload[0]&0xC0) == 0x40 {
+		s.quicShortHdrHits++
+		if s.pkts >= 3 && s.quicShortHdrHits == s.pkts {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "suspect": false, "known": true, "reason": "quic_1rtt_short_header"},
+			}, true
+		}
 	}
 	m := AnalyzeUDP(payload)
 	if m.IsFullyEncrypted {

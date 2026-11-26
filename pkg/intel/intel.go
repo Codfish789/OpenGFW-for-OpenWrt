@@ -112,6 +112,11 @@ type Hub interface {
 	// client to the same host within a short window to detect XHTTP/SplitHTTP tunnels.
 	RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, now time.Time) bool
 
+	// RecordP2PFanout tracks high-port (>1024) TCP peer fan-out per LAN client across
+	// distinct /16 destination subnets within 15s to distinguish P2P/PCDN/BitTorrent MSE
+	// bursts from dedicated single-server encrypted proxies.
+	RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time) bool
+
 	// GeoStats returns observability metadata for loaded GeoIP/GeoSite/offline lists.
 	GeoStats() GeoStats
 }

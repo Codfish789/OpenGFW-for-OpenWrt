@@ -21,6 +21,10 @@ func NewNFQueueIO(_ config.IOConfig, _ *slog.Logger) (*NFQueueIO, error) {
 	return nil, errors.New("NFQUEUE dataplane requires Linux (OpenWrt)")
 }
 
+func NewPacketIO(_ config.IOConfig, _ *slog.Logger) (PacketIO, error) {
+	return nil, errors.New("Linux packet capture requires Linux (OpenWrt)")
+}
+
 func (n *NFQueueIO) Register(_ context.Context, _ PacketCallback) error {
 	return errors.New("NFQUEUE dataplane requires Linux")
 }
