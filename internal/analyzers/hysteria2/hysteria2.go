@@ -82,10 +82,10 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 
 	// Path A: Try decrypting QUIC Initial packet to inspect embedded ClientHello SNI & ALPN.
 	if dir == pkganalyzer.DirClientToServer && !s.quicParsed {
-		_, _, _, cryptoData, off, err := quic.DecryptInitial(payload)
+		_, _, _, segs, err := quic.DecryptInitial(payload)
 		if err == nil {
-			if len(cryptoData) > 0 {
-				s.crypto.Insert(off, cryptoData)
+			for _, seg := range segs {
+				s.crypto.Insert(seg.Offset, seg.Data)
 			}
 			if ch, ok := s.crypto.TryClientHello(); ok {
 				s.quicParsed = true

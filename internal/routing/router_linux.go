@@ -4,8 +4,10 @@
 package routing
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,92 +59,162 @@ func sanitizeSetSuffix(name string) string {
 	return strings.ToLower(s)
 }
 
-func (b *linuxBackend) EnsureTarget(t protocol.WANTarget, looseRPFilter bool) error {
-	if looseRPFilter {
-		b.setLooseRPFilter(t.Interface)
+// resolveOpenWrtInterface maps OpenWrt logical interface names (e.g. "wan2") to
+// their active Linux L3 device (e.g. "eth1" / "pppoe-wan2") and gateway via ubus
+// when the interface is not already a direct /sys/class/net device.
+func resolveOpenWrtInterface(iface string) (l3Dev string, gw4 string, gw6 string) {
+	l3Dev = iface
+	if !config.ValidInterfaceName(iface) {
+		return iface, "", ""
 	}
-	if err := b.ensureIPRuleAndTable(t); err != nil {
+	if _, err := os.Stat(filepath.Join("/sys/class/net", iface)); err == nil {
+		return iface, "", ""
+	}
+	out, err := exec.Command("ubus", "call", "network.interface."+iface, "status").Output()
+	if err != nil {
+		return iface, "", ""
+	}
+	var st struct {
+		L3Device string `json:"l3_device"`
+		Device   string `json:"device"`
+		Route    []struct {
+			Target  string `json:"target"`
+			Mask    int    `json:"mask"`
+			Nexthop string `json:"nexthop"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(out, &st); err != nil {
+		return iface, "", ""
+	}
+	if st.L3Device != "" && config.ValidInterfaceName(st.L3Device) {
+		l3Dev = st.L3Device
+	} else if st.Device != "" && config.ValidInterfaceName(st.Device) {
+		l3Dev = st.Device
+	}
+	for _, r := range st.Route {
+		if r.Mask != 0 || r.Nexthop == "" {
+			continue
+		}
+		if r.Target == "0.0.0.0" && gw4 == "" && net.ParseIP(r.Nexthop) != nil {
+			gw4 = r.Nexthop
+		} else if r.Target == "::" && gw6 == "" && net.ParseIP(r.Nexthop) != nil {
+			gw6 = r.Nexthop
+		}
+	}
+	return l3Dev, gw4, gw6
+}
+
+func (b *linuxBackend) EnsureTarget(t protocol.WANTarget, looseRPFilter bool) error {
+	if !config.ValidInterfaceName(t.Interface) {
+		return fmt.Errorf("unsafe interface name %q", t.Interface)
+	}
+	dev, ubusGW4, ubusGW6 := resolveOpenWrtInterface(t.Interface)
+	if !config.ValidInterfaceName(dev) {
+		return fmt.Errorf("unsafe resolved device name %q", dev)
+	}
+	if looseRPFilter {
+		b.setLooseRPFilter(dev)
+	}
+	if err := b.ensureIPRuleAndTable(t, dev, ubusGW4, ubusGW6); err != nil {
 		return err
 	}
 	if b.useNFT {
-		return b.ensureNftTarget(t)
+		return b.ensureNftSets(t)
 	}
 	return b.ensureIPSetTarget(t)
 }
 
-func (b *linuxBackend) setLooseRPFilter(iface string) {
-	// Multi-WAN policy routing requires loose reverse path filtering (2) so
-	// replies arriving on the alternate WAN interface are accepted by the kernel.
-	for _, p := range []string{
-		"/proc/sys/net/ipv4/conf/all/rp_filter",
-		filepath.Join("/proc/sys/net/ipv4/conf", iface, "rp_filter"),
-	} {
+func (b *linuxBackend) setLooseRPFilter(dev string) {
+	if !config.ValidInterfaceName(dev) {
+		return
+	}
+	const base = "/proc/sys/net/ipv4/conf"
+	devPath := filepath.Clean(filepath.Join(base, dev, "rp_filter"))
+	if !strings.HasPrefix(devPath, base+"/") {
+		return
+	}
+	for _, p := range []string{filepath.Join(base, "all", "rp_filter"), devPath} {
 		_ = os.WriteFile(p, []byte("2\n"), 0o644)
 	}
 }
 
-func (b *linuxBackend) ensureIPRuleAndTable(t protocol.WANTarget) error {
+func (b *linuxBackend) ensureIPRuleAndTable(t protocol.WANTarget, dev, ubusGW4, ubusGW6 string) error {
 	fwmarkExpr := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
 	tableStr := strconv.Itoa(t.TableID)
 	prioStr := strconv.Itoa(1000 + t.TableID)
 
-	// IPv4 policy rule (idempotent delete-then-add)
 	_ = runCmd("ip", "-4", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
 	if err := runCmd("ip", "-4", "rule", "add", "fwmark", fwmarkExpr, "lookup", tableStr, "priority", prioStr); err != nil {
 		return fmt.Errorf("ip -4 rule add: %w", err)
 	}
 
-	// Populate IPv4 default route in target table
 	gw4 := strings.TrimSpace(t.Gateway)
 	if gw4 == "" {
-		gw4 = detectInterfaceGateway(t.Interface, false)
+		gw4 = ubusGW4
+	}
+	if gw4 == "" {
+		gw4 = detectInterfaceGateway(dev, false)
 	}
 	if gw4 != "" {
-		if err := runCmd("ip", "-4", "route", "replace", "default", "via", gw4, "dev", t.Interface, "table", tableStr); err != nil {
+		if err := runCmd("ip", "-4", "route", "replace", "default", "via", gw4, "dev", dev, "table", tableStr); err != nil {
 			b.logger.Warn("failed to set IPv4 gateway route; falling back to dev-only route",
-				slog.String("target", t.Name), slog.String("gw", gw4), slog.Any("err", err))
-			_ = runCmd("ip", "-4", "route", "replace", "default", "dev", t.Interface, "table", tableStr)
+				slog.String("target", t.Name), slog.String("dev", dev), slog.String("gw", gw4), slog.Any("err", err))
+			_ = runCmd("ip", "-4", "route", "replace", "default", "dev", dev, "table", tableStr)
 		}
 	} else {
-		// Point-to-point / WireGuard / PPPoE / tunnel interfaces work with dev-only default route
-		_ = runCmd("ip", "-4", "route", "replace", "default", "dev", t.Interface, "table", tableStr)
+		_ = runCmd("ip", "-4", "route", "replace", "default", "dev", dev, "table", tableStr)
 	}
 
-	// IPv6 policy rule (best-effort; routers without IPv6 won't fail startup)
 	_ = runCmd("ip", "-6", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
 	if err := runCmd("ip", "-6", "rule", "add", "fwmark", fwmarkExpr, "lookup", tableStr, "priority", prioStr); err == nil {
 		gw6 := strings.TrimSpace(t.Gateway6)
 		if gw6 == "" {
-			gw6 = detectInterfaceGateway(t.Interface, true)
+			gw6 = ubusGW6
+		}
+		if gw6 == "" {
+			gw6 = detectInterfaceGateway(dev, true)
 		}
 		if gw6 != "" {
-			_ = runCmd("ip", "-6", "route", "replace", "default", "via", gw6, "dev", t.Interface, "table", tableStr)
+			_ = runCmd("ip", "-6", "route", "replace", "default", "via", gw6, "dev", dev, "table", tableStr)
 		} else {
-			_ = runCmd("ip", "-6", "route", "replace", "default", "dev", t.Interface, "table", tableStr)
+			_ = runCmd("ip", "-6", "route", "replace", "default", "dev", dev, "table", tableStr)
 		}
 	}
 	return nil
 }
 
-func detectInterfaceGateway(iface string, ipv6 bool) string {
+func detectInterfaceGateway(dev string, ipv6 bool) string {
 	family := "-4"
 	if ipv6 {
 		family = "-6"
 	}
-	out, err := exec.Command("ip", family, "route", "show", "default", "dev", iface).Output()
+	out, err := exec.Command("ip", family, "route", "show", "default", "dev", dev).Output()
 	if err != nil {
 		return ""
 	}
 	fields := strings.Fields(string(out))
 	for i := 0; i < len(fields)-1; i++ {
-		if fields[i] == "via" {
+		if fields[i] == "via" && net.ParseIP(fields[i+1]) != nil {
 			return fields[i+1]
 		}
 	}
 	return ""
 }
 
-func (b *linuxBackend) ensureNftTarget(t protocol.WANTarget) error {
+func nftSetTypes(gran protocol.RouteGranularity) (type4, type6, expr4, expr6 string) {
+	switch gran {
+	case protocol.GranularityDstEndpoint:
+		return "ipv4_addr . inet_service", "ipv6_addr . inet_service",
+			"ip daddr . th dport", "ip6 daddr . th dport"
+	case protocol.GranularitySrcDstIP:
+		return "ipv4_addr . ipv4_addr", "ipv6_addr . ipv6_addr",
+			"ip saddr . ip daddr", "ip6 saddr . ip6 daddr"
+	default:
+		return "ipv4_addr", "ipv6_addr", "ip daddr", "ip6 daddr"
+	}
+}
+
+func (b *linuxBackend) ensureNftSets(t protocol.WANTarget) error {
 	sfx := sanitizeSetSuffix(t.Name)
 	set4 := "pbr4_" + sfx
 	set6 := "pbr6_" + sfx
@@ -150,56 +222,128 @@ func (b *linuxBackend) ensureNftTarget(t protocol.WANTarget) error {
 	if ttlSec <= 0 {
 		ttlSec = 1800
 	}
-
+	type4, type6, _, _ := nftSetTypes(t.Granularity)
+	// Creates table, sets, and chain idempotently without flushing existing dynamic set entries!
 	script := fmt.Sprintf(`
 table inet %s {
   set %s {
-    type ipv4_addr
+    type %s
     flags timeout
     timeout %ds
   }
   set %s {
-    type ipv6_addr
+    type %s
     flags timeout
     timeout %ds
   }
   chain prerouting {
     type filter hook prerouting priority mangle - 10; policy accept;
-    ip daddr @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter
-    ip6 daddr @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter
   }
 }
-`, pbrNftTable,
-		set4, ttlSec,
-		set6, ttlSec,
-		set4, ^t.Mask, t.Mark, ^t.Mask, t.Mark,
-		set6, ^t.Mask, t.Mark, ^t.Mask, t.Mark,
-	)
+`, pbrNftTable, set4, type4, ttlSec, set6, type6, ttlSec)
 	return runCmdStdin(script, "nft", "-f", "-")
+}
+
+// SyncTargetChain atomically flushes and rebuilds the PBR prerouting ruleset
+// from all active targets (eliminating duplicate rules on hotplug/reload while
+// preserving active dynamic set elements!).
+func (b *linuxBackend) SyncTargetChain(targets []protocol.WANTarget) error {
+	if !b.useNFT || len(targets) == 0 {
+		return nil
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "flush chain inet %s prerouting\n", pbrNftTable)
+	fmt.Fprintf(&sb, "table inet %s {\n  chain prerouting {\n", pbrNftTable)
+	for _, t := range targets {
+		sfx := sanitizeSetSuffix(t.Name)
+		set4 := "pbr4_" + sfx
+		set6 := "pbr6_" + sfx
+		_, _, expr4, expr6 := nftSetTypes(t.Granularity)
+		fmt.Fprintf(&sb, "    %s @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter\n",
+			expr4, set4, ^t.Mask, t.Mark, ^t.Mask, t.Mark)
+		fmt.Fprintf(&sb, "    %s @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter\n",
+			expr6, set6, ^t.Mask, t.Mark, ^t.Mask, t.Mark)
+	}
+	sb.WriteString("  }\n}\n")
+	return runCmdStdin(sb.String(), "nft", "-f", "-")
 }
 
 func (b *linuxBackend) ensureIPSetTarget(t protocol.WANTarget) error {
 	sfx := sanitizeSetSuffix(t.Name)
 	set4 := "ogfw_pbr4_" + sfx
 	ttlSec := strconv.Itoa(int(t.TTL.Seconds()))
-	_ = runCmd("ipset", "create", set4, "hash:ip", "family", "inet", "timeout", ttlSec, "-exist")
+	setType := "hash:ip"
+	matchDir := "dst"
+	switch t.Granularity {
+	case protocol.GranularityDstEndpoint:
+		setType = "hash:ip,port"
+		matchDir = "dst,dst"
+	case protocol.GranularitySrcDstIP:
+		setType = "hash:ip,ip"
+		matchDir = "src,dst"
+	}
+	_ = runCmd("ipset", "create", set4, setType, "family", "inet", "timeout", ttlSec, "-exist")
 	markSpec := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
-	// Ensure mangle PREROUTING mark rule exists (idempotent check)
-	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set4, "dst", "-j", "MARK", "--set-xmark", markSpec) != nil {
-		if err := runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-m", "set", "--match-set", set4, "dst", "-j", "MARK", "--set-xmark", markSpec); err != nil {
+	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec) != nil {
+		if err := runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec); err != nil {
 			return err
 		}
 	}
-	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set4, "dst", "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask)) != nil {
-		_ = runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-m", "set", "--match-set", set4, "dst", "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask))
+	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask)) != nil {
+		_ = runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask))
 	}
 	return nil
 }
 
-func (b *linuxBackend) AddDynamicEntry(t protocol.WANTarget, key string, isIPv6 bool, ttl time.Duration) error {
-	ipOnly := extractIPFromKey(key)
-	if ipOnly == "" {
-		return fmt.Errorf("invalid route key %q", key)
+func formatValidatedElement(gran protocol.RouteGranularity, key string, forNFT bool) (elem string, isIPv6 bool, err error) {
+	switch gran {
+	case protocol.GranularityDstEndpoint:
+		host, portStr, splitErr := net.SplitHostPort(key)
+		if splitErr != nil {
+			return "", false, fmt.Errorf("invalid dst_endpoint key %q: %w", key, splitErr)
+		}
+		ip := net.ParseIP(host)
+		port, pErr := strconv.Atoi(portStr)
+		if ip == nil || pErr != nil || port < 1 || port > 65535 {
+			return "", false, fmt.Errorf("invalid dst_endpoint key %q", key)
+		}
+		isIPv6 = ip.To4() == nil
+		if forNFT {
+			return fmt.Sprintf("%s . %d", ip.String(), port), isIPv6, nil
+		}
+		return fmt.Sprintf("%s,%d", ip.String(), port), isIPv6, nil
+
+	case protocol.GranularitySrcDstIP:
+		srcStr, dstStr, ok := strings.Cut(key, ",")
+		if !ok {
+			return "", false, fmt.Errorf("invalid src_dst_ip key %q", key)
+		}
+		srcIP, dstIP := net.ParseIP(strings.TrimSpace(srcStr)), net.ParseIP(strings.TrimSpace(dstStr))
+		if srcIP == nil || dstIP == nil {
+			return "", false, fmt.Errorf("invalid IP in src_dst_ip key %q", key)
+		}
+		isIPv6 = dstIP.To4() == nil
+		if (srcIP.To4() == nil) != isIPv6 {
+			return "", false, fmt.Errorf("mismatched IP families in src_dst_ip key %q", key)
+		}
+		if forNFT {
+			return fmt.Sprintf("%s . %s", srcIP.String(), dstIP.String()), isIPv6, nil
+		}
+		return fmt.Sprintf("%s,%s", srcIP.String(), dstIP.String()), isIPv6, nil
+
+	default:
+		ip := net.ParseIP(strings.TrimSpace(key))
+		if ip == nil {
+			return "", false, fmt.Errorf("invalid IP key %q", key)
+		}
+		return ip.String(), ip.To4() == nil, nil
+	}
+}
+
+func (b *linuxBackend) AddDynamicEntry(t protocol.WANTarget, key string, _ bool, ttl time.Duration) error {
+	elem, isIPv6, err := formatValidatedElement(t.Granularity, key, b.useNFT)
+	if err != nil {
+		return err
 	}
 	ttlSec := int(ttl.Seconds())
 	if ttlSec <= 0 {
@@ -211,28 +355,31 @@ func (b *linuxBackend) AddDynamicEntry(t protocol.WANTarget, key string, isIPv6 
 		if isIPv6 {
 			setName = "pbr6_" + sfx
 		}
-		elem := fmt.Sprintf("{ %s timeout %ds }", ipOnly, ttlSec)
-		return runCmd("nft", "add", "element", "inet", pbrNftTable, setName, elem)
+		return runCmd("nft", "add", "element", "inet", pbrNftTable, setName, fmt.Sprintf("{ %s timeout %ds }", elem, ttlSec))
 	}
 	if isIPv6 {
-		return nil // ipset v4 path
+		return nil
 	}
-	set4 := "ogfw_pbr4_" + sfx
-	return runCmd("ipset", "add", set4, ipOnly, "timeout", strconv.Itoa(ttlSec), "-exist")
+	return runCmd("ipset", "add", "ogfw_pbr4_"+sfx, elem, "timeout", strconv.Itoa(ttlSec), "-exist")
 }
 
-func (b *linuxBackend) RemoveDynamicEntry(t protocol.WANTarget, key string, isIPv6 bool) error {
-	ipOnly := extractIPFromKey(key)
+func (b *linuxBackend) RemoveDynamicEntry(t protocol.WANTarget, key string, _ bool) error {
+	elem, isIPv6, err := formatValidatedElement(t.Granularity, key, b.useNFT)
+	if err != nil {
+		return err
+	}
 	sfx := sanitizeSetSuffix(t.Name)
 	if b.useNFT {
 		setName := "pbr4_" + sfx
 		if isIPv6 {
 			setName = "pbr6_" + sfx
 		}
-		return runCmd("nft", "delete", "element", "inet", pbrNftTable, setName, fmt.Sprintf("{ %s }", ipOnly))
+		return runCmd("nft", "delete", "element", "inet", pbrNftTable, setName, fmt.Sprintf("{ %s }", elem))
 	}
-	set4 := "ogfw_pbr4_" + sfx
-	return runCmd("ipset", "del", set4, ipOnly, "-exist")
+	if isIPv6 {
+		return nil
+	}
+	return runCmd("ipset", "del", "ogfw_pbr4_"+sfx, elem, "-exist")
 }
 
 func (b *linuxBackend) Cleanup(targets []protocol.WANTarget) error {
@@ -248,27 +395,18 @@ func (b *linuxBackend) Cleanup(targets []protocol.WANTarget) error {
 			sfx := sanitizeSetSuffix(t.Name)
 			set4 := "ogfw_pbr4_" + sfx
 			markSpec := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
-			_ = runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-m", "set", "--match-set", set4, "dst", "-j", "MARK", "--set-xmark", markSpec)
+			matchDir := "dst"
+			if t.Granularity == protocol.GranularityDstEndpoint {
+				matchDir = "dst,dst"
+			} else if t.Granularity == protocol.GranularitySrcDstIP {
+				matchDir = "src,dst"
+			}
+			_ = runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec)
+			_ = runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask))
 			_ = runCmd("ipset", "destroy", set4)
 		}
 	}
 	return nil
-}
-
-func extractIPFromKey(key string) string {
-	// Handles "ip", "[ipv6]:port", "ip:port", and "src,dst".
-	if idx := strings.LastIndex(key, ","); idx >= 0 {
-		key = key[idx+1:]
-	}
-	if strings.HasPrefix(key, "[") {
-		if end := strings.Index(key, "]"); end > 1 {
-			return key[1:end]
-		}
-	}
-	if strings.Count(key, ":") == 1 {
-		return key[:strings.Index(key, ":")]
-	}
-	return key
 }
 
 func runCmd(name string, args ...string) error {

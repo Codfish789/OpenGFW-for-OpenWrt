@@ -249,6 +249,7 @@ func (e *ExprEngine) SetMode(mode protocol.Mode) error {
 func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) pkgpolicy.Decision {
 	mode := e.Mode()
 	env := buildEvalEnv(meta, bag)
+	var logMatches []pkgpolicy.LogMatch
 
 	for _, r := range e.rules {
 		if r.strictOnly && mode != protocol.ModeStrict {
@@ -272,10 +273,18 @@ func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) 
 				Detail:           summarizeDetail(r.protocolTag, bag),
 				Log:              r.log,
 				Modifier:         r.modifier,
+				LogMatches:       logMatches,
 			}
 		}
+		if r.log {
+			logMatches = append(logMatches, pkgpolicy.LogMatch{
+				RuleName:         r.name,
+				DetectedProtocol: r.protocolTag,
+				Detail:           summarizeDetail(r.protocolTag, bag),
+			})
+		}
 	}
-	return pkgpolicy.Decision{Action: protocol.ActionMaybe}
+	return pkgpolicy.Decision{Action: protocol.ActionMaybe, LogMatches: logMatches}
 }
 
 func buildEvalEnv(meta protocol.FlowMeta, bag protocol.PropertyBag) map[string]any {

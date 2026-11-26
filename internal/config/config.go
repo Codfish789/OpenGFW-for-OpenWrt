@@ -7,12 +7,21 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	"gopkg.in/yaml.v3"
 )
+
+var validIfaceRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
+
+// ValidInterfaceName reports whether name is a safe Linux/OpenWrt network interface identifier
+// (prevents path traversal into /proc/sys/net and nftables/command injection).
+func ValidInterfaceName(name string) bool {
+	return validIfaceRe.MatchString(name) && !strings.Contains(name, "..")
+}
 
 // Config is the root runtime configuration for opengfwd.
 type Config struct {
@@ -202,6 +211,12 @@ func (c *Config) Validate() error {
 	if c.IO.AcceptMark == 0 || c.IO.DropMark == 0 || c.IO.AcceptMark == c.IO.DropMark {
 		return errors.New("io.accept_mark and io.drop_mark must be distinct non-zero values")
 	}
+	for _, iface := range c.IO.BypassInterfaces {
+		iface = strings.TrimSpace(iface)
+		if iface != "" && !ValidInterfaceName(iface) {
+			return fmt.Errorf("invalid io.bypass_interfaces entry %q", iface)
+		}
+	}
 	for _, cidr := range c.IO.BypassSubnets {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
 			return fmt.Errorf("invalid io.bypass_subnets entry %q: %w", cidr, err)
@@ -245,8 +260,12 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate routing target name %q", t.Name)
 		}
 		seenNames[t.Name] = struct{}{}
-		if strings.TrimSpace(t.Interface) == "" {
-			return fmt.Errorf("routing target %q: interface must not be empty", t.Name)
+		t.Interface = strings.TrimSpace(t.Interface)
+		if !ValidInterfaceName(t.Interface) {
+			return fmt.Errorf("routing target %q: invalid interface name %q", t.Name, t.Interface)
+		}
+		if (t.Mark & ^c.Routing.MarkMask) != 0 {
+			return fmt.Errorf("routing target %q: mark 0x%x lies outside routing.mark_mask 0x%x", t.Name, t.Mark, c.Routing.MarkMask)
 		}
 		if t.TableID <= 0 || t.TableID > 252 {
 			return fmt.Errorf("routing target %q: table_id %d must be in range 1..252", t.Name, t.TableID)

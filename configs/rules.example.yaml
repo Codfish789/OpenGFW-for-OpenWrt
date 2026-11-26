@@ -17,7 +17,9 @@
   protocol: system
   action: allow
   log: false
-  expr: is_private(ip.dst)
+  # Keep port 53 exempt so local dnsmasq responses are always snooped for DNS-SNI-IP intel
+  # and DNS sinkhole rules are never shadowed.
+  expr: is_private(ip.dst) && port.src != 53 && port.dst != 53
 
 # ---------------------------------------------------------------------------
 # 2. VLESS + REALITY Enhanced Detection (DNS-SNI-IP Correlation + TLS 1.3)

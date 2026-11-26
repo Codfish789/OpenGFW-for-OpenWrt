@@ -33,3 +33,31 @@ func TestConfigRejectsMarkCollision(t *testing.T) {
 		t.Fatalf("expected validation failure on mark collision")
 	}
 }
+
+func TestConfigRejectsPathTraversalAndOutOfMaskMark(t *testing.T) {
+	cfg := Default()
+	cfg.Routing.Targets = []protocol.WANTarget{
+		{
+			Name:      "evil_wan",
+			Interface: "../../etc/passwd",
+			TableID:   201,
+			Mark:      0x00030000,
+		},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected validation failure on path-traversal interface name")
+	}
+
+	cfg2 := Default()
+	cfg2.Routing.Targets = []protocol.WANTarget{
+		{
+			Name:      "bad_mask",
+			Interface: "eth1",
+			TableID:   201,
+			Mark:      0x00000005, // Outside default 0x00FF0000 mask!
+		},
+	}
+	if err := cfg2.Validate(); err == nil {
+		t.Fatalf("expected validation failure on mark outside routing.mark_mask")
+	}
+}

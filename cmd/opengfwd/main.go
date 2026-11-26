@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
@@ -314,7 +315,12 @@ func cmdCtl(args []string) error {
 	case "status":
 		endpoint = "/api/v1/status"
 	case "audit":
-		endpoint = fmt.Sprintf("/api/v1/audit?limit=%d&protocol=%s&action=%s&q=%s", *limit, *protoF, *actionF, *queryF)
+		q := url.Values{}
+		q.Set("limit", fmt.Sprintf("%d", *limit))
+		q.Set("protocol", *protoF)
+		q.Set("action", *actionF)
+		q.Set("q", *queryF)
+		endpoint = "/api/v1/audit?" + q.Encode()
 	case "clear-audit":
 		method = http.MethodPost
 		endpoint = "/api/v1/audit/clear"

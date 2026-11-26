@@ -87,14 +87,15 @@ type tcpAnalyzerEntry struct {
 }
 
 type tcpStream struct {
-	worker   *worker
-	policy   pkgpolicy.Engine
-	meta     protocol.FlowMeta
-	bag      protocol.PropertyBag
-	active   []*tcpAnalyzerEntry
-	virgin   bool
-	finalized bool
-	finalDec protocol.VerdictDecision
+	worker     *worker
+	policy     pkgpolicy.Engine
+	meta       protocol.FlowMeta
+	bag        protocol.PropertyBag
+	active     []*tcpAnalyzerEntry
+	loggedRule map[string]struct{}
+	virgin     bool
+	finalized  bool
+	finalDec   protocol.VerdictDecision
 }
 
 func (s *tcpStream) Accept(_ *layers.TCP, _ gopacket.CaptureInfo, _ reassembly.TCPFlowDirection, _ reassembly.Sequence, _ *bool, ac reassembly.AssemblerContext) bool {
@@ -134,6 +135,12 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 	if updated || s.virgin {
 		s.virgin = false
 		res := s.policy.Evaluate(s.meta, s.bag)
+		if len(res.LogMatches) > 0 {
+			if s.loggedRule == nil {
+				s.loggedRule = make(map[string]struct{}, len(res.LogMatches))
+			}
+			s.worker.recordLogMatches(s.meta, res.LogMatches, s.loggedRule, s.policy.Mode())
+		}
 		if res.Action != protocol.ActionMaybe && res.Action != protocol.ActionModify {
 			vd, final := s.worker.resolveDisposition(s.meta, res, s.policy.Mode())
 			ctx.decision = vd

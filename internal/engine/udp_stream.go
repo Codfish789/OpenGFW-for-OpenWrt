@@ -22,16 +22,17 @@ type udpAnalyzerEntry struct {
 }
 
 type udpStream struct {
-	worker    *worker
-	policy    pkgpolicy.Engine
-	meta      protocol.FlowMeta
-	ipFlow    gopacket.Flow
-	udpFlow   gopacket.Flow
-	bag       protocol.PropertyBag
-	active    []*udpAnalyzerEntry
-	virgin    bool
-	finalized bool
-	finalDec  protocol.VerdictDecision
+	worker     *worker
+	policy     pkgpolicy.Engine
+	meta       protocol.FlowMeta
+	ipFlow     gopacket.Flow
+	udpFlow    gopacket.Flow
+	bag        protocol.PropertyBag
+	active     []*udpAnalyzerEntry
+	loggedRule map[string]struct{}
+	virgin     bool
+	finalized  bool
+	finalDec   protocol.VerdictDecision
 }
 
 type udpLRUEntry struct {
@@ -182,6 +183,12 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.Ver
 	if updated || s.virgin {
 		s.virgin = false
 		res := s.policy.Evaluate(s.meta, s.bag)
+		if len(res.LogMatches) > 0 {
+			if s.loggedRule == nil {
+				s.loggedRule = make(map[string]struct{}, len(res.LogMatches))
+			}
+			s.worker.recordLogMatches(s.meta, res.LogMatches, s.loggedRule, s.policy.Mode())
+		}
 		if res.Action == protocol.ActionModify {
 			if res.Modifier != nil {
 				rewritten, err := res.Modifier.Rewrite(payload)

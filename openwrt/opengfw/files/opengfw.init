@@ -15,6 +15,11 @@ bool_yaml() {
 	[ "$1" = "1" ] && echo "true" || echo "false"
 }
 
+# Strip quotes, backslashes, and control characters to prevent YAML / expr injection from UCI values.
+sanitize_val() {
+	printf '%s' "$1" | tr -d "\"'\\\\\r\n\t;"
+}
+
 append_target_yaml() {
 	local cfg="$1"
 	local enabled name iface gw table_id mark ttl reset_tcp gran
@@ -30,6 +35,11 @@ append_target_yaml() {
 	config_get_bool reset_tcp "$cfg" reset_tcp 1
 	config_get gran "$cfg" granularity "dst_ip"
 
+	name="$(sanitize_val "$name")"
+	iface="$(sanitize_val "$iface")"
+	gw="$(sanitize_val "$gw")"
+	ttl="$(sanitize_val "$ttl")"
+	gran="$(sanitize_val "$gran")"
 	[ -n "$iface" ] || return 0
 	cat >> "$CFG_FILE" <<EOF
     - name: "${name}"
@@ -51,6 +61,9 @@ append_device_rule() {
 	config_get src "$cfg" src ""
 	config_get action "$cfg" action "allow"
 	config_get target "$cfg" route_target ""
+	src="$(sanitize_val "$src")"
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
 	[ -n "$src" ] || return 0
 
 	local expr_str="ip.src == \"${src}\""
@@ -79,6 +92,10 @@ append_domain_rule() {
 	config_get action "$cfg" action "block"
 	config_get target "$cfg" route_target ""
 	config_get sinkhole "$cfg" sinkhole_ip "0.0.0.0"
+	pattern="$(sanitize_val "$pattern")"
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
+	sinkhole="$(sanitize_val "$sinkhole")"
 	[ -n "$pattern" ] || return 0
 
 	if [ "$action" = "dns_sinkhole" ]; then
@@ -236,7 +253,7 @@ EOF
   protocol: system
   action: allow
   log: false
-  expr: 'is_private(ip.dst)'
+  expr: 'is_private(ip.dst) && port.src != 53 && port.dst != 53'
 EOF
 
 	config_foreach append_device_rule device_policy

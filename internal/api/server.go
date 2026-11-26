@@ -187,6 +187,13 @@ func (s *Server) handleAuditClear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
 }
 
+func decodeBoundedJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
 func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
@@ -195,7 +202,7 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Mode protocol.Mode `json:"mode"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -266,7 +273,7 @@ func (s *Server) handleRoutingAdd(w http.ResponseWriter, r *http.Request) {
 		DstIP  string `json:"dst_ip"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -300,8 +307,13 @@ func (s *Server) handleRoutingRemove(w http.ResponseWriter, r *http.Request) {
 		Target string `json:"target"`
 		Key    string `json:"key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Key = strings.TrimSpace(req.Key)
+	if !isValidRouteKey(req.Key) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid route key"})
 		return
 	}
 	if s.ctrl.Router == nil {
@@ -313,6 +325,26 @@ func (s *Server) handleRoutingRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+func isValidRouteKey(k string) bool {
+	if k == "" || len(k) > 128 {
+		return false
+	}
+	if net.ParseIP(k) != nil {
+		return true
+	}
+	if h, p, err := net.SplitHostPort(k); err == nil {
+		if net.ParseIP(h) != nil {
+			if n, err := strconv.Atoi(p); err == nil && n >= 1 && n <= 65535 {
+				return true
+			}
+		}
+	}
+	if a, b, ok := strings.Cut(k, ","); ok {
+		return net.ParseIP(strings.TrimSpace(a)) != nil && net.ParseIP(strings.TrimSpace(b)) != nil
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

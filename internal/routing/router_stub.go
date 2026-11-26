@@ -19,6 +19,7 @@ func newPlatformBackend(_ config.RoutingConfig, _ *slog.Logger) Backend {
 
 func (n *noopBackend) Name() string                                             { return "noop-stub" }
 func (n *noopBackend) EnsureTarget(_ protocol.WANTarget, _ bool) error          { return nil }
+func (n *noopBackend) SyncTargetChain(_ []protocol.WANTarget) error             { return nil }
 func (n *noopBackend) AddDynamicEntry(_ protocol.WANTarget, _ string, _ bool, _ time.Duration) error {
 	return nil
 }

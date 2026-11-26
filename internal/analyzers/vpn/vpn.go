@@ -30,13 +30,34 @@ func (a *WireGuardAnalyzer) Name() string   { return "wireguard" }
 func (a *WireGuardAnalyzer) ByteLimit() int { return 0 }
 
 func (a *WireGuardAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
-	return &wgStream{ctx: ctx, indices: make(map[uint32]pkganalyzer.Direction, 8)}
+	return &wgStream{ctx: ctx}
+}
+
+type wgIndexSlot struct {
+	used  bool
+	index uint32
+	dir   pkganalyzer.Direction
 }
 
 type wgStream struct {
 	ctx     pkganalyzer.Context
 	invalid int
-	indices map[uint32]pkganalyzer.Direction
+	ring    [8]wgIndexSlot
+	ringPos int
+}
+
+func (s *wgStream) recordIndex(idx uint32, dir pkganalyzer.Direction) {
+	s.ring[s.ringPos] = wgIndexSlot{used: true, index: idx, dir: dir}
+	s.ringPos = (s.ringPos + 1) % len(s.ring)
+}
+
+func (s *wgStream) matchesOppositeIndex(idx uint32, dir pkganalyzer.Direction) bool {
+	for _, slot := range s.ring {
+		if slot.used && slot.index == idx && slot.dir != dir {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
@@ -54,7 +75,7 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 			return nil, s.invalid >= 4
 		}
 		sender := binary.LittleEndian.Uint32(p[4:8])
-		s.indices[sender] = dir
+		s.recordIndex(sender, dir)
 		props["stage"] = "handshake_initiation"
 		props["sender_index"] = sender
 	case wgTypeResp:
@@ -64,10 +85,9 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		}
 		sender := binary.LittleEndian.Uint32(p[4:8])
 		receiver := binary.LittleEndian.Uint32(p[8:12])
-		s.indices[sender] = dir
-		prevDir, matched := s.indices[receiver]
+		s.recordIndex(sender, dir)
 		props["stage"] = "handshake_response"
-		props["index_matched"] = matched && prevDir != dir
+		props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
 	case wgTypeCookie:
 		if len(p) != 64 {
 			s.invalid++
@@ -80,9 +100,8 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 			return nil, s.invalid >= 4
 		}
 		receiver := binary.LittleEndian.Uint32(p[4:8])
-		prevDir, matched := s.indices[receiver]
 		props["stage"] = "transport_data"
-		props["index_matched"] = matched && prevDir != dir
+		props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
 	default:
 		s.invalid++
 		return nil, s.invalid >= 4

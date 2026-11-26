@@ -30,12 +30,13 @@ clear_ipt() {
 }
 
 apply_rules() {
-	local fw_backend force_dns block_dot block_quic
+	local fw_backend force_dns block_dot block_quic lan_ifaces iface
 	config_load opengfw
 	config_get fw_backend main firewall_backend "auto"
 	config_get_bool force_dns main force_local_dns 1
 	config_get_bool block_dot main block_dot_doq 1
 	config_get_bool block_quic main block_quic_fallback 0
+	config_get lan_ifaces main lan_interfaces "br-lan"
 
 	clear_nft
 	clear_ipt
@@ -49,13 +50,16 @@ apply_rules() {
 		{
 			echo "table inet ${TABLE_NAME} {"
 			if [ "$force_dns" -eq 1 ]; then
-				cat <<'EOF'
-  chain prerouting_dns {
-    type nat hook prerouting priority dstnat; policy accept;
-    iifname "br-lan" udp dport 53 redirect to :53
-    iifname "br-lan" tcp dport 53 redirect to :53
-  }
-EOF
+				echo "  chain prerouting_dns {"
+				echo "    type nat hook prerouting priority dstnat; policy accept;"
+				for iface in $lan_ifaces; do
+					case "$iface" in
+						*[!a-zA-Z0-9_.-]*) continue ;;
+					esac
+					echo "    iifname \"${iface}\" udp dport 53 redirect to :53"
+					echo "    iifname \"${iface}\" tcp dport 53 redirect to :53"
+				done
+				echo "  }"
 			fi
 			if [ "$block_dot" -eq 1 ] || [ "$block_quic" -eq 1 ]; then
 				echo "  chain forward_guard {"
@@ -74,8 +78,13 @@ EOF
 	else
 		if [ "$force_dns" -eq 1 ] && command -v iptables >/dev/null 2>&1; then
 			iptables -t nat -N "$IPT_NAT_CHAIN" 2>/dev/null || true
-			iptables -t nat -A "$IPT_NAT_CHAIN" -i br-lan -p udp --dport 53 -j REDIRECT --to-ports 53
-			iptables -t nat -A "$IPT_NAT_CHAIN" -i br-lan -p tcp --dport 53 -j REDIRECT --to-ports 53
+			for iface in $lan_ifaces; do
+				case "$iface" in
+					*[!a-zA-Z0-9_.-]*) continue ;;
+				esac
+				iptables -t nat -A "$IPT_NAT_CHAIN" -i "$iface" -p udp --dport 53 -j REDIRECT --to-ports 53
+				iptables -t nat -A "$IPT_NAT_CHAIN" -i "$iface" -p tcp --dport 53 -j REDIRECT --to-ports 53
+			done
 			iptables -t nat -I PREROUTING 1 -j "$IPT_NAT_CHAIN"
 		fi
 		if [ "$block_dot" -eq 1 ] || [ "$block_quic" -eq 1 ]; then

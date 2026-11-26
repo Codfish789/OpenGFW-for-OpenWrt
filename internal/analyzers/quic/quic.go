@@ -37,16 +37,22 @@ type InitialInfo struct {
 	HasHello    bool
 }
 
+// CryptoSegment holds a single QUIC CRYPTO frame's byte offset and slice.
+type CryptoSegment struct {
+	Offset uint64
+	Data   []byte
+}
+
 // DecryptInitial decrypts a QUIC v1/v2 Initial packet using pure Go stdlib crypto
-// (RFC 9001 / RFC 9369) and extracts CRYPTO frame bytes containing the TLS ClientHello.
-func DecryptInitial(pkt []byte) (version uint32, dcid, scid, cryptoPayload []byte, cryptoOffset uint64, err error) {
+// (RFC 9001 / RFC 9369) and extracts all CRYPTO frame segments containing the TLS ClientHello.
+func DecryptInitial(pkt []byte) (version uint32, dcid, scid []byte, segments []CryptoSegment, err error) {
 	if len(pkt) < 20 {
-		return 0, nil, nil, nil, 0, errors.New("packet too short")
+		return 0, nil, nil, nil, errors.New("packet too short")
 	}
 	first := pkt[0]
 	// Must be Long Header (bit 7 = 1) with Fixed Bit (bit 6 = 1).
 	if (first & 0xC0) != 0xC0 {
-		return 0, nil, nil, nil, 0, errors.New("not a QUIC long header")
+		return 0, nil, nil, nil, errors.New("not a QUIC long header")
 	}
 	version = binary.BigEndian.Uint32(pkt[1:5])
 	var salt []byte
@@ -55,25 +61,25 @@ func DecryptInitial(pkt []byte) (version uint32, dcid, scid, cryptoPayload []byt
 	switch version {
 	case VersionV1:
 		if pktType != 0x00 {
-			return 0, nil, nil, nil, 0, errors.New("not QUIC v1 Initial")
+			return 0, nil, nil, nil, errors.New("not QUIC v1 Initial")
 		}
 		salt = initialSaltV1
 		keyLabel, ivLabel, hpLabel = "quic key", "quic iv", "quic hp"
 	case VersionV2:
 		if pktType != 0x01 {
-			return 0, nil, nil, nil, 0, errors.New("not QUIC v2 Initial")
+			return 0, nil, nil, nil, errors.New("not QUIC v2 Initial")
 		}
 		salt = initialSaltV2
 		keyLabel, ivLabel, hpLabel = "quicv2 key", "quicv2 iv", "quicv2 hp"
 	default:
-		return 0, nil, nil, nil, 0, errors.New("unsupported QUIC version")
+		return 0, nil, nil, nil, errors.New("unsupported QUIC version")
 	}
 
 	pos := 5
 	dcidLen := int(pkt[pos])
 	pos++
 	if dcidLen > 20 || pos+dcidLen >= len(pkt) {
-		return 0, nil, nil, nil, 0, errors.New("invalid dcid length")
+		return 0, nil, nil, nil, errors.New("invalid dcid length")
 	}
 	dcid = pkt[pos : pos+dcidLen]
 	pos += dcidLen
@@ -81,39 +87,37 @@ func DecryptInitial(pkt []byte) (version uint32, dcid, scid, cryptoPayload []byt
 	scidLen := int(pkt[pos])
 	pos++
 	if scidLen > 20 || pos+scidLen >= len(pkt) {
-		return 0, nil, nil, nil, 0, errors.New("invalid scid length")
+		return 0, nil, nil, nil, errors.New("invalid scid length")
 	}
 	scid = pkt[pos : pos+scidLen]
 	pos += scidLen
 
 	tokenLen, n, ok := readVarInt(pkt[pos:])
 	if !ok || pos+n+int(tokenLen) >= len(pkt) {
-		return 0, nil, nil, nil, 0, errors.New("invalid token length")
+		return 0, nil, nil, nil, errors.New("invalid token length")
 	}
 	pos += n + int(tokenLen)
 
 	pktLen, n, ok := readVarInt(pkt[pos:])
 	if !ok || pktLen < 20 || pos+n+int(pktLen) > len(pkt) {
-		return 0, nil, nil, nil, 0, errors.New("invalid payload length")
+		return 0, nil, nil, nil, errors.New("invalid payload length")
 	}
 	pos += n
 	pnOffset := pos
 	packetEnd := pnOffset + int(pktLen)
 	if pnOffset+4+16 > packetEnd {
-		return 0, nil, nil, nil, 0, errors.New("truncated header protection sample")
+		return 0, nil, nil, nil, errors.New("truncated header protection sample")
 	}
 
-	// Derive client initial secrets per RFC 9001 Section 5.2.
 	initialSecret := hkdfExtract(salt, dcid)
 	clientSecret := hkdfExpandLabel(initialSecret, "client in", 32)
 	key := hkdfExpandLabel(clientSecret, keyLabel, 16)
 	iv := hkdfExpandLabel(clientSecret, ivLabel, 12)
 	hpKey := hkdfExpandLabel(clientSecret, hpLabel, 16)
 
-	// Remove header protection using AES-128-ECB on the 16-byte sample at pnOffset+4.
 	hpBlock, err := aes.NewCipher(hpKey)
 	if err != nil {
-		return 0, nil, nil, nil, 0, err
+		return 0, nil, nil, nil, err
 	}
 	var mask [16]byte
 	hpBlock.Encrypt(mask[:], pkt[pnOffset+4:pnOffset+20])
@@ -127,81 +131,114 @@ func DecryptInitial(pkt []byte) (version uint32, dcid, scid, cryptoPayload []byt
 	}
 	aad := header[:pnOffset+pnLen]
 
-	// Construct nonce by XORing packet number into the rightmost bytes of IV.
 	var nonce [12]byte
 	copy(nonce[:], iv)
-	var pn uint64
 	for i := 0; i < pnLen; i++ {
-		pn = (pn << 8) | uint64(aad[pnOffset+i])
 		nonce[12-pnLen+i] ^= aad[pnOffset+i]
 	}
 
 	aesBlock, err := aes.NewCipher(key)
 	if err != nil {
-		return 0, nil, nil, nil, 0, err
+		return 0, nil, nil, nil, err
 	}
 	gcm, err := cipher.NewGCM(aesBlock)
 	if err != nil {
-		return 0, nil, nil, nil, 0, err
+		return 0, nil, nil, nil, err
 	}
 
 	ciphertext := pkt[pnOffset+pnLen : packetEnd]
 	plaintext, err := gcm.Open(nil, nonce[:], ciphertext, aad)
 	if err != nil {
-		return 0, nil, nil, nil, 0, err
+		return 0, nil, nil, nil, err
 	}
 
-	// Extract CRYPTO frame(s) from decrypted Initial payload.
-	off, data, ok := extractCryptoFrame(plaintext)
-	if !ok {
-		return version, dcid, scid, nil, 0, nil
-	}
-	return version, dcid, scid, data, off, nil
+	segments = extractCryptoFrames(plaintext)
+	return version, dcid, scid, segments, nil
 }
 
-func extractCryptoFrame(plain []byte) (uint64, []byte, bool) {
+func extractCryptoFrames(plain []byte) []CryptoSegment {
+	var segs []CryptoSegment
 	pos := 0
 	for pos < len(plain) {
 		ft := plain[pos]
 		pos++
 		switch ft {
-		case 0x00, 0x01: // PADDING or PING
+		case 0x00, 0x01: // PADDING / PING
 			continue
+		case 0x02, 0x03: // ACK / ACK_ECN (skip RFC 9000 Section 19.3 fields cleanly)
+			// Largest Ack, ACK Delay, ACK Range Count, First ACK Range
+			for i := 0; i < 2; i++ {
+				_, n, ok := readVarInt(plain[pos:])
+				if !ok {
+					return segs
+				}
+				pos += n
+			}
+			rangeCnt, n, ok := readVarInt(plain[pos:])
+			if !ok {
+				return segs
+			}
+			pos += n
+			_, n, ok = readVarInt(plain[pos:])
+			if !ok {
+				return segs
+			}
+			pos += n
+			for r := uint64(0); r < rangeCnt && r < 64; r++ {
+				_, n1, ok1 := readVarInt(plain[pos:])
+				if !ok1 {
+					return segs
+				}
+				pos += n1
+				_, n2, ok2 := readVarInt(plain[pos:])
+				if !ok2 {
+					return segs
+				}
+				pos += n2
+			}
+			if ft == 0x03 {
+				for i := 0; i < 3; i++ {
+					_, n, ok := readVarInt(plain[pos:])
+					if !ok {
+						return segs
+					}
+					pos += n
+				}
+			}
 		case 0x06: // CRYPTO frame
 			off, n, ok := readVarInt(plain[pos:])
 			if !ok {
-				return 0, nil, false
+				return segs
 			}
 			pos += n
 			length, n, ok := readVarInt(plain[pos:])
 			if !ok || pos+n+int(length) > len(plain) {
-				return 0, nil, false
+				return segs
 			}
 			pos += n
-			return off, plain[pos : pos+int(length)], true
+			segs = append(segs, CryptoSegment{Offset: off, Data: plain[pos : pos+int(length)]})
+			pos += int(length)
 		default:
-			// Other frame types (e.g., ACK) are ignored for initial inspection.
-			return 0, nil, false
+			return segs
 		}
 	}
-	return 0, nil, false
+	return segs
 }
 
 // ParseInitialHello decrypts a single QUIC Initial packet and parses the TLS ClientHello if complete.
 func ParseInitialHello(pkt []byte) (InitialInfo, bool) {
-	ver, dcid, scid, cryptoData, off, err := DecryptInitial(pkt)
+	ver, dcid, scid, segs, err := DecryptInitial(pkt)
 	if err != nil {
 		return InitialInfo{}, false
 	}
 	info := InitialInfo{Version: ver, DCID: dcid, SCID: scid}
-	if off == 0 && len(cryptoData) >= 42 && cryptoData[0] == tlsanalyzer.HandshakeClientHi {
-		chLen := int(cryptoData[1])<<16 | int(cryptoData[2])<<8 | int(cryptoData[3])
-		if chLen >= 38 && 4+chLen <= len(cryptoData) {
-			if ch, ok := tlsanalyzer.ParseClientHello(cryptoData[4 : 4+chLen]); ok {
-				info.ClientHello = ch
-				info.HasHello = true
-			}
-		}
+	var reasm CryptoReassembler
+	for _, seg := range segs {
+		reasm.Insert(seg.Offset, seg.Data)
+	}
+	if ch, ok := reasm.TryClientHello(); ok {
+		info.ClientHello = ch
+		info.HasHello = true
 	}
 	return info, true
 }
@@ -301,13 +338,13 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		return nil, false
 	}
 	s.pkts++
-	ver, _, _, cryptoData, off, err := DecryptInitial(payload)
+	ver, _, _, segs, err := DecryptInitial(payload)
 	if err != nil {
 		s.invalid++
 		return nil, s.invalid >= 3 || s.pkts >= maxQUICPackets
 	}
-	if len(cryptoData) > 0 {
-		s.crypto.Insert(off, cryptoData)
+	for _, seg := range segs {
+		s.crypto.Insert(seg.Offset, seg.Data)
 	}
 	if ch, ok := s.crypto.TryClientHello(); ok {
 		return &protocol.PropUpdate{

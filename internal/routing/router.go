@@ -22,6 +22,7 @@ var _ pkgrouting.PolicyRouter = (*Manager)(nil)
 type Backend interface {
 	Name() string
 	EnsureTarget(target protocol.WANTarget, looseRPFilter bool) error
+	SyncTargetChain(targets []protocol.WANTarget) error
 	AddDynamicEntry(target protocol.WANTarget, key string, isIPv6 bool, ttl time.Duration) error
 	RemoveDynamicEntry(target protocol.WANTarget, key string, isIPv6 bool) error
 	Cleanup(targets []protocol.WANTarget) error
@@ -68,6 +69,7 @@ func (m *Manager) ApplyTargets(targets []protocol.WANTarget) error {
 
 	nextTargets := make(map[string]protocol.WANTarget, len(targets))
 	nextOrder := make([]string, 0, len(targets))
+	normalized := make([]protocol.WANTarget, 0, len(targets))
 	for _, t := range targets {
 		if t.Mask == 0 {
 			t.Mask = m.cfg.MarkMask
@@ -83,6 +85,10 @@ func (m *Manager) ApplyTargets(targets []protocol.WANTarget) error {
 		}
 		nextTargets[t.Name] = t
 		nextOrder = append(nextOrder, t.Name)
+		normalized = append(normalized, t)
+	}
+	if err := m.backend.SyncTargetChain(normalized); err != nil {
+		return fmt.Errorf("sync PBR routing chain: %w", err)
 	}
 	m.targets = nextTargets
 	m.order = nextOrder
@@ -181,14 +187,19 @@ func (m *Manager) SyncInterfaces() error {
 	if !m.cfg.Enabled {
 		return nil
 	}
+	all := make([]protocol.WANTarget, 0, len(m.order))
 	for _, name := range m.order {
 		t := m.targets[name]
+		all = append(all, t)
 		if err := m.backend.EnsureTarget(t, m.cfg.LooseRPFilter); err != nil {
 			m.logger.Warn("failed to sync WAN target route table",
 				slog.String("target", t.Name),
 				slog.String("interface", t.Interface),
 				slog.Any("err", err))
 		}
+	}
+	if err := m.backend.SyncTargetChain(all); err != nil {
+		m.logger.Warn("failed to sync PBR prerouting chain", slog.Any("err", err))
 	}
 	return nil
 }

@@ -11,6 +11,14 @@ is_running() {
 	[ -S "$SOCK" ] && pgrep -f "opengfwd run" >/dev/null 2>&1
 }
 
+is_safe_token() {
+	case "$1" in
+		""|*[!a-zA-Z0-9_.:,-]*) return 1 ;;
+		-*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
 case "$1" in
 	list)
 		cat <<'EOF'
@@ -44,6 +52,7 @@ EOF
 				json_get_var proto protocol ""
 				json_get_var act action ""
 				json_get_var q query ""
+				case "$limit" in *[!0-9]*|"") limit=100 ;; esac
 				if is_running; then
 					"$PROG" ctl -s "$SOCK" -limit "$limit" -protocol "$proto" -action "$act" -q "$q" audit 2>/dev/null || echo '{"events":[]}'
 				else
@@ -68,11 +77,18 @@ EOF
 				read -r input
 				json_load "$input"
 				json_get_var mode mode "smart"
-				if is_running; then
-					"$PROG" ctl -s "$SOCK" mode "$mode" 2>/dev/null || echo '{"error":"failed"}'
-				else
-					echo '{"error":"service not running"}'
-				fi
+				case "$mode" in
+					smart|audit|strict)
+						if is_running; then
+							"$PROG" ctl -s "$SOCK" mode "$mode" 2>/dev/null || echo '{"error":"failed"}'
+						else
+							echo '{"error":"service not running"}'
+						fi
+						;;
+					*)
+						echo '{"error":"invalid mode"}'
+						;;
+				esac
 				;;
 			clear_audit)
 				if is_running; then
@@ -93,7 +109,7 @@ EOF
 				json_load "$input"
 				json_get_var target target ""
 				json_get_var dst_ip dst_ip ""
-				if is_running && [ -n "$target" ] && [ -n "$dst_ip" ]; then
+				if is_running && is_safe_token "$target" && is_safe_token "$dst_ip"; then
 					"$PROG" ctl -s "$SOCK" route-add "$target" "$dst_ip" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
@@ -104,7 +120,7 @@ EOF
 				json_load "$input"
 				json_get_var target target ""
 				json_get_var key key ""
-				if is_running && [ -n "$target" ] && [ -n "$key" ]; then
+				if is_running && is_safe_token "$target" && is_safe_token "$key"; then
 					"$PROG" ctl -s "$SOCK" route-del "$target" "$key" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'

@@ -4,6 +4,16 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-11-26
+
+### Security & Hardening (Audit Remediation)
+- **SEC-01/02/03**: Enforced strict Linux interface name validation (`ValidInterfaceName`) preventing `/proc/sys/net` path traversal, strict IP/endpoint validation on `nft`/`ipset` dynamic set operations, 64 KiB JSON body limits (`MaxBytesReader`), `url.Values` query escaping in `opengfwd ctl`, UCI YAML/expr sanitization in `opengfw.init`, and argument validation in `rpcd/opengfw`.
+- **NET-01/02**: Fixed illegal `reject with tcp reset` and `oifname` in `nftables` `prerouting` hook; added `prerouting_post` (`priority mangle + 5`) so first-packet UDP multi-WAN policy routing propagates `ct mark` onto `meta mark` before Linux routing lookup.
+- **NET-03/04**: Added atomic `SyncTargetChain` preventing duplicate PBR rules on hotplug/reload, true `nftables`/`ipset` concatenation sets for `dst_endpoint` and `src_dst_ip` granularities, OpenWrt `ubus` logical interface/gateway auto-resolution, and port-53 exemption in private-IP allow rules.
+- **FUNC-01**: Fixed log-only (`audit`) protocol shields so detections emit deduplicated audit events and counters.
+- **DOS-01 / EVAS-01 / EVAS-02 / MEM-01**: Added non-blocking concurrency cap & negative caching for upstream DNS verification, anti-split-chunk buffering for TCP FET, full RFC 9000 multi-frame QUIC Initial parsing, and bounded 8-slot WireGuard index ring buffer.
+- **CI & Governance**: Added automated multi-arch `release.yml` workflow, PR/Issue templates, `docs/SECURITY_AUDIT.md`, and regression tests across dataplane, audit, modifiers, config, policy, and analyzers.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

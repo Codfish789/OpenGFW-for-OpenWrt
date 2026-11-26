@@ -27,7 +27,7 @@ define Package/opengfw
   SUBMENU:=Firewall
   TITLE:=OpenGFW-for-OpenWrt DPI & Multi-WAN Policy Firewall
   URL:=https://github.com/Codfish789/OpenGFW-for-OpenWrt
-  DEPENDS:=$(GO_ARCH_DEPENDS) +kmod-nfnetlink-queue +kmod-nf-conntrack-netlink +ip-full
+  DEPENDS:=$(GO_ARCH_DEPENDS) +kmod-nfnetlink-queue +kmod-nf-conntrack-netlink +ip-full +(PACKAGE_firewall4):kmod-nft-queue +(PACKAGE_firewall):iptables-mod-nfqueue +(PACKAGE_firewall):ipset
   CONFLICTS:=
 endef
 

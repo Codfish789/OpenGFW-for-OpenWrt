@@ -78,6 +78,7 @@ type noopPBRBackend struct{}
 
 func (noopPBRBackend) Name() string                                             { return "mock-pbr" }
 func (noopPBRBackend) EnsureTarget(_ protocol.WANTarget, _ bool) error          { return nil }
+func (noopPBRBackend) SyncTargetChain(_ []protocol.WANTarget) error             { return nil }
 func (noopPBRBackend) AddDynamicEntry(_ protocol.WANTarget, _ string, _ bool, _ time.Duration) error {
 	return nil
 }

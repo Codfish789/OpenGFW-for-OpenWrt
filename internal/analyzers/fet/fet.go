@@ -169,6 +169,7 @@ func (a *TCPAnalyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStrea
 
 type tcpStream struct {
 	ctx pkganalyzer.Context
+	buf []byte
 }
 
 func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -184,7 +185,28 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 			Props: protocol.Props{"yes": false, "reason": "private_destination"},
 		}, true
 	}
-	m := AnalyzeTCP(data)
+
+	// Accumulate small split TCP segments (anti-evasion against tiny first-chunk splitting)
+	// up to 64 bytes before running statistical FET analysis, unless a known protocol
+	// prefix is already unmistakably present.
+	if len(s.buf) < 256 {
+		rem := 256 - len(s.buf)
+		if len(data) < rem {
+			rem = len(data)
+		}
+		s.buf = append(s.buf, data[:rem]...)
+	}
+	if len(s.buf) < 32 {
+		if len(s.buf) >= 5 && isKnownTCPProtocol(s.buf) {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "known": true},
+			}, true
+		}
+		return nil, false
+	}
+
+	m := AnalyzeTCP(s.buf)
 	return &protocol.PropUpdate{
 		Op: protocol.UpdateReplace,
 		Props: protocol.Props{
@@ -198,7 +220,18 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	}, true
 }
 
-func (s *tcpStream) Close(_ bool) *protocol.PropUpdate { return nil }
+func (s *tcpStream) Close(_ bool) *protocol.PropUpdate {
+	if len(s.buf) >= 16 {
+		m := AnalyzeTCP(s.buf)
+		s.buf = nil
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"yes": m.IsFullyEncrypted, "popcount": m.PopCount, "entropy": m.ShannonEntropy},
+		}
+	}
+	s.buf = nil
+	return nil
+}
 
 // UDPAnalyzer detects fully encrypted / obfuscated UDP tunnels (e.g., AmneziaWG, Salamander, SS-UDP).
 type UDPAnalyzer struct{}

@@ -102,3 +102,20 @@ func TestExprEngineCompilationAndMultiWANRouting(t *testing.T) {
 		t.Fatalf("expected wildcard domain block, got %s", decDom.Action)
 	}
 }
+
+// Regression test for FUNC-01: log-only (audit) rules must emit LogMatches without blocking.
+func TestLogOnlyAuditShieldRule(t *testing.T) {
+	eng, err := Compile(
+		[]RuleSpec{{Name: "audit-ssh", ProtocolTag: "ssh", Action: "", Log: true, Expr: "ssh.detected == true"}},
+		analyzers.DefaultRegistry(), nil, nil, protocol.ModeSmart, nil,
+	)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	dec := eng.Evaluate(protocol.FlowMeta{
+		Proto: protocol.ProtoTCP, SrcIP: net.ParseIP("192.168.1.5"), DstIP: net.ParseIP("198.51.100.5"),
+	}, protocol.PropertyBag{"ssh": protocol.Props{"detected": true}})
+	if dec.Action != protocol.ActionMaybe || len(dec.LogMatches) != 1 || dec.LogMatches[0].RuleName != "audit-ssh" {
+		t.Fatalf("expected ActionMaybe + 1 LogMatch for audit-ssh, got %+v", dec)
+	}
+}

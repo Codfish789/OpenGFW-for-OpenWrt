@@ -60,6 +60,7 @@ type ipRecord struct {
 type verifyEntry struct {
 	ips       map[string]struct{}
 	prefixes  map[string]struct{} // /24 for IPv4, /48 for IPv6
+	failed    bool                // negative cache entry to prevent repeat DoS queries
 	expiresAt time.Time
 }
 
@@ -73,11 +74,12 @@ type hopTracker struct {
 	lastTouch time.Time
 }
 
-// Hub implements pkg/intel.Hub with strict memory bounds and thread safety.
+// Hub implements pkg/intel.Hub with strict memory bounds, concurrency caps, and thread safety.
 type Hub struct {
-	cfg      config.IntelConfig
-	resolver *net.Resolver
-	cdnNets  []*net.IPNet
+	cfg       config.IntelConfig
+	resolver  *net.Resolver
+	cdnNets   []*net.IPNet
+	verifySem chan struct{} // caps concurrent upstream lookups to prevent worker-starvation DoS
 
 	dnsMu   sync.RWMutex
 	ipIndex map[string]*ipRecord
@@ -85,7 +87,7 @@ type Hub struct {
 	verifyMu    sync.RWMutex
 	verifyCache map[string]*verifyEntry
 
-	hopMu      sync.Mutex
+	hopMu       sync.Mutex
 	hopTrackers map[string]*hopTracker
 }
 
@@ -143,6 +145,7 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		cfg:         cfg,
 		resolver:    res,
 		cdnNets:     cdnNets,
+		verifySem:   make(chan struct{}, 8),
 		ipIndex:     make(map[string]*ipRecord, 256),
 		verifyCache: make(map[string]*verifyEntry, 128),
 		hopTrackers: make(map[string]*hopTracker, 128),
@@ -319,49 +322,86 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 	entry, ok := h.verifyCache[dom]
 	h.verifyMu.RUnlock()
 
-	if !ok || now.After(entry.expiresAt) {
-		ctx, cancel := context.WithTimeout(context.Background(), h.cfg.VerifyTimeout)
-		defer cancel()
-		addrs, err := h.resolver.LookupIPAddr(ctx, dom)
-		if err != nil || len(addrs) == 0 {
+	if ok && now.Before(entry.expiresAt) {
+		if entry.failed {
 			return false, false
 		}
-		entry = &verifyEntry{
-			ips:       make(map[string]struct{}, len(addrs)),
-			prefixes:  make(map[string]struct{}, len(addrs)),
-			expiresAt: now.Add(5 * time.Minute),
+		return matchVerifyEntry(entry, dstIP), true
+	}
+
+	// Non-blocking concurrency cap: if 8 upstream lookups are already in flight
+	// (e.g., during a bogus-SNI DoS flood), return unverified immediately so DPI
+	// workers are never starved into fail-open blindness.
+	select {
+	case h.verifySem <- struct{}{}:
+		defer func() { <-h.verifySem }()
+	default:
+		return false, false
+	}
+
+	timeout := h.cfg.VerifyTimeout
+	if timeout > 500*time.Millisecond {
+		// Bound worst-case per-worker inline stall to 500ms.
+		timeout = 500 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	addrs, err := h.resolver.LookupIPAddr(ctx, dom)
+	if err != nil || len(addrs) == 0 {
+		h.storeVerifyEntry(dom, &verifyEntry{failed: true, expiresAt: now.Add(30 * time.Second)}, now)
+		return false, false
+	}
+	entry = &verifyEntry{
+		ips:       make(map[string]struct{}, len(addrs)),
+		prefixes:  make(map[string]struct{}, len(addrs)),
+		expiresAt: now.Add(5 * time.Minute),
+	}
+	for _, a := range addrs {
+		if a.IP == nil {
+			continue
 		}
-		for _, a := range addrs {
-			if a.IP == nil {
-				continue
-			}
-			entry.ips[a.IP.String()] = struct{}{}
-			if p := coarsePrefix(a.IP); p != "" {
-				entry.prefixes[p] = struct{}{}
+		entry.ips[a.IP.String()] = struct{}{}
+		if p := coarsePrefix(a.IP); p != "" {
+			entry.prefixes[p] = struct{}{}
+		}
+	}
+	h.storeVerifyEntry(dom, entry, now)
+	return matchVerifyEntry(entry, dstIP), true
+}
+
+func (h *Hub) storeVerifyEntry(dom string, entry *verifyEntry, now time.Time) {
+	h.verifyMu.Lock()
+	defer h.verifyMu.Unlock()
+	if len(h.verifyCache) >= 2048 {
+		for k, v := range h.verifyCache {
+			if now.After(v.expiresAt) {
+				delete(h.verifyCache, k)
 			}
 		}
-		h.verifyMu.Lock()
 		if len(h.verifyCache) >= 2048 {
-			for k, v := range h.verifyCache {
-				if now.After(v.expiresAt) {
-					delete(h.verifyCache, k)
+			dropped := 0
+			for k := range h.verifyCache {
+				delete(h.verifyCache, k)
+				dropped++
+				if dropped >= 512 {
+					break
 				}
 			}
 		}
-		h.verifyCache[dom] = entry
-		h.verifyMu.Unlock()
 	}
+	h.verifyCache[dom] = entry
+}
 
+func matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
 	if _, ok := entry.ips[dstIP.String()]; ok {
-		return true, true
+		return true
 	}
 	if p := coarsePrefix(dstIP); p != "" {
 		if _, ok := entry.prefixes[p]; ok {
-			// Same /24 (IPv4) or /48 (IPv6) block -> likely same CDN/cluster.
-			return true, true
+			return true
 		}
 	}
-	return false, true
+	return false
 }
 
 func coarsePrefix(ip net.IP) string {

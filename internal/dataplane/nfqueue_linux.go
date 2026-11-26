@@ -25,7 +25,6 @@ import (
 
 const (
 	nfqueueMaxPacketLen = 0xFFFF
-	nftTableName        = "opengfw_dpi"
 	iptChainName        = "OPENGFW_DPI"
 )
 
@@ -245,7 +244,7 @@ func (n *NFQueueIO) removeFirewallRules() error {
 
 func (n *NFQueueIO) installNFTRules() error {
 	_ = exec.Command("nft", "delete", "table", "inet", nftTableName).Run()
-	script := n.buildNFTScript()
+	script := BuildNFTScript(n.cfg)
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
@@ -253,89 +252,6 @@ func (n *NFQueueIO) installNFTRules() error {
 		return fmt.Errorf("nft apply failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-func (n *NFQueueIO) buildNFTScript() string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "define OGFW_QUEUE = %d\n", n.cfg.QueueNum)
-	fmt.Fprintf(&b, "define OGFW_MASK = 0x%x\n", n.cfg.MarkMask)
-	fmt.Fprintf(&b, "define OGFW_ACCEPT = 0x%x\n", n.cfg.AcceptMark)
-	fmt.Fprintf(&b, "define OGFW_DROP = 0x%x\n\n", n.cfg.DropMark)
-	fmt.Fprintf(&b, "table inet %s {\n", nftTableName)
-
-	writeCommonHeader := func(sb *strings.Builder) {
-		sb.WriteString("    iifname \"lo\" accept\n")
-		sb.WriteString("    oifname \"lo\" accept\n")
-		for _, iface := range n.cfg.BypassInterfaces {
-			if s := strings.TrimSpace(iface); s != "" {
-				fmt.Fprintf(sb, "    iifname %q accept\n", s)
-				fmt.Fprintf(sb, "    oifname %q accept\n", s)
-			}
-		}
-		for _, cidr := range n.cfg.BypassSubnets {
-			if strings.Contains(cidr, ":") {
-				fmt.Fprintf(sb, "    ip6 saddr %s accept\n", cidr)
-				fmt.Fprintf(sb, "    ip6 daddr %s accept\n", cidr)
-			} else {
-				fmt.Fprintf(sb, "    ip saddr %s accept\n", cidr)
-				fmt.Fprintf(sb, "    ip daddr %s accept\n", cidr)
-			}
-		}
-		// Protected daemon sockets bypass DPI completely.
-		sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_ACCEPT ct mark set (ct mark & ~$OGFW_MASK) | $OGFW_ACCEPT accept\n")
-		// Already-marked PBR / accepted connections fast-path out immediately.
-		sb.WriteString("    ct mark & $OGFW_MASK == $OGFW_ACCEPT counter accept\n")
-		// Restore non-zero policy route marks onto packets prior to routing lookup.
-		sb.WriteString("    ct mark & $OGFW_MASK != 0 ct mark & $OGFW_MASK != $OGFW_DROP meta mark set (meta mark & ~$OGFW_MASK) | (ct mark & $OGFW_MASK) counter accept\n")
-	}
-
-	switch n.cfg.HookMode {
-	case "local":
-		b.WriteString("  chain input {\n    type filter hook input priority filter - 5; policy accept;\n")
-		writeCommonHeader(&b)
-		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
-		b.WriteString("  chain output {\n    type filter hook output priority filter - 5; policy accept;\n")
-		writeCommonHeader(&b)
-		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
-	case "forward":
-		b.WriteString("  chain forward {\n    type filter hook forward priority filter - 5; policy accept;\n")
-		writeCommonHeader(&b)
-		if n.cfg.RST {
-			b.WriteString("    meta l4proto tcp ct mark & $OGFW_MASK == $OGFW_DROP counter reject with tcp reset\n")
-		}
-		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
-	default: // "prerouting" — optimal for Multi-WAN PBR + full router DPI
-		b.WriteString("  chain prerouting {\n    type filter hook prerouting priority mangle; policy accept;\n")
-		writeCommonHeader(&b)
-		// Do not intercept router management traffic unless DNS snoop handles port 53 separately.
-		b.WriteString("    fib daddr type local accept\n")
-		if n.cfg.RST {
-			b.WriteString("    meta l4proto tcp ct mark & $OGFW_MASK == $OGFW_DROP counter reject with tcp reset\n")
-		}
-		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
-		// Also catch drop verdicts in forward to guarantee TCP RST symmetry.
-		b.WriteString("  chain forward_enforce {\n    type filter hook forward priority filter - 5; policy accept;\n")
-		if n.cfg.RST {
-			b.WriteString("    meta l4proto tcp ct mark & $OGFW_MASK == $OGFW_DROP counter reject with tcp reset\n")
-		}
-		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n  }\n")
-	}
-
-	if n.cfg.EnableDNSSnoop && n.cfg.HookMode != "local" {
-		// Capture router-local dnsmasq/AdGuardHome DNS responses sent back to LAN clients
-		// so the DNS-SNI-IP correlation cache has 100% visibility.
-		b.WriteString("  chain dns_snoop_out {\n    type filter hook output priority filter - 5; policy accept;\n")
-		b.WriteString("    meta mark & $OGFW_MASK == $OGFW_ACCEPT accept\n")
-		b.WriteString("    udp sport 53 counter queue num $OGFW_QUEUE bypass\n")
-		b.WriteString("    tcp sport 53 counter queue num $OGFW_QUEUE bypass\n  }\n")
-	}
-
-	b.WriteString("}\n")
-	return b.String()
 }
 
 func (n *NFQueueIO) installIPTablesRules() error {

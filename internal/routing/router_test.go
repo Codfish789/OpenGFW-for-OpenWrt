@@ -31,6 +31,7 @@ func (m *mockBackend) EnsureTarget(t protocol.WANTarget, _ bool) error {
 	m.ensured = append(m.ensured, t.Name)
 	return nil
 }
+func (m *mockBackend) SyncTargetChain(_ []protocol.WANTarget) error { return nil }
 func (m *mockBackend) AddDynamicEntry(t protocol.WANTarget, key string, _ bool, _ time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

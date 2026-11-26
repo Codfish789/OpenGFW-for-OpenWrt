@@ -8,6 +8,13 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 )
 
+// LogMatch represents a log-only (audit) rule match that observes without blocking.
+type LogMatch struct {
+	RuleName         string
+	DetectedProtocol string
+	Detail           string
+}
+
 // Decision is the result of evaluating a stream against the active policy ruleset.
 type Decision struct {
 	Action           protocol.Action
@@ -17,6 +24,7 @@ type Decision struct {
 	Detail           string
 	Log              bool
 	Modifier         modifier.UDPModifier
+	LogMatches       []LogMatch
 }
 
 // Engine compiles and evaluates DPI rules against extracted stream properties.

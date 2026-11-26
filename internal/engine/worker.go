@@ -177,6 +177,35 @@ func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDec
 	}
 }
 
+func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.LogMatch, logged map[string]struct{}, mode protocol.Mode) {
+	if w.audit == nil || len(matches) == 0 {
+		return
+	}
+	for _, m := range matches {
+		if logged != nil {
+			if _, seen := logged[m.RuleName]; seen {
+				continue
+			}
+			logged[m.RuleName] = struct{}{}
+		}
+		w.audit.Record(pkgaudit.Event{
+			Timestamp:        time.Now(),
+			Transport:        meta.Proto.String(),
+			SrcIP:            meta.SrcIP.String(),
+			SrcPort:          meta.SrcPort,
+			DstIP:            meta.DstIP.String(),
+			DstPort:          meta.DstPort,
+			DetectedProtocol: m.DetectedProtocol,
+			RuleName:         m.RuleName,
+			Action:           "audit",
+			Enforced:         false,
+			Detail:           m.Detail,
+			Mode:             mode,
+		})
+		w.audit.IncDisposition(protocol.ActionBlock, m.DetectedProtocol, "", false)
+	}
+}
+
 func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decision, mode protocol.Mode) (protocol.VerdictDecision, bool) {
 	// Audit mode records every detection without dropping or rerouting traffic.
 	enforced := mode != protocol.ModeAudit
