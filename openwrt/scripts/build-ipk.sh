@@ -45,7 +45,7 @@ build_opengfw_ipk() {
 	local bin_path="$1"
 	local arch="$2"
 	local out_dir="$3"
-	local raw_ver="${4:-0.6.0}"
+	local raw_ver="${4:-0.7.0}"
 	local ver="${raw_ver#v}"
 
 	[ -f "$bin_path" ] || { echo "error: binary not found: $bin_path" >&2; exit 1; }
@@ -129,7 +129,7 @@ EOF
 
 build_luci_ipk() {
 	local out_dir="$1"
-	local raw_ver="${2:-0.6.0}"
+	local raw_ver="${2:-0.7.0}"
 	local ver="${raw_ver#v}"
 
 	mkdir -p "$out_dir"
@@ -211,11 +211,11 @@ EOF
 case "$MODE" in
 	opengfw)
 		[ $# -ge 4 ] || { echo "usage: $0 opengfw <binary> <opkg_arch> <out_dir> [version]" >&2; exit 2; }
-		build_opengfw_ipk "$2" "$3" "$4" "${5:-0.6.0}"
+		build_opengfw_ipk "$2" "$3" "$4" "${5:-0.7.0}"
 		;;
 	luci)
 		[ $# -ge 2 ] || { echo "usage: $0 luci <out_dir> [version]" >&2; exit 2; }
-		build_luci_ipk "$2" "${3:-0.6.0}"
+		build_luci_ipk "$2" "${3:-0.7.0}"
 		;;
 	*)
 		echo "usage: $0 <opengfw|luci> ..." >&2

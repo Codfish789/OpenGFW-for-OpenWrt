@@ -11,6 +11,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/classic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/mieru"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/trojan"
@@ -82,6 +83,11 @@ func FuzzDNSAndVPNAnalyzers(f *testing.F) {
 		ats := (&anytls.Analyzer{}).NewTCPStream(ctx)
 		_, _ = ats.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
 		_, _ = ats.Feed(pkganalyzer.DirServerToClient, false, false, 0, data)
+		mt := (&mieru.Analyzer{}).NewTCPStream(ctx)
+		_, _ = mt.Feed(pkganalyzer.DirClientToServer, true, false, 0, data)
+		_, _ = mt.Feed(pkganalyzer.DirServerToClient, false, false, 0, data)
+		mu := (&mieru.Analyzer{}).NewUDPStream(ctx)
+		_, _ = mu.Feed(pkganalyzer.DirClientToServer, data)
 	})
 }
 

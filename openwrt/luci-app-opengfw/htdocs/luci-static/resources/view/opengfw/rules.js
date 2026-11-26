@@ -80,6 +80,14 @@ return view.extend({
 			_('Optional path to V2Ray geosite.dat for geosite(tls.sni, "google@cn") and geosite: domain rules.'));
 		o.placeholder = '/etc/opengfw/geosite.dat';
 
+		o = g.option(form.Value, 'accelerator_domains', _('Custom Game Accelerator Domains (Anti-FP)'),
+			_('Comma-separated extra game booster domains automatically exempted from proxy rules (in addition to built-in UU/Leigod/Qiyou/XunYou/Biubiu/GearUP/ExitLag).'));
+		o.placeholder = 'booster.example.com, relay.game.net';
+
+		o = g.option(form.Value, 'accelerator_cidrs', _('Custom Game Accelerator CIDRs (Anti-FP)'),
+			_('Comma-separated IP/CIDR blocks for custom game accelerator relay servers.'));
+		o.placeholder = '203.0.113.0/24, 198.51.100.10/32';
+
 		// Per-device policies with auto-discovered LAN client dropdown + schedule
 		var dev = m.section(form.GridSection, 'device_policy', _('LAN Device / Subnet Policies'));
 		dev.addremove = true;
@@ -175,6 +183,7 @@ return view.extend({
 					E('option', { 'value': 'hysteria2' }, 'Hysteria 2'),
 					E('option', { 'value': 'tuic' }, 'TUIC v5'),
 					E('option', { 'value': 'anytls' }, 'AnyTLS'),
+					E('option', { 'value': 'mieru' }, 'Mieru'),
 					E('option', { 'value': 'fet' }, 'TCP FET'),
 					E('option', { 'value': 'wireguard' }, 'WireGuard'),
 					E('option', { 'value': 'socks' }, 'SOCKS'),

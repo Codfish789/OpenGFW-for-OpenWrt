@@ -8,6 +8,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/hysteria2"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/mieru"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/reality"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
@@ -31,6 +32,7 @@ func DefaultRegistry() []pkganalyzer.Analyzer {
 		&quic.Analyzer{},
 		&hysteria2.Analyzer{},
 		&tuic.Analyzer{},
+		&mieru.Analyzer{},
 		&fet.TCPAnalyzer{},
 		&fet.UDPAnalyzer{},
 		&trojan.Analyzer{},

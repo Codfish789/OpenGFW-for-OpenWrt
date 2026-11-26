@@ -92,4 +92,8 @@ type Hub interface {
 	// commercial game accelerator (UU, Leigod, Qiyou, XunYou, Biubiu, GearUP, ExitLag, etc.)
 	// or verified game network so heuristic proxy detectors never false-positive on them.
 	ClassifyGameAccelerator(dstIP net.IP, domain string) (matched bool, vendor string)
+
+	// RecordHTTPSplitStream tracks paired streaming POST/GET requests from the same
+	// client to the same host within a short window to detect XHTTP/SplitHTTP tunnels.
+	RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, now time.Time) bool
 }

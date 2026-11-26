@@ -531,7 +531,7 @@ func (c *identCollector) Visit(node *ast.Node) {
 }
 
 var preRouteDisallowedIDs = map[string]struct{}{
-	"reality": {}, "hysteria2": {}, "tuic": {}, "anytls": {}, "game_accel": {},
+	"reality": {}, "hysteria2": {}, "tuic": {}, "anytls": {}, "mieru": {}, "game_accel": {},
 	"fet": {}, "trojan": {}, "wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
 	"pptp": {}, "socks": {}, "ssh": {},
 	"port": {}, "port_in": {}, "proto": {},

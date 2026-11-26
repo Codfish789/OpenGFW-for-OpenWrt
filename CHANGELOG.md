@@ -4,6 +4,15 @@ All notable changes to **OpenGFW-for-OpenWrt** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-11-27
+
+### Added & Improved — Precision/FPR Corpus Harness & Deep Protocol Correlation
+- **Automated Corpus Precision & False-Positive Evaluation Gate** (`internal/analyzers/corpus_eval_test.go`): End-to-end evaluation harness running **1,250+ multi-packet flows** across benign HTTPS/CDN/HTTP3/WebRTC/commercial game accelerators (UU/Leigod/Qiyou/XunYou/Biubiu/Tencent/GearUP/ExitLag)/KCP/RakNet/small game ticks/legacy TLS 1.2 vs. modern circumvention proxies (VLESS+REALITY, Hysteria 2, TUIC v5, AnyTLS, Trojan, SS/VMess/Mieru, XHTTP, NaiveProxy, WireGuard, OpenVPN, SOCKS5), enforcing **`FPR < 0.1%`** and **`TPR >= 95%`** in CI.
+- **Bidirectional VLESS+REALITY / ShadowTLS v3 ServerHello & JA4S Correlation** (`internal/analyzers/reality/reality.go`): Inspects `ServerHello` on borderline TLS 1.3 candidates to verify TLS 1.3 negotiation + 32B SessionID echo (`server_session_echo`, `ja4s`, `shadowtls_suspect`), boosting bare-IP REALITY recall while eliminating TLS 1.2 legacy server false positives.
+- **Dedicated Mieru Analyzer** (`internal/analyzers/mieru/mieru.go`): Detects bidirectional XChaCha20-Poly1305 encrypted TCP handshakes and UDP port-hopping/large-MTU encrypted flows while exempting game accelerators and native gaming protocols.
+- **Cross-Flow XHTTP / SplitHTTP Pair Correlation** (`internal/intel/hub.go`, `internal/analyzers/classic/classic.go`): Tracks paired chunked/octet-stream/gRPC `GET`+`POST` split streams within 5s per `(src, dst, host)`.
+- **Game Accelerator Custom Whitelist UI** (`opengfw.config`, `opengfw.init`, LuCI `rules.js`, `zh_Hans`): Allows operators to add custom `accelerator_domains` and `accelerator_cidrs` directly in LuCI.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added & Improved — Precision DPI & Zero-FP Game Accelerator Classification

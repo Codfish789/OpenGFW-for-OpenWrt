@@ -401,3 +401,9 @@ msgstr "豁免放行（防误杀）"
 
 msgid "Game Accelerator"
 msgstr "游戏加速器"
+
+msgid "Custom Game Accelerator Domains (Anti-FP)"
+msgstr "自定义游戏加速器域名白名单（防误杀）"
+
+msgid "Custom Game Accelerator CIDRs (Anti-FP)"
+msgstr "自定义游戏加速器网段白名单（防误杀）"

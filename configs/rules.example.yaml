@@ -91,6 +91,12 @@
   log: true
   expr: http.is_xhttp == true || http.is_naive_proxy == true
 
+- name: block-mieru-confirmed
+  protocol: mieru
+  action: block
+  log: true
+  expr: mieru.detected == true
+
 # ---------------------------------------------------------------------------
 # 4. Fully Encrypted Proxy Tunnels (Shadowsocks / SS-2022 / VMess / AmneziaWG)
 # ---------------------------------------------------------------------------

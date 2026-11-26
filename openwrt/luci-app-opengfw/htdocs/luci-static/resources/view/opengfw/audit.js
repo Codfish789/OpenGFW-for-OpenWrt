@@ -208,6 +208,7 @@ return view.extend({
 					E('option', { 'value': 'tuic' }, 'TUIC v5'),
 					E('option', { 'value': 'anytls' }, 'AnyTLS / ShadowTLS'),
 					E('option', { 'value': 'xhttp' }, 'XHTTP / NaiveProxy'),
+					E('option', { 'value': 'mieru' }, 'Mieru'),
 					E('option', { 'value': 'fet' }, 'TCP FET'),
 					E('option', { 'value': 'udp_fet' }, 'UDP FET'),
 					E('option', { 'value': 'trojan' }, 'Trojan'),

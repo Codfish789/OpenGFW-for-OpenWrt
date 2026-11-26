@@ -210,11 +210,12 @@ var _ pkganalyzer.TCPAnalyzer = (*HTTPAnalyzer)(nil)
 func (a *HTTPAnalyzer) Name() string   { return "http" }
 func (a *HTTPAnalyzer) ByteLimit() int { return 16384 }
 
-func (a *HTTPAnalyzer) NewTCPStream(_ pkganalyzer.Context) pkganalyzer.TCPStream {
-	return &httpStream{}
+func (a *HTTPAnalyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
+	return &httpStream{ctx: ctx}
 }
 
 type httpStream struct {
+	ctx     pkganalyzer.Context
 	cBuf    []byte
 	sBuf    []byte
 	reqDone bool
@@ -285,6 +286,15 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 		isConnect := method == "CONNECT"
 		// Detect XHTTP / SplitHTTP proxy transport (Xray/VLESS XHTTP) & NaiveProxy CONNECT padding.
 		isXHTTP := detectXHTTP(method, path, headers)
+		if !isXHTTP && s.ctx.Intel != nil && host != "" &&
+			(strings.EqualFold(headers["transfer-encoding"], "chunked") ||
+				strings.HasPrefix(strings.ToLower(headers["content-type"]), "application/octet-stream") ||
+				strings.HasPrefix(strings.ToLower(headers["content-type"]), "application/grpc")) &&
+			headers["referer"] == "" {
+			if s.ctx.Intel.RecordHTTPSplitStream(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, host, method, time.Now()) {
+				isXHTTP = true
+			}
+		}
 		isNaiveProxy := isConnect && (headers["padding"] != "" || headers["proxy-authorization"] != "")
 
 		s.reqDone = true

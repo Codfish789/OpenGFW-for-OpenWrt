@@ -74,6 +74,12 @@ type hopTracker struct {
 	lastTouch time.Time
 }
 
+type splitPairObs struct {
+	sawGET    bool
+	sawPOST   bool
+	lastTouch time.Time
+}
+
 // Hub implements pkg/intel.Hub with strict memory bounds, concurrency caps,
 // startup warmup grace, offline IP/Domain lists, V2Ray geoip/geosite databases,
 // and runtime dynamic IP blocklisting.
@@ -96,6 +102,9 @@ type Hub struct {
 
 	hopMu       sync.Mutex
 	hopTrackers map[string]*hopTracker
+
+	splitMu    sync.Mutex
+	splitPairs map[string]splitPairObs
 
 	listMu      sync.RWMutex
 	ipLists     map[string]*IPSet
@@ -175,6 +184,7 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		verifyCache:   make(map[string]*verifyEntry, 128),
 		lookupCache:   make(map[string]*lookupEntry, 64),
 		hopTrackers:   make(map[string]*hopTracker, 128),
+		splitPairs:    make(map[string]splitPairObs, 64),
 		ipLists:       make(map[string]*IPSet),
 		domainLists:   make(map[string]*DomainTrie),
 		accel:         newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
@@ -816,6 +826,44 @@ func (h *Hub) RecordUDPPort(srcIP, dstIP net.IP, dstPort uint16, now time.Time) 
 	tr.obs = kept
 	distinct := len(tr.obs)
 	return distinct, distinct >= h.cfg.PortHopThreshold
+}
+
+// RecordHTTPSplitStream correlates paired streaming GET + POST connections to the same
+// host within a 5-second window (characteristic of XHTTP / SplitHTTP packet-up / stream-up).
+func (h *Hub) RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, now time.Time) bool {
+	if srcIP == nil || dstIP == nil || host == "" {
+		return false
+	}
+	if method != "GET" && method != "POST" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-5 * time.Second)
+	key := srcIP.String() + "|" + dstIP.String() + "|" + normalizeDomain(host)
+
+	h.splitMu.Lock()
+	defer h.splitMu.Unlock()
+	if len(h.splitPairs) >= 2048 {
+		for k, v := range h.splitPairs {
+			if v.lastTouch.Before(cutoff) {
+				delete(h.splitPairs, k)
+			}
+		}
+	}
+	obs := h.splitPairs[key]
+	if obs.lastTouch.Before(cutoff) {
+		obs = splitPairObs{}
+	}
+	if method == "GET" {
+		obs.sawGET = true
+	} else {
+		obs.sawPOST = true
+	}
+	obs.lastTouch = now
+	h.splitPairs[key] = obs
+	return obs.sawGET && obs.sawPOST
 }
 
 func (h *Hub) IsKnownCDN(ip net.IP) bool {

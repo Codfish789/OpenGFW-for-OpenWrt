@@ -39,6 +39,7 @@ var SHIELDS = [
 	['tuic',         'TUIC v4 / v5 (QUIC Proxy)',   'QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation', true, false],
 	['anytls',       'AnyTLS / ShadowTLS v3',       'Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)', true, false],
 	['xhttp',        'XHTTP / SplitHTTP / NaiveProxy', 'Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding', false, false],
+	['mieru',        'Mieru (TCP / UDP Proxy)',     'Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping', true, false],
 	['fet',          'TCP Fully Encrypted (FET)',   'Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP', false, false],
 	['udp_fet',      'UDP Fully Encrypted',         'AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)', true, false],
 	['trojan',       'Trojan / TLS-in-TLS',         'Post-handshake TLS-in-TLS burst sequence detection', false, false],

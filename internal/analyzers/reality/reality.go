@@ -10,85 +10,175 @@ import (
 )
 
 const (
-	maxBuffer            = 16384
-	scoreDetectedThresh  = 70
-	scoreSuspectThresh   = 45
-	highSessionEntropy   = 3.8 // 32-byte random/encrypted SessionID typically >= 4.2 bits/byte
+	maxBuffer           = 16384
+	scoreDetectedThresh = 70
+	scoreSuspectThresh  = 45
+	highSessionEntropy  = 3.8 // 32-byte random/encrypted SessionID typically >= 4.2 bits/byte
 )
 
-// Analyzer detects VLESS+REALITY and SNI-spoofing TLS tunnels by correlating
-// TLS 1.3 handshake features with the router's live DNS-SNI-IP intelligence hub.
+// Analyzer detects VLESS+REALITY, ShadowTLS v3, and SNI-spoofing TLS 1.3 tunnels
+// by correlating ClientHello & ServerHello (JA4/JA4S, TLS 1.3 SessionID echo) with
+// the router's live DNS-SNI-IP intelligence hub while exempting game accelerators.
 type Analyzer struct{}
 
 var _ pkganalyzer.TCPAnalyzer = (*Analyzer)(nil)
 
 func (a *Analyzer) Name() string   { return "reality" }
-func (a *Analyzer) ByteLimit() int { return maxBuffer }
+func (a *Analyzer) ByteLimit() int { return maxBuffer * 2 }
 
 func (a *Analyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
 	return &stream{ctx: ctx}
 }
 
 type stream struct {
-	ctx pkganalyzer.Context
-	buf []byte
+	ctx                pkganalyzer.Context
+	cBuf               []byte
+	sBuf               []byte
+	chDone             bool
+	ch                 tlsanalyzer.ClientHelloInfo
+	score              int
+	reason             string
+	consistency        pkgintel.SNIConsistency
+	nonStdPort         bool
+	tls13AuthSID       bool
+	serverTLS13        bool
+	serverSessionEcho  bool
+	ja4s               string
+	shadowTLSSuspect   bool
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
 	if skip != 0 {
 		return nil, true
 	}
-	if dir != pkganalyzer.DirClientToServer || len(data) == 0 {
+	if len(data) == 0 {
 		return nil, false
 	}
-	if len(s.buf)+len(data) > maxBuffer {
-		return nil, true
-	}
-	s.buf = append(s.buf, data...)
 
-	body, needMore, invalid := tlsanalyzer.ExtractClientHelloFromRecords(s.buf)
-	if invalid {
-		return nil, true
-	}
-	if needMore {
-		return nil, false
-	}
-	ch, ok := tlsanalyzer.ParseClientHello(body)
-	if !ok {
-		return nil, true
-	}
+	// Stage 1: Parse ClientHello
+	if !s.chDone {
+		if dir != pkganalyzer.DirClientToServer {
+			return nil, false
+		}
+		if len(s.cBuf)+len(data) > maxBuffer {
+			return nil, true
+		}
+		s.cBuf = append(s.cBuf, data...)
 
-	// Private/LAN TLS traffic is exempted to avoid interfering with local services.
-	if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
-		return &protocol.PropUpdate{
-			Op: protocol.UpdateReplace,
-			Props: protocol.Props{
-				"detected":        false,
-				"suspect":         false,
-				"score":           0,
-				"sni":             ch.SNI,
-				"sni_consistency": string(pkgintel.SNIConsistent),
-				"reason":          "private_destination",
-			},
-		}, true
-	}
-	// Verified commercial game accelerators & game services are exempted unless spoofing an unrelated SNI.
-	if s.ctx.Intel != nil {
-		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ch.SNI); matched {
+		body, needMore, invalid := tlsanalyzer.ExtractClientHelloFromRecords(s.cBuf)
+		if invalid {
+			return nil, true
+		}
+		if needMore {
+			return nil, false
+		}
+		ch, ok := tlsanalyzer.ParseClientHello(body)
+		if !ok {
+			return nil, true
+		}
+		s.ch = ch
+		s.chDone = true
+		s.cBuf = nil
+
+		// Private/LAN TLS traffic is exempted to avoid interfering with local services.
+		if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
 			return &protocol.PropUpdate{
 				Op: protocol.UpdateReplace,
 				Props: protocol.Props{
 					"detected":        false,
 					"suspect":         false,
 					"score":           0,
+					"confidence":      "none",
 					"sni":             ch.SNI,
 					"sni_consistency": string(pkgintel.SNIConsistent),
-					"reason":          "exempt_game_accel_" + vendor,
+					"reason":          "private_destination",
 				},
 			}, true
 		}
+		// Verified commercial game accelerators & game services are exempted.
+		if s.ctx.Intel != nil {
+			if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ch.SNI); matched {
+				return &protocol.PropUpdate{
+					Op: protocol.UpdateReplace,
+					Props: protocol.Props{
+						"detected":        false,
+						"suspect":         false,
+						"score":           0,
+						"confidence":      "none",
+						"sni":             ch.SNI,
+						"sni_consistency": string(pkgintel.SNIConsistent),
+						"reason":          "exempt_game_accel_" + vendor,
+					},
+				}, true
+			}
+		}
+
+		s.scoreClientHello()
+
+		// Fast-path decision:
+		//  - Confirmed high-confidence mismatch (score >= 70) -> emit and finish immediately!
+		//  - Clean consistent SNI (score == 0 or consistent) -> emit and finish immediately!
+		//  - Borderline/suspect TLS 1.3 (e.g., bare-IP + non-std port) -> wait for ServerHello
+		//    to verify TLS 1.3 negotiation & SessionID echo (eliminates TLS 1.2 false positives!).
+		if s.score >= scoreDetectedThresh || s.consistency == pkgintel.SNIConsistent || s.score < 30 || !ch.SupportsTLS13() {
+			return s.buildProps(), true
+		}
+		return s.buildProps(), false
 	}
 
+	// Stage 2: Correlate ServerHello for borderline TLS 1.3 candidates.
+	if dir != pkganalyzer.DirServerToClient {
+		return nil, false
+	}
+	if len(s.sBuf)+len(data) > maxBuffer {
+		return s.buildProps(), true
+	}
+	s.sBuf = append(s.sBuf, data...)
+	body, needMore, invalid := tlsanalyzer.ExtractHandshakeFromRecords(s.sBuf, tlsanalyzer.HandshakeServerHi)
+	if invalid {
+		return s.buildProps(), true
+	}
+	if needMore {
+		return nil, false
+	}
+	sh, ok := tlsanalyzer.ParseServerHello(body)
+	if !ok {
+		return s.buildProps(), true
+	}
+	s.sBuf = nil
+	isTLS13 := sh.SelectedVersion == 0x0304
+	s.serverTLS13 = isTLS13
+	s.ja4s = sh.JA4S
+	if len(s.ch.SessionID) == 32 && len(sh.SessionID) == 32 && string(s.ch.SessionID) == string(sh.SessionID) {
+		s.serverSessionEcho = true
+	}
+
+	if !isTLS13 {
+		// VLESS+REALITY strictly requires TLS 1.3. A server negotiating TLS 1.2 cannot
+		// be REALITY -> clear suspect score to eliminate TLS 1.2 legacy server false positives!
+		s.score = 0
+		s.reason = "downgraded_tls12_not_reality"
+	} else if s.serverSessionEcho && s.tls13AuthSID && s.consistency == pkgintel.SNIBareIP && s.nonStdPort {
+		// Confirmed bidirectional TLS 1.3 + 32B SessionID echo + bare IP + non-standard port.
+		s.score += 15
+		if s.score > 100 {
+			s.score = 100
+		}
+		s.reason = "bare_ip_nonstd_tls13_server_echo"
+	} else if isTLS13 && !s.serverSessionEcho && len(s.ch.SessionID) == 32 {
+		// Non-RFC8446 SessionID echo mismatch in TLS 1.3 can indicate custom TLS relay / ShadowTLS tampering.
+		s.shadowTLSSuspect = true
+		s.score += 10
+		if s.score > 100 {
+			s.score = 100
+		}
+	}
+
+	return s.buildProps(), true
+}
+
+func (s *stream) scoreClientHello() {
+	ch := s.ch
 	score := 0
 	reason := "normal"
 	consistency := pkgintel.SNIUnknown
@@ -100,11 +190,9 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 
 	switch consistency {
 	case pkgintel.SNIMismatch:
-		// Strongest signal: SNI belongs to a different domain/owner than dst_ip.
 		score += 70
 		reason = consistencyDetail
 	case pkgintel.SNIBareIP:
-		// During cold-start warmup grace, LAN devices may still hold pre-startup OS DNS caches.
 		if s.ctx.Intel != nil && s.ctx.Intel.InWarmup() {
 			score += 15
 			reason = "bare_ip_warmup_grace"
@@ -116,14 +204,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 
 	// VLESS+REALITY mandates TLS 1.3 and embeds its encrypted auth token in the 32-byte SessionID.
 	tls13HighEntropySID := ch.SupportsTLS13() && len(ch.SessionID) == 32 && ch.SessionIDEntropy >= highSessionEntropy
-	if tls13HighEntropySID {
+	if tls13HighEntropySID && consistency != pkgintel.SNIConsistent {
 		score += 15
 	}
 
 	// Borrowed public SNI sent to an uncommon TCP port (not 443/8443/993/995/465/853).
 	nonStdPort := !isStandardTLSPort(s.ctx.Flow.DstPort)
 	if nonStdPort && ch.SNI != "" && consistency != pkgintel.SNIConsistent {
-		score += 20
+		score += 15
 		if reason == "normal" {
 			reason = "non_standard_port_sni"
 		}
@@ -138,27 +226,51 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	if score > 100 {
 		score = 100
 	}
+	s.score = score
+	s.reason = reason
+	s.consistency = consistency
+	s.nonStdPort = nonStdPort
+	s.tls13AuthSID = tls13HighEntropySID
+}
 
-	props := protocol.Props{
-		"detected":          score >= scoreDetectedThresh,
-		"suspect":           score >= scoreSuspectThresh,
-		"score":             score,
-		"reason":            reason,
-		"sni":               ch.SNI,
-		"ja4":               ch.JA4,
-		"sni_consistency":   string(consistency),
-		"sni_mismatch":      consistency == pkgintel.SNIMismatch,
-		"bare_ip":           consistency == pkgintel.SNIBareIP,
-		"non_standard_port": nonStdPort,
-		"tls13_auth_sid":    tls13HighEntropySID,
-		"session_entropy":   ch.SessionIDEntropy,
-		"ech":               ch.HasECH,
+func (s *stream) buildProps() *protocol.PropUpdate {
+	conf := "none"
+	switch {
+	case s.score >= 85:
+		conf = "high"
+	case s.score >= scoreDetectedThresh:
+		conf = "medium"
+	case s.score >= scoreSuspectThresh:
+		conf = "low"
 	}
-	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: props}, true
+	return &protocol.PropUpdate{
+		Op: protocol.UpdateReplace,
+		Props: protocol.Props{
+			"detected":            s.score >= scoreDetectedThresh,
+			"suspect":             s.score >= scoreSuspectThresh,
+			"score":               s.score,
+			"confidence":          conf,
+			"reason":              s.reason,
+			"sni":                 s.ch.SNI,
+			"ja4":                 s.ch.JA4,
+			"ja4s":                s.ja4s,
+			"server_tls13":        s.serverTLS13,
+			"server_session_echo": s.serverSessionEcho,
+			"shadowtls_suspect":   s.shadowTLSSuspect,
+			"sni_consistency":     string(s.consistency),
+			"sni_mismatch":        s.consistency == pkgintel.SNIMismatch,
+			"bare_ip":             s.consistency == pkgintel.SNIBareIP,
+			"non_standard_port":   s.nonStdPort,
+			"tls13_auth_sid":      s.tls13AuthSID,
+			"session_entropy":     s.ch.SessionIDEntropy,
+			"ech":                 s.ch.HasECH,
+		},
+	}
 }
 
 func (s *stream) Close(_ bool) *protocol.PropUpdate {
-	s.buf = nil
+	s.cBuf = nil
+	s.sBuf = nil
 	return nil
 }
 
