@@ -38,15 +38,16 @@ type DoctorReport struct {
 
 // DoctorOptions supplies runtime paths/context (injectable for deterministic unit tests).
 type DoctorOptions struct {
-	Backend        string
-	RoutingEnabled bool
-	SysModuleDir   string // defaults to /sys/module
-	ProcModules    string // defaults to /proc/modules
-	RPFilterPath   string // defaults to /proc/sys/net/ipv4/conf/all/rp_filter
+	Backend            string
+	RoutingEnabled     bool
+	SysModuleDir       string // defaults to /sys/module
+	ProcModules        string // defaults to /proc/modules
+	RPFilterPath       string // defaults to /proc/sys/net/ipv4/conf/all/rp_filter
+	FirewallConfigPath string // defaults to /etc/config/firewall
 }
 
 // RunDoctor performs safe, strictly read-only environment checks on router kernel
-// modules, Netfilter tools, and multi-WAN rp_filter readiness.
+// modules, Netfilter tools, flow offloading, and multi-WAN rp_filter readiness.
 func RunDoctor(opts DoctorOptions) DoctorReport {
 	if opts.SysModuleDir == "" {
 		opts.SysModuleDir = "/sys/module"
@@ -56,6 +57,9 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 	}
 	if opts.RPFilterPath == "" {
 		opts.RPFilterPath = "/proc/sys/net/ipv4/conf/all/rp_filter"
+	}
+	if opts.FirewallConfigPath == "" {
+		opts.FirewallConfigPath = "/etc/config/firewall"
 	}
 
 	rep := DoctorReport{
@@ -228,7 +232,49 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 		}
 	}
 
+	// 7. OpenWrt Flow Offloading / HWNAT check (can bypass multi-turn DPI analyzers).
+	if rawFW, err := os.ReadFile(opts.FirewallConfigPath); err == nil {
+		swOffload, hwOffload := detectFlowOffload(string(rawFW))
+		if hwOffload || swOffload {
+			mode := "software flow_offloading"
+			if hwOffload {
+				mode = "hardware flow_offloading_hw"
+			}
+			rep.Checks = append(rep.Checks, DiagnosticCheck{
+				Name:   "flow_offload",
+				Status: StatusWarn,
+				Detail: mode + " enabled in firewall config; established packets may bypass multi-turn DPI (Trojan/AnyTLS/Mieru)",
+			})
+		} else {
+			rep.Checks = append(rep.Checks, DiagnosticCheck{
+				Name:   "flow_offload",
+				Status: StatusOK,
+				Detail: "flow offloading disabled (full multi-turn DPI visibility)",
+			})
+		}
+	}
+
 	return rep
+}
+
+func detectFlowOffload(uciText string) (sw, hw bool) {
+	for _, line := range strings.Split(uciText, "\n") {
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "#") {
+			continue
+		}
+		fields := strings.Fields(s)
+		if len(fields) >= 3 && fields[0] == "option" {
+			val := strings.Trim(fields[2], "'\"")
+			if fields[1] == "flow_offloading" && val == "1" {
+				sw = true
+			}
+			if fields[1] == "flow_offloading_hw" && val == "1" {
+				hw = true
+			}
+		}
+	}
+	return sw, hw
 }
 
 func readProcModules(path string) map[string]struct{} {

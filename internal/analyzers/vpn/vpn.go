@@ -42,6 +42,7 @@ type wgIndexSlot struct {
 type wgStream struct {
 	ctx     pkganalyzer.Context
 	invalid int
+	awgPkts int
 	ring    [8]wgIndexSlot
 	ringPos int
 }
@@ -60,6 +61,50 @@ func (s *wgStream) matchesOppositeIndex(idx uint32, dir pkganalyzer.Direction) b
 	return false
 }
 
+// tryAmneziaWG detects AmneziaWG obfuscated WireGuard handshakes:
+// clients may prepend Jc random junk UDP packets, then send an Initiation
+// (>= 148B, custom 4-byte H1 magic) with a random 32-bit sender_index at [4:8],
+// which the server echoes verbatim at [8:12] of its Response (>= 92B, custom H2).
+func (s *wgStream) tryAmneziaWG(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
+	switch s.ctx.Flow.DstPort {
+	case 53, 67, 68, 123, 161, 443, 500, 1701, 4500, 5353:
+		return nil, true
+	}
+	s.awgPkts++
+	if s.awgPkts > 12 {
+		return nil, true
+	}
+	if len(p) < 92 || len(p) > 1280 {
+		return nil, false
+	}
+	// Skip QUIC Long Header and DTLS handshakes.
+	if (p[0]&0x80) != 0 && len(p) >= 6 && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x01 {
+		return nil, true
+	}
+	if dir == pkganalyzer.DirClientToServer && len(p) >= 148 {
+		sender := binary.LittleEndian.Uint32(p[4:8])
+		if sender != 0 && sender != 0xffffffff && sender != 0x01000000 {
+			s.recordIndex(sender, dir)
+		}
+		return nil, false
+	}
+	if dir == pkganalyzer.DirServerToClient && len(p) >= 92 {
+		receiver := binary.LittleEndian.Uint32(p[8:12])
+		if receiver != 0 && receiver != 0xffffffff && s.matchesOppositeIndex(receiver, dir) {
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateReplace,
+				Props: protocol.Props{
+					"detected":      true,
+					"variant":       "amneziawg",
+					"stage":         "handshake_response",
+					"index_matched": true,
+				},
+			}, true
+		}
+	}
+	return nil, false
+}
+
 func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
 	if s.ctx.Intel != nil {
 		if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
@@ -67,8 +112,7 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		}
 	}
 	if len(p) < 16 || p[1] != 0 || p[2] != 0 || p[3] != 0 {
-		s.invalid++
-		return nil, s.invalid >= 4
+		return s.tryAmneziaWG(dir, p)
 	}
 	msgType := p[0]
 	props := protocol.Props{"detected": true, "message_type": int(msgType)}
@@ -76,8 +120,7 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 	switch msgType {
 	case wgTypeInit:
 		if len(p) != 148 {
-			s.invalid++
-			return nil, s.invalid >= 4
+			return s.tryAmneziaWG(dir, p)
 		}
 		sender := binary.LittleEndian.Uint32(p[4:8])
 		s.recordIndex(sender, dir)
@@ -85,8 +128,7 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		props["sender_index"] = sender
 	case wgTypeResp:
 		if len(p) != 92 {
-			s.invalid++
-			return nil, s.invalid >= 4
+			return s.tryAmneziaWG(dir, p)
 		}
 		sender := binary.LittleEndian.Uint32(p[4:8])
 		receiver := binary.LittleEndian.Uint32(p[8:12])
@@ -95,21 +137,18 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
 	case wgTypeCookie:
 		if len(p) != 64 {
-			s.invalid++
-			return nil, s.invalid >= 4
+			return s.tryAmneziaWG(dir, p)
 		}
 		props["stage"] = "cookie_reply"
 	case wgTypeData:
 		if len(p) < 32 || len(p)%16 != 0 {
-			s.invalid++
-			return nil, s.invalid >= 4
+			return s.tryAmneziaWG(dir, p)
 		}
 		receiver := binary.LittleEndian.Uint32(p[4:8])
 		props["stage"] = "transport_data"
 		props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
 	default:
-		s.invalid++
-		return nil, s.invalid >= 4
+		return s.tryAmneziaWG(dir, p)
 	}
 
 	s.invalid = 0

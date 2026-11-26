@@ -27,6 +27,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/dataplane"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/engine"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/i18n"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/modifiers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
@@ -67,7 +68,7 @@ func main() {
 		usage()
 		return
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
+		fmt.Fprintf(os.Stderr, "%s\n\n", i18n.T(i18n.Detect(), "cli.unknown", sub))
 		usage()
 		os.Exit(2)
 	}
@@ -78,14 +79,17 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `OpenGFW-for-OpenWrt (opengfwd %s) — Enterprise Router DPI & Multi-WAN Policy Firewall
+	loc := i18n.Detect()
+	fmt.Fprintf(os.Stderr, `%s
 
-Usage:
+%s
   opengfwd run      -c <config.yaml> [-r <rules.yaml>]
   opengfwd validate -c <config.yaml> [-r <rules.yaml>]
   opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
   opengfwd version
-`, Version)
+
+%s
+`, i18n.T(loc, "cli.title", Version), i18n.T(loc, "cli.usage"), i18n.T(loc, "cli.lang_tip"))
 }
 
 func newLogger(cfg config.AuditConfig) *slog.Logger {
@@ -156,6 +160,9 @@ func cmdValidate(args []string) error {
 	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
 		return fmt.Errorf("validate offline IP/domain lists: %w", err)
 	}
+	if err := hub.ReloadAccessLists(cfg.Intel.WhitelistEntries, cfg.Intel.BlacklistEntries, cfg.Intel.WhitelistFile, cfg.Intel.BlacklistFile); err != nil {
+		return fmt.Errorf("validate global whitelist/blacklist: %w", err)
+	}
 	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {
 		return fmt.Errorf("validate geoip/geosite databases: %w", err)
 	}
@@ -168,8 +175,9 @@ func cmdValidate(args []string) error {
 	for _, a := range pol.ActiveAnalyzers() {
 		names = append(names, a.Name())
 	}
-	fmt.Printf("OK: mode=%s wan_targets=%d active_analyzers=%v\n",
-		pol.Mode(), len(cfg.Routing.Targets), names)
+	gs := hub.GeoStats()
+	fmt.Println(i18n.T(i18n.Detect(), "cli.val_ok",
+		pol.Mode(), len(cfg.Routing.Targets), gs.WhitelistIPs+gs.WhitelistDomains, gs.BlacklistIPs+gs.BlacklistDomains, names))
 	return nil
 }
 
@@ -198,6 +206,9 @@ func cmdRun(args []string) error {
 	hub := intel.NewHub(cfg.Intel, pktIO.ProtectedDialContext)
 	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
 		return fmt.Errorf("load offline IP/domain lists: %w", err)
+	}
+	if err := hub.ReloadAccessLists(cfg.Intel.WhitelistEntries, cfg.Intel.BlacklistEntries, cfg.Intel.WhitelistFile, cfg.Intel.BlacklistFile); err != nil {
+		return fmt.Errorf("load global whitelist/blacklist: %w", err)
 	}
 	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {
 		return fmt.Errorf("load geoip/geosite databases: %w", err)
@@ -244,6 +255,9 @@ func cmdRun(args []string) error {
 		}
 		if err := hub.ReloadLists(newCfg.Intel.IPLists, newCfg.Intel.DomainLists); err != nil {
 			return fmt.Errorf("reload offline IP/domain lists: %w", err)
+		}
+		if err := hub.ReloadAccessLists(newCfg.Intel.WhitelistEntries, newCfg.Intel.BlacklistEntries, newCfg.Intel.WhitelistFile, newCfg.Intel.BlacklistFile); err != nil {
+			return fmt.Errorf("reload global whitelist/blacklist: %w", err)
 		}
 		if err := hub.ReloadGeoData(newCfg.Intel.GeoIPFile, newCfg.Intel.GeoSiteFile); err != nil {
 			return fmt.Errorf("reload geoip/geosite databases: %w", err)

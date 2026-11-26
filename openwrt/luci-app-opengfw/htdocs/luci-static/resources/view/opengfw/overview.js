@@ -39,24 +39,34 @@ var callTimeSeries = rpc.declare({
 	expect: { points: [] }
 });
 
-var SHIELDS = [
-	['game_accel',   'Game Accelerators (Anti-FP)', 'UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)', false, true],
-	['reality',      'VLESS + REALITY',             'DNS-SNI-IP consistency + TLS 1.3 SessionID entropy', true, false],
-	['hysteria2',    'Hysteria 2 (QUIC / Salamander)', 'QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET', true, false],
-	['tuic',         'TUIC v4 / v5 (QUIC Proxy)',   'QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation', true, false],
-	['anytls',       'AnyTLS / ShadowTLS v3',       'Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)', true, false],
-	['xhttp',        'XHTTP / SplitHTTP / NaiveProxy', 'Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding', false, false],
-	['mieru',        'Mieru (TCP / UDP Proxy)',     'Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping', true, false],
-	['fet',          'TCP Fully Encrypted (FET)',   'Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP', false, false],
-	['udp_fet',      'UDP Fully Encrypted',         'AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)', true, false],
-	['trojan',       'Trojan / TLS-in-TLS',         'Post-handshake TLS-in-TLS burst sequence detection', false, false],
-	['wireguard',    'WireGuard VPN',               'Noise_IKpsk2 handshake & index correlation', false, false],
-	['openvpn',      'OpenVPN (TCP & UDP)',         'Control Hard-Reset handshake state machine', false, false],
-	['ipsec',        'IPsec / L2TP / PPTP',         'IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)', false, false],
-	['socks',        'SOCKS4 / SOCKS5 Proxy',       'Full SOCKS4/4a/5 state machine (addr/port/user)', false, false],
-	['http_connect', 'HTTP CONNECT Tunnel',         'HTTP proxy CONNECT tunnel detection', false, false],
-	['ssh',          'Outbound SSH Tunnel',         'Bidirectional RFC 4253 SSH version banner detection', false, false]
-];
+function getShields() {
+	return [
+		['game_accel',   _('Game Accelerators (Anti-FP)'),     _('UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)'), false, true],
+		['reality',      _('VLESS + REALITY'),                 _('DNS-SNI-IP consistency + TLS 1.3 SessionID entropy'), true, false],
+		['hysteria2',    _('Hysteria 2 (QUIC / Salamander)'),  _('QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET'), true, false],
+		['tuic',         _('TUIC v4 / v5 (QUIC Proxy)'),       _('QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation'), true, false],
+		['anytls',       _('AnyTLS / ShadowTLS v3'),           _('Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)'), true, false],
+		['xhttp',        _('XHTTP / SplitHTTP / NaiveProxy'),  _('Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding'), false, false],
+		['mieru',        _('Mieru (TCP / UDP Proxy)'),         _('Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping'), true, false],
+		['fet',          _('TCP Fully Encrypted (FET)'),       _('Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP'), false, false],
+		['udp_fet',      _('UDP Fully Encrypted'),             _('AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)'), true, false],
+		['trojan',       _('Trojan / TLS-in-TLS'),             _('Post-handshake TLS-in-TLS burst sequence detection'), false, false],
+		['wireguard',    _('WireGuard / AmneziaWG VPN'),       _('Noise_IKpsk2 & AmneziaWG obfuscated handshake index correlation'), false, false],
+		['openvpn',      _('OpenVPN (TCP & UDP)'),             _('Control Hard-Reset handshake state machine'), false, false],
+		['ipsec',        _('IPsec / L2TP / PPTP'),             _('IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)'), false, false],
+		['socks',        _('SOCKS4 / SOCKS5 Proxy'),           _('Full SOCKS4/4a/5 state machine (addr/port/user)'), false, false],
+		['http_connect', _('HTTP CONNECT Tunnel'),             _('HTTP proxy CONNECT tunnel detection'), false, false],
+		['ssh',          _('Outbound SSH Tunnel'),             _('Bidirectional RFC 4253 SSH version banner detection'), false, false]
+	];
+}
+
+function modeLabel(mode) {
+	if (mode === 'smart') return _('Smart');
+	if (mode === 'audit') return _('Audit Only');
+	if (mode === 'strict') return _('Strict');
+	if (mode === 'stopped') return _('STOPPED');
+	return (mode || '-').toUpperCase();
+}
 
 function formatBytesMB(b) {
 	if (!b || b <= 0) return '0.0 MB';
@@ -128,7 +138,7 @@ function renderStatusCard(st) {
 			])
 		]),
 		E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:10px; margin-top:12px;' }, [
-			statBox(_('Mode'), (st.mode || '-').toUpperCase()),
+			statBox(_('Mode'), modeLabel(st.mode)),
 			statBox(_('Packets'), stats.packets_total || 0),
 			statBox(_('Streams'), stats.streams_total || 0),
 			statBox(_('Blocked'), stats.blocked_total || 0),
@@ -136,7 +146,9 @@ function renderStatusCard(st) {
 			statBox(_('Audit Only'), stats.audit_only_total || 0),
 			statBox(_('Active PBR'), st.active_routes_count || 0),
 			statBox(_('DNS Cache'), st.dns_cache_entries || 0),
-			statBox(_('Dyn Blocklist'), st.blocked_ips_count || 0)
+			statBox(_('Dyn Blocklist'), st.blocked_ips_count || 0),
+			statBox(_('Whitelist'), ((st.geo && ((st.geo.whitelist_ips || 0) + (st.geo.whitelist_domains || 0))) || 0)),
+			statBox(_('Blacklist'), ((st.geo && ((st.geo.blacklist_ips || 0) + (st.geo.blacklist_domains || 0))) || 0))
 		]),
 		renderProtocolHits(stats.protocol_hits || {})
 	]);
@@ -293,7 +305,7 @@ return view.extend({
 		o.default = '1';
 
 		// Protocol Shield Matrix
-		SHIELDS.forEach(function(item) {
+		getShields().forEach(function(item) {
 			var id = item[0], title = item[1], desc = item[2], hasStrict = item[3], allowOption = item[4];
 			var ps = m.section(form.NamedSection, id, 'shield', title, desc);
 			ps.anonymous = false;

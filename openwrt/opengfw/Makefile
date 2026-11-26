@@ -42,6 +42,8 @@ endef
 define Package/opengfw/conffiles
 /etc/config/opengfw
 /etc/opengfw/custom-rules.yaml
+/etc/opengfw/whitelist.txt
+/etc/opengfw/blacklist.txt
 endef
 
 define Package/opengfw/install
@@ -62,6 +64,8 @@ define Package/opengfw/install
 
 	$(INSTALL_DIR) $(1)/etc/opengfw
 	$(INSTALL_CONF) ./files/custom-rules.yaml $(1)/etc/opengfw/custom-rules.yaml
+	$(INSTALL_CONF) ./files/whitelist.txt $(1)/etc/opengfw/whitelist.txt
+	$(INSTALL_CONF) ./files/blacklist.txt $(1)/etc/opengfw/blacklist.txt
 endef
 
 $(eval $(call GoBinPackage,opengfw))

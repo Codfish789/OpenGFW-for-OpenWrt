@@ -26,6 +26,14 @@
       "path": "opengfw/routing"
     }
   },
+  "admin/services/opengfw/lists": {
+    "title": "Whitelist & Blacklist",
+    "order": 25,
+    "action": {
+      "type": "view",
+      "path": "opengfw/lists"
+    }
+  },
   "admin/services/opengfw/rules": {
     "title": "Rules & Hardening",
     "order": 30,

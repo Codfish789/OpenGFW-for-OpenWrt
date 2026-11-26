@@ -124,6 +124,8 @@ type Hub struct {
 	listMu      sync.RWMutex
 	ipLists     map[string]*IPSet
 	domainLists map[string]*DomainTrie
+	whitelist   *accessList
+	blacklist   *accessList
 	geoIP       *GeoIPDB
 	geoIPPath   string
 	geoSite     *GeoSiteDB
@@ -206,10 +208,13 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		fanoutTrackers: make(map[string]*fanoutTracker, 64),
 		ipLists:       make(map[string]*IPSet),
 		domainLists:   make(map[string]*DomainTrie),
+		whitelist:     newEmptyAccessList(),
+		blacklist:     newEmptyAccessList(),
 		accel:         newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
 		blocked:       make(map[string]pkgintel.BlockedEntry),
 	}
 	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)
+	_ = h.ReloadAccessLists(cfg.WhitelistEntries, cfg.BlacklistEntries, cfg.WhitelistFile, cfg.BlacklistFile)
 	_ = h.ReloadGeoData(cfg.GeoIPFile, cfg.GeoSiteFile)
 	return h
 }
@@ -269,6 +274,14 @@ func (h *Hub) GeoStats() pkgintel.GeoStats {
 	}
 	if h.accel != nil {
 		st.AccelVendorsCount = len(h.accel.vendors)
+	}
+	if h.whitelist != nil {
+		st.WhitelistIPs = h.whitelist.ipCount
+		st.WhitelistDomains = h.whitelist.domainCount
+	}
+	if h.blacklist != nil {
+		st.BlacklistIPs = h.blacklist.ipCount
+		st.BlacklistDomains = h.blacklist.domainCount
 	}
 	return st
 }
@@ -548,6 +561,18 @@ func (h *Hub) DNSCacheSize() int {
 func (h *Hub) IPInList(ip net.IP, listName string) bool {
 	h.listMu.RLock()
 	set := h.ipLists[listName]
+	if set == nil {
+		switch listName {
+		case "whitelist":
+			if h.whitelist != nil {
+				set = h.whitelist.allIPs
+			}
+		case "blacklist":
+			if h.blacklist != nil {
+				set = h.blacklist.allIPs
+			}
+		}
+	}
 	h.listMu.RUnlock()
 	return set.Contains(ip)
 }
@@ -555,6 +580,18 @@ func (h *Hub) IPInList(ip net.IP, listName string) bool {
 func (h *Hub) DomainInList(domain, listName string) bool {
 	h.listMu.RLock()
 	trie := h.domainLists[listName]
+	if trie == nil {
+		switch listName {
+		case "whitelist":
+			if h.whitelist != nil {
+				trie = h.whitelist.domains
+			}
+		case "blacklist":
+			if h.blacklist != nil {
+				trie = h.blacklist.domains
+			}
+		}
+	}
 	h.listMu.RUnlock()
 	return trie.Matches(domain)
 }

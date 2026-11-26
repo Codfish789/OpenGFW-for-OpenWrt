@@ -36,6 +36,8 @@ case "$1" in
   "export_bundle": {},
   "import_custom_rules": { "content": "" },
   "rollback_custom_rules": {},
+  "save_access_list": { "kind": "whitelist", "content": "" },
+  "add_access_entry": { "kind": "whitelist", "entry": "", "scope": "auto", "note": "" },
   "test_policy": { "src_ip": "", "dst_ip": "", "dst_port": 443, "proto": "tcp", "domain": "", "protocol": "" },
   "set_mode": { "mode": "smart" },
   "clear_audit": {},
@@ -127,10 +129,73 @@ EOF
 			export_bundle)
 				uci_raw="$(cat /etc/config/opengfw 2>/dev/null || true)"
 				rules_raw="$(cat /etc/opengfw/custom-rules.yaml 2>/dev/null || true)"
+				wl_raw="$(cat /etc/opengfw/whitelist.txt 2>/dev/null || true)"
+				bl_raw="$(cat /etc/opengfw/blacklist.txt 2>/dev/null || true)"
 				json_init
 				json_add_string "uci_config" "$uci_raw"
 				json_add_string "custom_rules" "$rules_raw"
+				json_add_string "whitelist_txt" "$wl_raw"
+				json_add_string "blacklist_txt" "$bl_raw"
 				json_dump
+				;;
+			save_access_list)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "whitelist"
+				json_get_var content content ""
+				case "$kind" in
+					whitelist|blacklist)
+						target="/etc/opengfw/${kind}.txt"
+						bak="/var/etc/opengfw/${kind}.txt.bak"
+						mkdir -p /var/etc/opengfw /etc/opengfw
+						[ -f "$target" ] && cp -f "$target" "$bak" 2>/dev/null || true
+						printf '%s\n' "$content" > "$target"
+						if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+							echo "{\"status\":\"saved\",\"kind\":\"${kind}\"}"
+						else
+							[ -f "$bak" ] && cp -f "$bak" "$target" 2>/dev/null || true
+							echo '{"error":"validation failed; automatically rolled back access list"}'
+						fi
+						;;
+					*)
+						echo '{"error":"invalid list kind"}'
+						;;
+				esac
+				;;
+			add_access_entry)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "whitelist"
+				json_get_var entry entry ""
+				json_get_var scope scope "auto"
+				json_get_var note note ""
+				entry="$(printf '%s' "$entry" | tr -cd 'a-zA-Z0-9_.:/*-')"
+				note="$(printf '%s' "$note" | tr -cd 'a-zA-Z0-9_.:/ -')"
+				case "$scope" in auto|src|dst|domain) ;; *) scope="auto" ;; esac
+				case "$kind" in
+					whitelist|blacklist)
+						if [ -z "$entry" ]; then
+							echo '{"error":"empty entry"}'
+						else
+							sid="$(uci add opengfw "$kind")"
+							uci set "opengfw.${sid}.enabled=1"
+							uci set "opengfw.${sid}.entry=${entry}"
+							uci set "opengfw.${sid}.scope=${scope}"
+							[ -n "$note" ] && uci set "opengfw.${sid}.note=${note}"
+							uci commit opengfw
+							if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+								echo "{\"status\":\"added\",\"kind\":\"${kind}\",\"entry\":\"${entry}\"}"
+							else
+								uci delete "opengfw.${sid}" 2>/dev/null || true
+								uci commit opengfw 2>/dev/null || true
+								echo '{"error":"validation failed; entry rejected"}'
+							fi
+						fi
+						;;
+					*)
+						echo '{"error":"invalid list kind"}'
+						;;
+				esac
 				;;
 			import_custom_rules)
 				read -r input

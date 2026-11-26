@@ -84,8 +84,47 @@ func TestIsPrivateOrSpecialIPAndNFTBlockScript(t *testing.T) {
 	script := BuildNFTBlockEnforcerScript(true)
 	if !strings.Contains(script, "table inet opengfw_block") ||
 		!strings.Contains(script, "set blocked_v4") ||
+		!strings.Contains(script, "set blocked_pair_v4") ||
+		!strings.Contains(script, "ip saddr . ip daddr @blocked_pair_v4") ||
 		!strings.Contains(script, "reject with tcp reset") ||
 		strings.Contains(script, "queue num") {
 		t.Fatalf("unexpected zero-kmod nft block enforcer script:\n%s", script)
+	}
+}
+
+func TestIPv6ExtensionHeaderStreamID(t *testing.T) {
+	// IPv6 (40B) + Hop-by-Hop Ext Header (8B, next=44) + Fragment Header (8B, next=6 TCP) + 4B TCP ports.
+	pkt := make([]byte, 40+8+8+4)
+	pkt[0] = 0x60
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(8+8+4))
+	pkt[6] = 0 // Hop-by-Hop
+	copy(pkt[8:24], net.ParseIP("2001:db8::1").To16())
+	copy(pkt[24:40], net.ParseIP("2606:4700::1111").To16())
+	// Hop-by-Hop header: next=44 (Fragment), hdrExtLen=0 => (0+1)*8 = 8B
+	pkt[40] = 44
+	pkt[41] = 0
+	// Fragment header: next=6 (TCP), 8B
+	pkt[48] = 6
+	// TCP ports: 54321 -> 443
+	binary.BigEndian.PutUint16(pkt[56:58], 54321)
+	binary.BigEndian.PutUint16(pkt[58:60], 443)
+
+	meta, ok := ComputeCanonicalStreamID(pkt)
+	if !ok || meta.Proto != 6 || meta.SrcPort != 54321 || meta.DstPort != 443 {
+		t.Fatalf("failed to traverse IPv6 extension headers: ok=%v meta=%+v", ok, meta)
+	}
+
+	// Reverse packet without extension headers must hash to the exact same canonical StreamID.
+	rev := make([]byte, 40+4)
+	rev[0] = 0x60
+	binary.BigEndian.PutUint16(rev[4:6], 4)
+	rev[6] = 6
+	copy(rev[8:24], net.ParseIP("2606:4700::1111").To16())
+	copy(rev[24:40], net.ParseIP("2001:db8::1").To16())
+	binary.BigEndian.PutUint16(rev[40:42], 443)
+	binary.BigEndian.PutUint16(rev[42:44], 54321)
+	revMeta, ok := ComputeCanonicalStreamID(rev)
+	if !ok || revMeta.StreamID != meta.StreamID {
+		t.Fatalf("IPv6 extension-header stream hash mismatch: %d vs %d", meta.StreamID, revMeta.StreamID)
 	}
 }

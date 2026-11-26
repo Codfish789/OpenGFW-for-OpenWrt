@@ -95,6 +95,30 @@ func ComputeCanonicalStreamID(ipPayload []byte) (ParsedPacketMeta, bool) {
 		srcIP = ipPayload[8:24]
 		dstIP = ipPayload[24:40]
 		l4Off = 40
+		// Walk IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60).
+		for hops := 0; hops < 8; hops++ {
+			switch proto {
+			case 0, 43, 60:
+				if len(ipPayload) < l4Off+2 {
+					return ParsedPacketMeta{}, false
+				}
+				next := ipPayload[l4Off]
+				hdrLen := (int(ipPayload[l4Off+1]) + 1) * 8
+				if l4Off+hdrLen > len(ipPayload) {
+					return ParsedPacketMeta{}, false
+				}
+				proto = next
+				l4Off += hdrLen
+			case 44: // Fragment header (fixed 8 bytes)
+				if len(ipPayload) < l4Off+8 {
+					return ParsedPacketMeta{}, false
+				}
+				proto = ipPayload[l4Off]
+				l4Off += 8
+			default:
+				hops = 8
+			}
+		}
 	default:
 		return ParsedPacketMeta{}, false
 	}
@@ -157,17 +181,25 @@ func IsPrivateOrSpecialIP(ip net.IP) bool {
 // BuildNFTBlockEnforcerScript generates a zero-kmod nftables table (using only stock
 // firewall4 modules: nf_tables, nft_hash, nft_reject) to enforce DPI block decisions
 // when running in AF_PACKET fallback mode on kernels without kmod-nft-queue.
+// Uses composite (src . dst) sets for per-device DPI blocks so whitelisted LAN devices
+// are never collateral-damaged, plus global (dst) sets for manual/blacklist IP blocks.
 func BuildNFTBlockEnforcerScript(rst bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "table inet %s {\n", nftBlockTableName)
 	b.WriteString("  set blocked_v4 {\n    type ipv4_addr\n    flags timeout\n    timeout 10m\n  }\n")
 	b.WriteString("  set blocked_v6 {\n    type ipv6_addr\n    flags timeout\n    timeout 10m\n  }\n")
+	b.WriteString("  set blocked_pair_v4 {\n    type ipv4_addr . ipv4_addr\n    flags timeout\n    timeout 10m\n  }\n")
+	b.WriteString("  set blocked_pair_v6 {\n    type ipv6_addr . ipv6_addr\n    flags timeout\n    timeout 10m\n  }\n")
 	b.WriteString("  chain forward_block {\n")
 	b.WriteString("    type filter hook forward priority filter - 5; policy accept;\n")
 	if rst {
+		b.WriteString("    ip saddr . ip daddr @blocked_pair_v4 meta l4proto tcp counter reject with tcp reset\n")
+		b.WriteString("    ip6 saddr . ip6 daddr @blocked_pair_v6 meta l4proto tcp counter reject with tcp reset\n")
 		b.WriteString("    ip daddr @blocked_v4 meta l4proto tcp counter reject with tcp reset\n")
 		b.WriteString("    ip6 daddr @blocked_v6 meta l4proto tcp counter reject with tcp reset\n")
 	}
+	b.WriteString("    ip saddr . ip daddr @blocked_pair_v4 counter drop\n")
+	b.WriteString("    ip6 saddr . ip6 daddr @blocked_pair_v6 counter drop\n")
 	b.WriteString("    ip daddr @blocked_v4 counter drop\n")
 	b.WriteString("    ip6 daddr @blocked_v6 counter drop\n")
 	b.WriteString("  }\n")

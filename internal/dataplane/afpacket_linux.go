@@ -50,6 +50,7 @@ type AFPacketIO struct {
 	wg             sync.WaitGroup
 	rulesInstalled bool
 	blockedCache   map[string]time.Time
+	blockedPairs   map[string]map[string]struct{} // remoteIP -> set of clientIPs blocked in blocked_pair_v4/v6
 	onBlock        func(net.IP, time.Duration)
 }
 
@@ -115,6 +116,7 @@ func NewAFPacketIO(cfg config.IOConfig, logger *slog.Logger) (*AFPacketIO, error
 		localIPs:        localIPs,
 		protectedDialer: dialer,
 		blockedCache:    make(map[string]time.Time, 256),
+		blockedPairs:    make(map[string]map[string]struct{}, 256),
 	}, nil
 }
 
@@ -292,14 +294,20 @@ func (a *AFPacketIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecisio
 	if !ok || !a.useNFT {
 		return nil
 	}
-	target := ap.dstIP
-	if IsPrivateOrSpecialIP(target) {
-		target = ap.srcIP
-	}
-	if IsPrivateOrSpecialIP(target) {
+	srcPriv := IsPrivateOrSpecialIP(ap.srcIP)
+	dstPriv := IsPrivateOrSpecialIP(ap.dstIP)
+	// Per-device composite block (client . remote) prevents blocking other whitelisted LAN clients!
+	if srcPriv && !dstPriv {
+		a.enforceNFTPairBlock(ap.srcIP, ap.dstIP, 10*time.Minute)
 		return nil
 	}
-	a.enforceNFTBlock(target, 10*time.Minute, true, false)
+	if dstPriv && !srcPriv {
+		a.enforceNFTPairBlock(ap.dstIP, ap.srcIP, 10*time.Minute)
+		return nil
+	}
+	if !dstPriv {
+		a.enforceNFTBlock(ap.dstIP, 10*time.Minute, true, false)
+	}
 	return nil
 }
 
@@ -311,7 +319,7 @@ func (a *AFPacketIO) BlockIPNow(ip net.IP, ttl time.Duration) {
 	a.enforceNFTBlock(ip, ttl, false, true)
 }
 
-// UnblockIPNow immediately removes an IP from the nftables set and local dedupe cache.
+// UnblockIPNow immediately removes an IP from both global and per-device nftables sets.
 func (a *AFPacketIO) UnblockIPNow(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -320,19 +328,96 @@ func (a *AFPacketIO) UnblockIPNow(ip net.IP) bool {
 	a.mu.Lock()
 	_, wasCached := a.blockedCache[key]
 	delete(a.blockedCache, key)
+	clients := make([]string, 0, len(a.blockedPairs[key]))
+	for cli := range a.blockedPairs[key] {
+		clients = append(clients, cli)
+		delete(a.blockedCache, cli+"->"+key)
+	}
+	delete(a.blockedPairs, key)
 	installed := a.rulesInstalled
 	a.mu.Unlock()
 
 	if !installed || !a.useNFT {
-		return wasCached
+		return wasCached || len(clients) > 0
 	}
 	setName := "blocked_v6"
+	pairSet := "blocked_pair_v6"
 	if ip.To4() != nil {
 		setName = "blocked_v4"
+		pairSet = "blocked_pair_v4"
 	}
-	elem := fmt.Sprintf("{ %s }", key)
-	err := exec.Command("nft", "delete", "element", "inet", nftBlockTableName, setName, elem).Run()
-	return wasCached || err == nil
+	removed := wasCached || len(clients) > 0
+	if err := exec.Command("nft", "delete", "element", "inet", nftBlockTableName, setName, fmt.Sprintf("{ %s }", key)).Run(); err == nil {
+		removed = true
+	}
+	for _, cli := range clients {
+		if err := exec.Command("nft", "delete", "element", "inet", nftBlockTableName, pairSet, fmt.Sprintf("{ %s . %s }", cli, key)).Run(); err == nil {
+			removed = true
+		}
+	}
+	return removed
+}
+
+func (a *AFPacketIO) enforceNFTPairBlock(clientIP, remoteIP net.IP, ttl time.Duration) {
+	if clientIP == nil || remoteIP == nil {
+		return
+	}
+	// Ensure matching address family before inserting into concatenated nftables set.
+	c4, r4 := clientIP.To4(), remoteIP.To4()
+	if (c4 != nil) != (r4 != nil) {
+		a.enforceNFTBlock(remoteIP, ttl, true, false)
+		return
+	}
+	cliStr := clientIP.String()
+	remStr := remoteIP.String()
+	pairKey := cliStr + "->" + remStr
+	now := time.Now()
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+
+	a.mu.Lock()
+	if !a.rulesInstalled {
+		a.mu.Unlock()
+		return
+	}
+	if exp, ok := a.blockedCache[pairKey]; ok && now.Before(exp) {
+		a.mu.Unlock()
+		return
+	}
+	if len(a.blockedCache) >= 4096 {
+		for k, exp := range a.blockedCache {
+			if now.After(exp) {
+				delete(a.blockedCache, k)
+			}
+		}
+	}
+	a.blockedCache[pairKey] = now.Add(ttl / 2)
+	if a.blockedPairs[remStr] == nil {
+		a.blockedPairs[remStr] = make(map[string]struct{}, 2)
+	}
+	a.blockedPairs[remStr][cliStr] = struct{}{}
+	cb := a.onBlock
+	a.mu.Unlock()
+
+	pairSet := "blocked_pair_v6"
+	if r4 != nil {
+		pairSet = "blocked_pair_v4"
+	}
+	secs := int(ttl.Seconds())
+	if secs < 10 {
+		secs = 10
+	}
+	elem := fmt.Sprintf("{ %s . %s timeout %ds }", cliStr, remStr, secs)
+	if out, err := exec.Command("nft", "add", "element", "inet", nftBlockTableName, pairSet, elem).CombinedOutput(); err != nil {
+		// Graceful fallback to destination-only set on older kernels without concatenated timeout support.
+		a.logger.Debug("nft pair block fallback to dst set", slog.String("pair", pairKey), slog.String("out", strings.TrimSpace(string(out))))
+		a.enforceNFTBlock(remoteIP, ttl, true, false)
+		return
+	}
+	if cb != nil {
+		cb(remoteIP, ttl)
+	}
 }
 
 func (a *AFPacketIO) enforceNFTBlock(ip net.IP, ttl time.Duration, notify bool, force bool) {

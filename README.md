@@ -1,5 +1,7 @@
 # OpenGFW-for-OpenWrt
 
+**简体中文** | [English](README.en.md)
+
 **企业级、高鲁棒、高度解耦的 OpenWrt / 第三方路由器发行版深度包检测（DPI）与多 WAN 策略路由防火墙。**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -27,7 +29,9 @@
 
 ### 2. 命中后的灵活处置：阻断 **或** 动态路由到其他 WAN 口
 每条协议规则或自定义规则均可自由选择处置动作：
-* **`block` / `drop`**：内核层永久阻断当前流（支持 TCP RST 快速断连），并支持审计界面 **1 键即时动态拉黑 IP（`- Block`）**。
+* **`block` / `drop`**：内核层阻断当前流（支持 TCP RST 快速断连）；在无 `kmod-nft-queue` 的自编译内核上自动降级为**零 kmod `AF_PACKET + nftables` 复合键 `(src . dst)` 设备级封禁**，绝不误伤白名单终端。
+* **全局白名单与黑名单（Access Lists）**：支持 IPv4/IPv6、CIDR、`src:`/`dst:` 方向限定、泛域名与 `full:` 精确域名，既可通过 LuCI 专用「白名单与黑名单」表格逐条配置，也支持批量编辑 `/etc/opengfw/whitelist.txt` & `/etc/opengfw/blacklist.txt`（校验失败自动回滚）；白名单拥有最高优先级，始终优先于黑名单、实时动态封禁与所有 DPI 护盾。
+* **全项目国际化（i18n）**：完整覆盖 LuCI 全部 5 大页面与导航菜单（内置零依赖纯 Go `po2lmo` 编译器，支持 **English / 简体中文 `zh_Hans` / 繁體中文 `zh_Hant` / 日本語 `ja`**，单测门禁确保 100% 词条覆盖）以及 `opengfwd` CLI 多语言输出（`OPENGFW_LANG`）。
 * **`route`（多 WAN 策略路由 PBR + Pre-Route DNS 预分流）**：
   * **零重连首包预分流（Pre-Route DNS-to-PBR）**：当域名或 `geosite` / `geoip` 路由规则存在时，引擎在收到 DNS 应答瞬间即通过纯 Netlink 将解析 IP 预先写入目标 WAN 内核集合，客户端首个 TCP SYN 直接走备用 WAN，实现 **0ms 重连延迟**！
   * **深度协议动态分流**：对 VLESS+REALITY / Hysteria 2 / WireGuard 等协议，命中后通过纯 Netlink（`<50µs`）写入内核 `nftables` set / `ipset`（带 TTL），结合位掩码隔离 `ct mark`、`ip rule` 独立路由表、`rp_filter=2` 与可选 TCP RST 重连，无缝切换出口！

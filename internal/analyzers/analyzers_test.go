@@ -618,4 +618,39 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 	if !donePPTP || pptpUpd == nil || !pptpUpd.Props.Bool("detected") || pptpUpd.Props.String("subtype") != "pptp" {
 		t.Fatalf("PPTP not detected after SYN: done=%v upd=%+v", donePPTP, pptpUpd)
 	}
+
+	// 9. Trojan TLS-in-TLS dual-record C2 (browser with large Cookie: 81B Finished + 480B HTTP GET).
+	trBrowser := (&trojan.Analyzer{}).NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 443}, Intel: hub})
+	trBrowser.Feed(pkganalyzer.DirClientToServer, true, false, 0, buildTLS13ClientHello("trojan.vps.example", []string{"h2"}, true))
+	trBrowser.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(120))
+	trBrowser.Feed(pkganalyzer.DirClientToServer, false, false, 0, append([]byte{20, 3, 3, 0, 1, 1}, makeTLSAppData(53)...))
+	trBrowser.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(580))
+	trBrowser.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(2900))
+	trBrowser.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(81))  // Inner TLS 1.3 Finished
+	trBrowser.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(480)) // Large browser HTTP GET
+	uBr, doneBr := trBrowser.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(500))
+	if !doneBr || uBr == nil || !uBr.Props.Bool("detected") || uBr.Props.String("reason") != "tls_in_tls_dual_record_c2" {
+		t.Fatalf("Trojan dual-record browser C2 not detected: done=%v upd=%+v", doneBr, uBr)
+	}
+
+	// 10. AmneziaWG obfuscated WireGuard handshake (Junk packets + custom H1/H2 + sender_index echo).
+	awg := (&vpn.WireGuardAnalyzer{}).NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 51821}, Intel: hub})
+	for i := 0; i < 3; i++ {
+		junk := make([]byte, 120)
+		_, _ = rand.Read(junk)
+		_, _ = awg.Feed(pkganalyzer.DirClientToServer, junk)
+	}
+	awgInit := make([]byte, 196) // 148 + 48B S1 padding
+	_, _ = rand.Read(awgInit)
+	binary.LittleEndian.PutUint32(awgInit[0:4], 0x12345678) // Custom H1
+	binary.LittleEndian.PutUint32(awgInit[4:8], 0xAABBCCDD) // sender_index
+	_, _ = awg.Feed(pkganalyzer.DirClientToServer, awgInit)
+	awgResp := make([]byte, 128) // 92 + 36B S2 padding
+	_, _ = rand.Read(awgResp)
+	binary.LittleEndian.PutUint32(awgResp[0:4], 0x87654321) // Custom H2
+	binary.LittleEndian.PutUint32(awgResp[8:12], 0xAABBCCDD) // echoed receiver_index
+	awgUpd, doneAWG := awg.Feed(pkganalyzer.DirServerToClient, awgResp)
+	if !doneAWG || awgUpd == nil || !awgUpd.Props.Bool("detected") || awgUpd.Props.String("variant") != "amneziawg" {
+		t.Fatalf("AmneziaWG handshake not detected: done=%v upd=%+v", doneAWG, awgUpd)
+	}
 }

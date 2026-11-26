@@ -627,6 +627,31 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.ctrl.Intel != nil {
+		if s.ctrl.Intel.IsWhitelistedIP(srcIP, dstIP) {
+			resp["matched"] = true
+			resp["action"] = "allow"
+			resp["rule_name"] = "global-whitelist-ip"
+			resp["detected_protocol"] = "whitelist"
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		if dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.Domain), ".")); dom != "" && s.ctrl.Intel.IsWhitelistedDomain(dom) {
+			resp["matched"] = true
+			resp["action"] = "allow"
+			resp["rule_name"] = "global-whitelist-domain"
+			resp["detected_protocol"] = "whitelist"
+			resp["detail"] = "domain=" + dom
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		if s.ctrl.Intel.IsBlacklistedIP(srcIP, dstIP) {
+			resp["matched"] = true
+			resp["action"] = "block"
+			resp["rule_name"] = "global-blacklist-ip"
+			resp["detected_protocol"] = "blacklist"
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 		if blk, reason := s.ctrl.Intel.IsBlockedIP(dstIP); blk {
 			resp["matched"] = true
 			resp["dynamic_blocked"] = true

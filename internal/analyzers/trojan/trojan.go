@@ -80,17 +80,19 @@ func (t *tlsRecordTracker) consume(data []byte) int {
 }
 
 type stream struct {
-	ctx       pkganalyzer.Context
-	first     bool
-	outerDone bool
-	counting  bool
-	emitted   bool
-	lastDir   pkganalyzer.Direction
-	turnCount int
-	turns     [maxTurns]int
-	s2cSawApp bool
-	cTrack    tlsRecordTracker
-	sTrack    tlsRecordTracker
+	ctx        pkganalyzer.Context
+	first      bool
+	outerDone  bool
+	counting   bool
+	emitted    bool
+	lastDir    pkganalyzer.Direction
+	turnCount  int
+	turns      [maxTurns]int
+	c2FirstRec int
+	c2RecCount int
+	s2cSawApp  bool
+	cTrack     tlsRecordTracker
+	sTrack     tlsRecordTracker
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -157,9 +159,12 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	}
 	if dir == s.lastDir {
 		s.turns[s.turnCount-1] += appBytes
+		if s.turnCount == 3 {
+			s.c2RecCount++
+		}
 		// Allow Turn 3 (S2) to accumulate across multiple TLS records (e.g., headers + body / NewSessionTicket).
 		if s.turnCount == 4 {
-			if detected, score, reason := evaluateTLSInTLSTurns(s.turns); detected {
+			if detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount); detected {
 				return s.emit(detected, score, reason), true
 			}
 		}
@@ -170,15 +175,19 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	s.lastDir = dir
 	if s.turnCount == 4 {
 		// Turn 3 (S2) has now finished; emit final verdict.
-		detected, score, reason := evaluateTLSInTLSTurns(s.turns)
+		detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount)
 		return s.emit(detected, score, reason), true
 	}
 	if s.turnCount < maxTurns {
 		s.turns[s.turnCount] = appBytes
 		s.turnCount++
+		if s.turnCount == 3 {
+			s.c2FirstRec = appBytes
+			s.c2RecCount = 1
+		}
 	}
 	if s.turnCount == 4 {
-		if detected, score, reason := evaluateTLSInTLSTurns(s.turns); detected {
+		if detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount); detected {
 			return s.emit(detected, score, reason), true
 		}
 	}
@@ -201,7 +210,7 @@ func (s *stream) emit(detected bool, score int, reason string) *protocol.PropUpd
 
 func (s *stream) Close(_ bool) *protocol.PropUpdate {
 	if !s.emitted && s.turnCount >= 4 {
-		detected, score, reason := evaluateTLSInTLSTurns(s.turns)
+		detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount)
 		return s.emit(detected, score, reason)
 	}
 	return nil
@@ -211,16 +220,12 @@ func (s *stream) Close(_ bool) *protocol.PropUpdate {
 // inside an outer TLS tunnel:
 //   Turn 0 (C->S): Trojan/proxy header (~60-120B) + inner TLS ClientHello (~200-750B) => [220..1200]
 //   Turn 1 (S->C): Inner TLS ServerHello + Certificate + Finished burst => [1400..8500]
-//   Turn 2 (C->S): Inner TLS Client Finished / ChangeCipherSpec + first inner HTTP request => [40..1400]
+//   Turn 2 (C->S): Inner TLS Client Finished / ChangeCipherSpec + first inner HTTP request
 //   Turn 3 (S->C): Inner server response burst => [>= 100]
-func evaluateTLSInTLSTurns(t [maxTurns]int) (detected bool, score int, reason string) {
+func evaluateTLSInTLSTurns(t [maxTurns]int, c2FirstRec, c2RecCount int) (detected bool, score int, reason string) {
 	c1, s1, c2, s2 := t[0], t[1], t[2], t[3]
 
-	// Inner TLS 1.2/1.3 handshake over Trojan typically produces:
-	//   C1 (58B Trojan hdr + inner ClientHello): [240, 1000]
-	//   S1 (inner ServerHello + Certificate + Finished): [1600, 7200]
-	//   C2 (inner Client Finished / CCS — tightly bounded, unlike HTTP/2 API requests): [55, 240]
-	//   S2 (inner server response burst): >= 120
+	// Primary signature: classic tightly bounded Turn-2 inner Finished / small GET.
 	if c1 >= 240 && c1 <= 1000 && s1 >= 1600 && s1 <= 7200 && c2 >= 55 && c2 <= 240 && s2 >= 120 {
 		score = 75
 		reason = "tls_in_tls_handshake_turns"
@@ -228,6 +233,14 @@ func evaluateTLSInTLSTurns(t [maxTurns]int) (detected bool, score int, reason st
 			score = 90
 		}
 		return true, score, reason
+	}
+
+	// Dual-record Turn-2 signature: browsers with larger HTTP headers/cookies send
+	// inner TLS 1.3 Client Finished (50..115B) as the first record of Turn 2,
+	// immediately followed by a second ApplicationData record carrying the inner request.
+	if c2RecCount >= 2 && c2FirstRec >= 50 && c2FirstRec <= 115 &&
+		c1 >= 240 && c1 <= 1050 && s1 >= 1600 && s1 <= 7200 && c2 >= 130 && c2 <= 950 && s2 >= 120 {
+		return true, 80, "tls_in_tls_dual_record_c2"
 	}
 
 	// Secondary signature: outer Finished coalesced with inner ClientHello.

@@ -373,6 +373,46 @@ func (e *ExprEngine) SetMode(mode protocol.Mode) error {
 }
 
 func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) pkgpolicy.Decision {
+	// Highest-priority global Whitelist & Blacklist evaluation (IP/CIDR + TLS/QUIC/HTTP/DNS domain).
+	if e.intel != nil {
+		if e.intel.IsWhitelistedIP(meta.SrcIP, meta.DstIP) {
+			return pkgpolicy.Decision{
+				Action:           protocol.ActionAllow,
+				RuleName:         "global-whitelist-ip",
+				DetectedProtocol: "whitelist",
+				Log:              false,
+			}
+		}
+		dom := extractObservedDomain(bag)
+		if dom != "" && e.intel.IsWhitelistedDomain(dom) {
+			return pkgpolicy.Decision{
+				Action:           protocol.ActionAllow,
+				RuleName:         "global-whitelist-domain",
+				DetectedProtocol: "whitelist",
+				Detail:           "domain=" + dom,
+				Log:              false,
+			}
+		}
+		if e.intel.IsBlacklistedIP(meta.SrcIP, meta.DstIP) {
+			return pkgpolicy.Decision{
+				Action:           protocol.ActionBlock,
+				RuleName:         "global-blacklist-ip",
+				DetectedProtocol: "blacklist",
+				Detail:           "dst=" + meta.DstIP.String(),
+				Log:              true,
+			}
+		}
+		if dom != "" && e.intel.IsBlacklistedDomain(dom) {
+			return pkgpolicy.Decision{
+				Action:           protocol.ActionBlock,
+				RuleName:         "global-blacklist-domain",
+				DetectedProtocol: "blacklist",
+				Detail:           "domain=" + dom,
+				Log:              true,
+			}
+		}
+	}
+
 	mode := e.Mode()
 	env := buildEvalEnv(meta, bag)
 	var logMatches []pkgpolicy.LogMatch
@@ -457,6 +497,33 @@ func (e *ExprEngine) EvaluatePreRouteDomain(meta protocol.FlowMeta, domain strin
 		}
 	}
 	return pkgpolicy.Decision{Action: protocol.ActionMaybe}
+}
+
+func extractObservedDomain(bag protocol.PropertyBag) string {
+	if bag == nil {
+		return ""
+	}
+	if p := bag["tls"]; p != nil {
+		if s := p.String("sni"); s != "" {
+			return s
+		}
+	}
+	if p := bag["quic"]; p != nil {
+		if s := p.String("sni"); s != "" {
+			return s
+		}
+	}
+	if p := bag["http"]; p != nil {
+		if s := p.String("host"); s != "" {
+			return s
+		}
+	}
+	if p := bag["dns"]; p != nil {
+		if s := p.String("qname"); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func buildEvalEnv(meta protocol.FlowMeta, bag protocol.PropertyBag) map[string]any {

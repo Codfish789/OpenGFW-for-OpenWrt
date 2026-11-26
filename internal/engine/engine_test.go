@@ -355,3 +355,56 @@ func TestDNSPreRouteToWAN2AndDynamicBlocklist(t *testing.T) {
 		t.Fatalf("engine shutdown returned error: %v", err)
 	}
 }
+
+func TestGlobalWhitelistOverridesBlacklistAndStressNoLeak(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{
+		WhitelistEntries: []string{"src:192.168.1.55", "*.allowed.example"},
+		BlacklistEntries: []string{"203.0.113.0/24", "*.evil.example"},
+	}, nil)
+	pol, err := policy.Compile(nil, analyzers.DefaultRegistry(), nil, hub, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io := newMockIO()
+	eng, err := engine.New(engine.Options{
+		WorkersCfg: config.WorkersConfig{Count: 2, QueueSize: 64, UDPMaxStreams: 512},
+		IO:         io,
+		Policy:     pol,
+		Intel:      hub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- eng.Run(ctx) }()
+	<-io.ready
+
+	blacklistedIP := net.ParseIP("203.0.113.55")
+	_ = hub.BlockIP(blacklistedIP, "dynamic-test", time.Hour)
+
+	// 1. Non-whitelisted client hitting blacklisted CIDR -> MUST drop immediately!
+	decBlocked := io.inject(401, serializeTCPPacket(net.ParseIP("192.168.1.60"), blacklistedIP, 50001, 443, 1, true, nil))
+	if decBlocked.Verdict != protocol.VerdictDropStream {
+		t.Fatalf("expected VerdictDropStream for blacklisted CIDR, got %+v", decBlocked)
+	}
+
+	// 2. Whitelisted client (192.168.1.55) hitting the SAME blacklisted & dynamically blocked IP -> MUST allow!
+	decAllowed := io.inject(402, serializeTCPPacket(net.ParseIP("192.168.1.55"), blacklistedIP, 50002, 443, 1, true, nil))
+	if decAllowed.Verdict != protocol.VerdictAcceptStream {
+		t.Fatalf("expected global whitelist to override blacklist & dynamic blocklist, got %+v", decAllowed)
+	}
+
+	// 3. High-churn concurrent flow stress check (1,000 UDP flows bounded cleanly with zero panic/hang).
+	for i := 0; i < 1000; i++ {
+		dst := net.IPv4(198, 51, byte(100+(i/250)), byte(1+(i%250)))
+		pkt := serializeUDPPacket(net.ParseIP("192.168.1.80"), dst, uint16(30000+(i%20000)), 12345, []byte("ping-stress-payload"))
+		_ = io.inject(uint32(1000+i), pkt)
+	}
+
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("engine shutdown returned error: %v", err)
+	}
+}

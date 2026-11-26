@@ -81,25 +81,33 @@ build_opengfw_ipk() {
 	cp "${REPO_ROOT}/openwrt/opengfw/files/custom-rules.yaml" "${data}/etc/opengfw/custom-rules.yaml"
 	chmod 0644 "${data}/etc/opengfw/custom-rules.yaml"
 
+	cp "${REPO_ROOT}/openwrt/opengfw/files/whitelist.txt" "${data}/etc/opengfw/whitelist.txt"
+	chmod 0644 "${data}/etc/opengfw/whitelist.txt"
+
+	cp "${REPO_ROOT}/openwrt/opengfw/files/blacklist.txt" "${data}/etc/opengfw/blacklist.txt"
+	chmod 0644 "${data}/etc/opengfw/blacklist.txt"
+
 	local installed_size
 	installed_size="$(du -sk "$data" | awk '{print $1}')"
 
 	cat > "${ctrl}/control" <<EOF
 Package: opengfw
 Version: ${ver}-1
-Depends: libc, kmod-nfnetlink-queue, kmod-nf-conntrack-netlink, ip-full
+Depends: libc, ip-full
 Section: net
 Architecture: ${arch}
 Installed-Size: ${installed_size}
 Maintainer: Codfish789 <codfish@codfish.top>
 License: GPL-3.0-or-later
 Source: https://github.com/Codfish789/OpenGFW-for-OpenWrt
-Description: Enterprise DPI and Multi-WAN Policy-Based Routing firewall for OpenWrt, iStoreOS, ImmortalWrt, and LEDE.
+Description: Enterprise DPI and Multi-WAN Policy-Based Routing firewall for OpenWrt, iStoreOS, ImmortalWrt, and LEDE (supports inline NFQUEUE and zero-kmod AF_PACKET+nftables fallback).
 EOF
 
 	cat > "${ctrl}/conffiles" <<'EOF'
 /etc/config/opengfw
 /etc/opengfw/custom-rules.yaml
+/etc/opengfw/whitelist.txt
+/etc/opengfw/blacklist.txt
 EOF
 
 	cat > "${ctrl}/postinst" <<'EOF'
@@ -171,8 +179,12 @@ build_luci_ipk() {
 		chmod 0644 "${data}/usr/share/istore/apps/opengfw.json"
 	fi
 
-	if command -v po2lmo >/dev/null 2>&1 && [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/po/zh_Hans/opengfw.po" ]; then
-		mkdir -p "${data}/usr/lib/lua/luci/i18n"
+	mkdir -p "${data}/usr/lib/lua/luci/i18n"
+	if command -v go >/dev/null 2>&1 && [ -f "${REPO_ROOT}/cmd/po2lmo/main.go" ]; then
+		(cd "${REPO_ROOT}" && go run ./cmd/po2lmo -po-dir "${REPO_ROOT}/openwrt/luci-app-opengfw/po" -out-dir "${data}/usr/lib/lua/luci/i18n") >/dev/null 2>&1 || true
+	elif [ -d "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n" ]; then
+		cp "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n/"*.lmo "${data}/usr/lib/lua/luci/i18n/" 2>/dev/null || true
+	elif command -v po2lmo >/dev/null 2>&1 && [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/po/zh_Hans/opengfw.po" ]; then
 		po2lmo "${REPO_ROOT}/openwrt/luci-app-opengfw/po/zh_Hans/opengfw.po" \
 			"${data}/usr/lib/lua/luci/i18n/opengfw.zh-cn.lmo" 2>/dev/null || true
 	fi

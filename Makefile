@@ -5,9 +5,12 @@ GIT_COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE  ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
 LDFLAGS     := -s -w -X main.Version=$(VERSION) -X main.GitCommit=$(GIT_COMMIT) -X main.BuildDate=$(BUILD_DATE)
 
-.PHONY: all build test vet lint clean cross-all
+.PHONY: all build test vet lint i18n clean cross-all
 
-all: vet test build
+all: vet test i18n build
+
+i18n:
+	go run ./cmd/po2lmo -po-dir openwrt/luci-app-opengfw/po -out-dir openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/$(BINARY) ./cmd/opengfwd

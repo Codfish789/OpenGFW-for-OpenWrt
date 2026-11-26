@@ -38,6 +38,10 @@ type GeoStats struct {
 	AccelVendorsCount  int    `json:"accel_vendors_count"`
 	AccelCustomDomains int    `json:"accel_custom_domains"`
 	AccelCustomCIDRs   int    `json:"accel_custom_cidrs"`
+	WhitelistIPs       int    `json:"whitelist_ips"`
+	WhitelistDomains   int    `json:"whitelist_domains"`
+	BlacklistIPs       int    `json:"blacklist_ips"`
+	BlacklistDomains   int    `json:"blacklist_domains"`
 }
 
 // Hub provides thread-safe cross-layer network intelligence shared across
@@ -119,4 +123,16 @@ type Hub interface {
 
 	// GeoStats returns observability metadata for loaded GeoIP/GeoSite/offline lists.
 	GeoStats() GeoStats
+
+	// IsWhitelistedIP reports whether srcIP or dstIP matches the global whitelist (highest priority allow).
+	IsWhitelistedIP(srcIP, dstIP net.IP) bool
+
+	// IsWhitelistedDomain reports whether domain matches the global whitelist (highest priority allow).
+	IsWhitelistedDomain(domain string) bool
+
+	// IsBlacklistedIP reports whether srcIP or dstIP matches the global persistent blacklist.
+	IsBlacklistedIP(srcIP, dstIP net.IP) bool
+
+	// IsBlacklistedDomain reports whether domain matches the global persistent blacklist.
+	IsBlacklistedDomain(domain string) bool
 }

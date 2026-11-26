@@ -96,6 +96,10 @@ type IntelConfig struct {
 	GeoSiteFile          string            `yaml:"geosite_file,omitempty" json:"geosite_file,omitempty"`
 	AcceleratorDomains   []string          `yaml:"accelerator_domains,omitempty" json:"accelerator_domains,omitempty"`
 	AcceleratorCIDRs     []string          `yaml:"accelerator_cidrs,omitempty" json:"accelerator_cidrs,omitempty"`
+	WhitelistFile        string            `yaml:"whitelist_file,omitempty" json:"whitelist_file,omitempty"`
+	BlacklistFile        string            `yaml:"blacklist_file,omitempty" json:"blacklist_file,omitempty"`
+	WhitelistEntries     []string          `yaml:"whitelist_entries,omitempty" json:"whitelist_entries,omitempty"`
+	BlacklistEntries     []string          `yaml:"blacklist_entries,omitempty" json:"blacklist_entries,omitempty"`
 }
 
 // RoutingConfig configures multi-WAN Policy-Based Routing (PBR).

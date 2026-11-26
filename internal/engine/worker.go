@@ -185,6 +185,32 @@ func (w *worker) checkDynamicBlock(meta protocol.FlowMeta, mode protocol.Mode) (
 	if w.intel == nil {
 		return protocol.VerdictDecision{}, false
 	}
+	// 1. Global Whitelist ALWAYS takes highest priority (overrides blacklist, dynamic blocklist, and all DPI shields).
+	// Keep port-53 DNS traffic flowing through DNSAnalyzer so local DNS-SNI cache stays warm.
+	if w.intel.IsWhitelistedIP(meta.SrcIP, meta.DstIP) {
+		if meta.SrcPort == 53 || meta.DstPort == 53 {
+			return protocol.VerdictDecision{}, false
+		}
+		dec := pkgpolicy.Decision{
+			Action:           protocol.ActionAllow,
+			RuleName:         "global-whitelist-ip",
+			DetectedProtocol: "whitelist",
+			Log:              false,
+		}
+		return w.resolveDisposition(meta, dec, mode)
+	}
+	// 2. Global Persistent Blacklist blocks immediately on first packet.
+	if w.intel.IsBlacklistedIP(meta.SrcIP, meta.DstIP) {
+		dec := pkgpolicy.Decision{
+			Action:           protocol.ActionBlock,
+			RuleName:         "global-blacklist-ip",
+			DetectedProtocol: "blacklist",
+			Detail:           "src=" + meta.SrcIP.String() + " dst=" + meta.DstIP.String(),
+			Log:              true,
+		}
+		return w.resolveDisposition(meta, dec, mode)
+	}
+	// 3. Runtime Dynamic Blocklist (1-click LuCI / CLI / DPI auto-block).
 	if blocked, reason := w.intel.IsBlockedIP(meta.DstIP); blocked {
 		dec := pkgpolicy.Decision{
 			Action:           protocol.ActionBlock,

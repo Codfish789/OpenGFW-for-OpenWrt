@@ -152,7 +152,7 @@ return view.extend({
 		o.placeholder = '192.168.1.50 or 192.168.1.0/24';
 		o.rmempty = false;
 		clients.forEach(function(c) {
-			var lbl = c.ip + (c.hostname ? ' (' + c.hostname + ')' : '') + (c.online ? ' [online]' : '');
+			var lbl = c.ip + (c.hostname ? ' (' + c.hostname + ')' : '') + (c.online ? ' [' + _('Online') + ']' : '');
 			o.value(c.ip, lbl);
 		});
 
@@ -287,10 +287,11 @@ return view.extend({
 				])
 			]),
 			E('div', { 'style': 'margin-top:8px; font-size:13px; opacity:0.88; display:flex; gap:16px; flex-wrap:wrap;' }, [
-				E('span', {}, 'GeoIP: ' + (geoStats.geoip_loaded ? (geoStats.geoip_codes + ' codes') : _('Not loaded'))),
-				E('span', {}, 'GeoSite: ' + (geoStats.geosite_loaded ? (geoStats.geosite_tags + ' tags') : _('Not loaded'))),
-				E('span', {}, _('Offline Lists') + ': ' + (geoStats.ip_lists_count || 0) + ' IP / ' + (geoStats.domain_lists_count || 0) + ' Domain'),
-				E('span', {}, _('Game Accelerators') + ': ' + (geoStats.accel_vendors_count || 14) + ' built-in + ' + ((geoStats.accel_custom_domains || 0) + (geoStats.accel_custom_cidrs || 0)) + ' custom')
+				E('span', {}, 'GeoIP: ' + (geoStats.geoip_loaded ? (geoStats.geoip_codes + ' ' + _('codes')) : _('Not loaded'))),
+				E('span', {}, 'GeoSite: ' + (geoStats.geosite_loaded ? (geoStats.geosite_tags + ' ' + _('tags')) : _('Not loaded'))),
+				E('span', {}, _('Offline Lists') + ': ' + (geoStats.ip_lists_count || 0) + ' ' + _('IP') + ' / ' + (geoStats.domain_lists_count || 0) + ' ' + _('Domain')),
+				E('span', {}, _('Whitelist') + ': ' + ((geoStats.whitelist_ips || 0) + (geoStats.whitelist_domains || 0)) + ' · ' + _('Blacklist') + ': ' + ((geoStats.blacklist_ips || 0) + (geoStats.blacklist_domains || 0))),
+				E('span', {}, _('Game Accelerators') + ': ' + (geoStats.accel_vendors_count || 14) + ' ' + _('built-in') + ' + ' + ((geoStats.accel_custom_domains || 0) + (geoStats.accel_custom_cidrs || 0)) + ' ' + _('custom'))
 			])
 		]);
 

@@ -12,17 +12,347 @@ msgstr "总览与协议防护"
 msgid "Multi-WAN Routing"
 msgstr "多 WAN 策略路由"
 
+msgid "Whitelist & Blacklist"
+msgstr "白名单与黑名单"
+
 msgid "Rules & Hardening"
 msgstr "规则与网关加固"
 
 msgid "Live Audit"
 msgstr "实时内存审计"
 
-msgid "RUNNING"
-msgstr "运行中"
+msgid "Time"
+msgstr "时间"
+
+msgid "Source"
+msgstr "源地址"
+
+msgid "Destination"
+msgstr "目标地址"
+
+msgid "Protocol"
+msgstr "协议"
+
+msgid "Rule"
+msgstr "命中规则"
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Detail"
+msgstr "详情"
+
+msgid "Quick Action"
+msgstr "快捷处置"
+
+msgid "No audited events in memory ring buffer."
+msgstr "内存审计缓冲区暂无记录。"
+
+msgid "audit"
+msgstr "审计"
+
+msgid "Instantly blocked %s in runtime dynamic blocklist."
+msgstr "已将 %s 立即加入实时动态黑名单并阻断。"
+
+msgid "Block"
+msgstr "阻断"
+
+msgid "Added %s to persistent Blacklist and reloaded."
+msgstr "已将 %s 加入持久化黑名单并热重载。"
+
+msgid "Blacklist"
+msgstr "黑名单"
+
+msgid "Diverted %s to WAN target %s"
+msgstr "已将 %s 分流至目标 WAN：%s"
+
+msgid "Route -> "
+msgstr "分流 -> "
+
+msgid "Whitelisted %s and hot-reloaded policy."
+msgstr "已将 %s 加入白名单并热重载策略。"
+
+msgid "Whitelist"
+msgstr "白名单"
+
+msgid "Blocked IP"
+msgstr "已阻断 IP"
+
+msgid "Reason"
+msgstr "阻断原因"
+
+msgid "Expires"
+msgstr "过期时间"
+
+msgid "No active IPs in dynamic blocklist."
+msgstr "当前动态黑名单中无生效条目。"
+
+msgid "Unblock"
+msgstr "解除阻断"
+
+msgid "Live Memory Audit Stream"
+msgstr "实时内存审计流"
+
+msgid "Events are stored exclusively in an in-memory circular buffer with zero flash write wear."
+msgstr "所有审计事件 100% 存储于内存环形缓冲区中，对路由器闪存零写入磨损。"
+
+msgid "All Protocols"
+msgstr "全部协议"
+
+msgid "Game Accelerator"
+msgstr "游戏加速器"
+
+msgid "DNS Pre-Route"
+msgstr "DNS 预分流"
+
+msgid "Dynamic Blocklist"
+msgstr "动态黑名单"
+
+msgid "All Actions"
+msgstr "全部动作"
+
+msgid "Route WAN"
+msgstr "分流 WAN"
+
+msgid "Modify"
+msgstr "改写"
+
+msgid "Allow"
+msgstr "放行"
+
+msgid "Search IP / SNI / Rule..."
+msgstr "搜索 IP / SNI / 规则名..."
+
+msgid "Clear Buffer"
+msgstr "清空内存缓存"
+
+msgid "Active Runtime Dynamic Blocklist"
+msgstr "当前生效的实时动态黑名单"
+
+msgid "Whitelist Total"
+msgstr "白名单总数"
+
+msgid "IP"
+msgstr "IP"
+
+msgid "Domain"
+msgstr "域名"
+
+msgid "Blacklist Total"
+msgstr "黑名单总数"
+
+msgid "Runtime Dynamic Blocklist"
+msgstr "实时动态黑名单"
+
+msgid "Promote to Blacklist"
+msgstr "转为永久黑名单"
+
+msgid "Quick Add to Whitelist or Blacklist"
+msgstr "快速添加白名单或黑名单"
+
+msgid "Whitelist always has the highest priority and overrides Blacklist, dynamic blocklist, and all DPI protocol shields."
+msgstr "白名单拥有最高优先级，始终优先于黑名单、动态黑名单以及所有 DPI 协议防护盾。"
+
+msgid "IP, CIDR, or Domain (e.g. 192.168.1.50 or *.example.com)"
+msgstr "IP、CIDR 网段或域名（例如 192.168.1.50 或 *.example.com）"
+
+msgid "Auto Detect"
+msgstr "自动识别"
+
+msgid "Source IP / CIDR"
+msgstr "源设备 IP / 网段"
+
+msgid "Destination IP / CIDR"
+msgstr "目标 IP / 网段"
+
+msgid "Domain / Wildcard"
+msgstr "域名 / 泛域名"
+
+msgid "Note (Optional)"
+msgstr "备注（可选）"
+
+msgid "Added %s to persistent Whitelist and reloaded."
+msgstr "已将 %s 加入持久化白名单并热重载。"
+
+msgid "Add to Whitelist"
+msgstr "加入白名单"
+
+msgid "Add to Blacklist"
+msgstr "加入黑名单"
+
+msgid "Manage global IP/CIDR and domain access lists. Whitelisted traffic bypasses all inspection and blocking; blacklisted traffic is dropped immediately."
+msgstr "集中管理全局 IP/CIDR 与域名黑白名单。命中白名单的流量直接放行；命中黑名单的流量立即阻断。"
+
+msgid "Enabled"
+msgstr "启用"
+
+msgid "IP / CIDR / Domain"
+msgstr "IP / 网段 / 域名"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Match Scope"
+msgstr "匹配范围"
+
+msgid "Note"
+msgstr "备注"
+
+msgid "Optional description"
+msgstr "可选说明"
+
+msgid "Global Whitelist (Always Allow)"
+msgstr "全局白名单（始终放行）"
+
+msgid "Matched LAN devices, destination IPs/CIDRs, or domains always bypass blocking and DPI shields."
+msgstr "匹配的局域网设备、目标 IP/网段或域名将始终跳过阻断和 DPI 协议防护。"
+
+msgid "Global Blacklist (Always Block)"
+msgstr "全局黑名单（始终阻断）"
+
+msgid "Matched IPs/CIDRs or domains are blocked immediately across TCP, UDP, TLS SNI, QUIC, HTTP, and DNS."
+msgstr "匹配的 IP/网段或域名将在 TCP、UDP、TLS SNI、QUIC、HTTP 及 DNS 层面被立即阻断。"
+
+msgid "Bulk Whitelist & Blacklist Files"
+msgstr "批量黑白名单文件编辑"
+
+msgid "Edit one IP, CIDR, or domain per line. Prefix with src:, dst:, or full: for exact matching. Invalid syntax triggers automatic rollback."
+msgstr "每行填写一个 IP、CIDR 或域名，支持 src:、dst:、full: 前缀；语法校验失败时将自动回滚。"
+
+msgid "Whitelist File"
+msgstr "白名单文件"
+
+msgid "Validated, saved, and hot-reloaded Whitelist file."
+msgstr "白名单文件已校验、保存并热重载。"
+
+msgid "Save & Hot Reload Whitelist"
+msgstr "保存并热重载白名单"
+
+msgid "Blacklist File"
+msgstr "黑名单文件"
+
+msgid "Validated, saved, and hot-reloaded Blacklist file."
+msgstr "黑名单文件已校验、保存并热重载。"
+
+msgid "Save & Hot Reload Blacklist"
+msgstr "保存并热重载黑名单"
+
+msgid "Game Accelerators (Anti-FP)"
+msgstr "游戏加速器防误杀护盾"
+
+msgid "UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)"
+msgstr "网易 UU / 雷神 / 奇游 / 迅游 / Biubiu / GearUP / ExitLag / KCP / RakNet（默认豁免放行或分流至游戏专口）"
+
+msgid "VLESS + REALITY"
+msgstr "VLESS + REALITY 防护"
+
+msgid "DNS-SNI-IP consistency + TLS 1.3 SessionID entropy"
+msgstr "基于 DNS-SNI-IP 一致性核验与 TLS 1.3 SessionID 熵值检测"
+
+msgid "Hysteria 2 (QUIC / Salamander)"
+msgstr "Hysteria 2（QUIC / Salamander 混淆）"
+
+msgid "QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET"
+msgstr "QUIC Initial 解密 + 端口跳跃关联 + MTU 感知 Salamander UDP 高熵检测"
+
+msgid "TUIC v4 / v5 (QUIC Proxy)"
+msgstr "TUIC v4 / v5（QUIC 代理）"
+
+msgid "QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation"
+msgstr "QUIC Initial ALPN 特征 + DNS-SNI 一致性 + 非 443 端口关联"
+
+msgid "AnyTLS / ShadowTLS v3"
+msgstr "AnyTLS / ShadowTLS v3 防护"
+
+msgid "Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)"
+msgstr "填充式 TLS 1.3 多记录突发特征 + SNI-IP 异常校验（兼容共享 CDN）"
+
+msgid "XHTTP / SplitHTTP / NaiveProxy"
+msgstr "XHTTP / SplitHTTP / NaiveProxy 传输"
+
+msgid "Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding"
+msgstr "识别 Xray XHTTP 的 x-padding/UUID 分离流与 NaiveProxy CONNECT 填充"
+
+msgid "Mieru (TCP / UDP Proxy)"
+msgstr "Mieru（TCP / UDP 代理）"
+
+msgid "Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping"
+msgstr "双向 XChaCha20-Poly1305 握手特征与 UDP 端口跳跃识别"
+
+msgid "TCP Fully Encrypted (FET)"
+msgstr "TCP 全加密协议（FET）"
+
+msgid "Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP"
+msgstr "覆盖 Shadowsocks、SS-2022、原生 VMess、原生 VLESS、Mieru-TCP"
+
+msgid "UDP Fully Encrypted"
+msgstr "UDP 全加密流（UDP-FET）"
+
+msgid "AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)"
+msgstr "覆盖 AmneziaWG、Salamander、Shadowsocks-UDP（自动豁免小包游戏帧）"
+
+msgid "Trojan / TLS-in-TLS"
+msgstr "Trojan / TLS-in-TLS 嵌套隧道"
+
+msgid "Post-handshake TLS-in-TLS burst sequence detection"
+msgstr "握手后内层 TLS 嵌套交互长度序列特征识别"
+
+msgid "WireGuard / AmneziaWG VPN"
+msgstr "WireGuard / AmneziaWG VPN"
+
+msgid "Noise_IKpsk2 & AmneziaWG obfuscated handshake index correlation"
+msgstr "Noise_IKpsk2 标准握手与 AmneziaWG 混淆握手索引关联识别"
+
+msgid "OpenVPN (TCP & UDP)"
+msgstr "OpenVPN（TCP 与 UDP）"
+
+msgid "Control Hard-Reset handshake state machine"
+msgstr "OpenVPN 控制通道 Hard-Reset 双向状态机识别"
+
+msgid "IPsec / L2TP / PPTP"
+msgstr "IPsec / L2TP / PPTP 传统 VPN"
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)"
+msgstr "支持 IKEv1/IKEv2、NAT-T（4500）、L2TP（1701）及 PPTP（1723）"
+
+msgid "SOCKS4 / SOCKS5 Proxy"
+msgstr "SOCKS4 / SOCKS5 代理"
+
+msgid "Full SOCKS4/4a/5 state machine (addr/port/user)"
+msgstr "完整 SOCKS4/4a/5 协议状态机解析（地址/端口/认证）"
+
+msgid "HTTP CONNECT Tunnel"
+msgstr "HTTP CONNECT 隧道"
+
+msgid "HTTP proxy CONNECT tunnel detection"
+msgstr "识别明文 HTTP 代理 CONNECT 隧道请求"
+
+msgid "Outbound SSH Tunnel"
+msgstr "出站 SSH 隧道"
+
+msgid "Bidirectional RFC 4253 SSH version banner detection"
+msgstr "双向 RFC 4253 SSH 协议版本协商识别"
+
+msgid "Smart"
+msgstr "智能过滤"
+
+msgid "Audit Only"
+msgstr "仅审计"
+
+msgid "Strict"
+msgstr "严格防御"
 
 msgid "STOPPED"
 msgstr "已停止"
+
+msgid "RUNNING"
+msgstr "运行中"
+
+msgid "DNS Warmup"
+msgstr "DNS 预热期"
+
+msgid "Configuration reloaded without interrupting LAN."
+msgstr "配置已热重载，局域网连接未中断。"
 
 msgid "Hot Reload"
 msgstr "免断网重载"
@@ -32,6 +362,9 @@ msgstr "重启服务"
 
 msgid "Stop"
 msgstr "停止服务"
+
+msgid "Environment Doctor"
+msgstr "运行环境自检"
 
 msgid "Mode"
 msgstr "运行模式"
@@ -48,14 +381,35 @@ msgstr "已阻断"
 msgid "WAN Routed"
 msgstr "已分流 WAN"
 
-msgid "Audit Only"
-msgstr "仅审计"
-
 msgid "Active PBR"
 msgstr "活跃分流项"
 
 msgid "DNS Cache"
 msgstr "DNS 缓存数"
+
+msgid "Dyn Blocklist"
+msgstr "动态黑名单"
+
+msgid "Protocol Hit Breakdown"
+msgstr "协议命中分布"
+
+msgid "Environment Diagnostics"
+msgstr "路由器运行环境诊断"
+
+msgid "Collecting live traffic telemetry..."
+msgstr "正在采集实时流量遥测数据..."
+
+msgid "Live Traffic & Enforcement Trend (10s buckets)"
+msgstr "实时流量与拦截/分流趋势图（10 秒粒度）"
+
+msgid "Blocked / WAN Routed"
+msgstr "已拦截 / 已分流 WAN"
+
+msgid "OpenGFW-for-OpenWrt"
+msgstr "OpenGFW-for-OpenWrt"
+
+msgid "Enterprise DPI & Multi-WAN Policy-Based Routing firewall. Detected protocols can be audited, blocked, or dynamically steered to an alternate WAN interface."
+msgstr "企业级 DPI 深度包检测与多 WAN 策略路由防火墙。识别到的协议可自由选择仅审计、阻断或动态分流至备用 WAN 接口。"
 
 msgid "Core Service Settings"
 msgstr "核心服务配置"
@@ -90,17 +444,32 @@ msgstr "防火墙后端"
 msgid "Auto Detect (nftables fw4 / iptables fw3)"
 msgstr "自动识别（nftables fw4 / iptables fw3）"
 
+msgid "nftables (fw4)"
+msgstr "nftables（fw4）"
+
+msgid "iptables (fw3)"
+msgstr "iptables（fw3）"
+
 msgid "Send TCP RST on Block / Reroute"
 msgstr "阻断或分流时发送 TCP RST"
 
+msgid "Immediately resets matched TCP sessions so clients fail fast or reconnect cleanly onto the target WAN."
+msgstr "命中阻断或分流规则时立即重置 TCP 会话，使客户端快速失败或立即重连到目标 WAN。"
+
 msgid "DNS Response Snooping"
 msgstr "DNS 响应旁路捕获"
+
+msgid "Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation."
+msgstr "高精度 VLESS+REALITY 与 Hysteria 2 DNS-SNI-IP 一致性校验所必需。"
 
 msgid "Disposition"
 msgstr "处置动作"
 
 msgid "Disabled"
 msgstr "未启用"
+
+msgid "Exempt / Allow (Anti-FP)"
+msgstr "豁免放行（防误杀）"
 
 msgid "Block Connection"
 msgstr "阻断连接"
@@ -114,8 +483,29 @@ msgstr "目标 WAN 策略"
 msgid "Enable Suspect Heuristic in Strict Mode"
 msgstr "严格模式下启用疑似启发式检测"
 
+msgid "WAN Target"
+msgstr "目标 WAN"
+
+msgid "Matched Key / IP"
+msgstr "命中键 / IP"
+
+msgid "Mark"
+msgstr "标记"
+
+msgid "No active dynamic policy routes."
+msgstr "当前暂无活跃的动态策略路由记录。"
+
+msgid "Removed dynamic route %s"
+msgstr "已移除动态策略路由 %s"
+
+msgid "Remove"
+msgstr "移除"
+
 msgid "Multi-WAN Policy-Based Routing"
 msgstr "多 WAN 策略路由（PBR）"
+
+msgid "Define alternate WAN or tunnel interfaces. When a DPI rule uses action \"Route to Alternate WAN\", matched endpoints are inserted into kernel policy sets and steered cleanly out the target WAN."
+msgstr "配置备用 WAN 或隧道接口。当 DPI 规则动作为「路由到备用 WAN 口」时，命中目标将自动写入内核策略集合并平滑分流至指定出口。"
 
 msgid "Global Routing Options"
 msgstr "全局分流选项"
@@ -126,11 +516,11 @@ msgstr "启用多 WAN 策略路由"
 msgid "Enable Loose Reverse Path Filtering (rp_filter=2)"
 msgstr "启用宽松反向路径过滤（rp_filter=2）"
 
+msgid "Required by Linux for multi-WAN return packets to be accepted without asymmetric drop."
+msgstr "Linux 多 WAN 场景下允许非对称回包通过所必需。"
+
 msgid "Alternate WAN / Tunnel Targets"
 msgstr "备用 WAN / 隧道出口列表"
-
-msgid "Enabled"
-msgstr "启用"
 
 msgid "Profile Name"
 msgstr "策略名称"
@@ -171,35 +561,17 @@ msgstr "源 IP + 目标 IP"
 msgid "Active Dynamic Policy Routes"
 msgstr "当前生效的动态策略路由"
 
+msgid "Synchronized WAN gateways and routing tables."
+msgstr "已同步所有 WAN 网关与策略路由表。"
+
 msgid "Sync WAN Gateways"
 msgstr "同步 WAN 网关"
 
-msgid "WAN Target"
-msgstr "目标 WAN"
-
-msgid "Matched Key / IP"
-msgstr "命中键 / IP"
-
-msgid "Rule"
-msgstr "命中规则"
-
-msgid "Mark"
-msgstr "标记"
-
-msgid "Expires"
-msgstr "过期时间"
-
-msgid "Action"
-msgstr "操作"
-
-msgid "Remove"
-msgstr "移除"
-
-msgid "No active dynamic policy routes."
-msgstr "当前暂无活跃的动态策略路由记录。"
-
 msgid "Rules & Gateway Hardening"
 msgstr "规则管理与网关加固"
+
+msgid "Configure DNS enforcement, per-device scheduled rules, per-domain/GeoSite rules, dry-run simulation, and custom expr-lang YAML policies."
+msgstr "配置网关 DNS 劫持加固、按设备定时策略、域名/GeoSite 规则、在线规则模拟与自定义 YAML 表达式规则。"
 
 msgid "Gateway DNS & QUIC Hardening"
 msgstr "网关 DNS 与 QUIC 加固"
@@ -207,128 +579,83 @@ msgstr "网关 DNS 与 QUIC 加固"
 msgid "Force LAN DNS to Router"
 msgstr "强制局域网 DNS 劫持到路由器"
 
+msgid "Redirects LAN UDP/TCP port 53 to router DNS so DNS-SNI-IP consistency verification sees all resolutions."
+msgstr "将局域网 TCP/UDP 53 端口重定向至路由器本地 DNS，确保 DNS-SNI-IP 一致性校验完整可见。"
+
 msgid "Block External DoT / DoQ (Port 853)"
 msgstr "阻断外部 DoT / DoQ（853 端口）"
+
+msgid "Prevents clients from bypassing local DNS visibility via DNS-over-TLS or DNS-over-QUIC."
+msgstr "防止终端通过 DoT/DoQ 绕过路由器本地 DNS 监控。"
 
 msgid "Force QUIC/HTTP3 Fallback to TCP (Block UDP 443)"
 msgstr "强制 QUIC/HTTP3 回落 TCP（阻断 UDP 443）"
 
+msgid "Optional aggressive control: browsers transparently fall back to TCP 443 while neutralizing QUIC proxies."
+msgstr "可选强控开关：浏览器将无感回落至 TCP 443，同时压制基于 UDP 443 的 QUIC 代理。"
+
 msgid "Enable Protected Upstream DNS Verification"
 msgstr "启用受保护上游 DNS 一致性核验"
+
+msgid "Asynchronously cross-checks mismatched TLS/QUIC SNIs via a protected socket to eliminate CDN false positives."
+msgstr "通过受保护套接字异步核验异常 TLS/QUIC SNI，消除多节点 CDN 误报。"
 
 msgid "Verification DNS Server"
 msgstr "核验用上游 DNS 服务器"
 
 msgid "UDP Port-Hopping Threshold (Distinct Ports / 60s)"
-msgstr "UDP 端口跳跃告警阈值（60秒内不同端口数）"
+msgstr "UDP 端口跳跃告警阈值（60 秒内不同端口数）"
+
+msgid "Global Port / Range Whitelist"
+msgstr "全局端口 / 端口段放行白名单"
+
+msgid "Comma-separated ports or ranges to bypass DPI (e.g. 123,500,20000-30000)."
+msgstr "以逗号分隔的免检端口或端口段（例如 123,500,20000-30000）。"
+
+msgid "V2Ray GeoIP Database (geoip.dat)"
+msgstr "V2Ray GeoIP 数据库（geoip.dat）"
+
+msgid "Optional path to V2Ray geoip.dat for geoip(ip.dst, \"cn\") rules."
+msgstr "可选的 V2Ray geoip.dat 路径，用于 geoip(ip.dst, \"cn\") 规则。"
+
+msgid "V2Ray GeoSite Database (geosite.dat)"
+msgstr "V2Ray GeoSite 数据库（geosite.dat）"
+
+msgid "Optional path to V2Ray geosite.dat for geosite(tls.sni, \"google@cn\") and geosite: domain rules."
+msgstr "可选的 V2Ray geosite.dat 路径，用于 geosite(tls.sni, \"google@cn\") 与 geosite: 域名规则。"
+
+msgid "Custom Game Accelerator Domains (Anti-FP)"
+msgstr "自定义游戏加速器域名白名单（防误杀）"
+
+msgid "Comma-separated extra game booster domains automatically exempted from proxy rules (in addition to built-in UU/Leigod/Qiyou/XunYou/Biubiu/GearUP/ExitLag)."
+msgstr "逗号分隔的额外游戏加速器域名，将自动免检放行（在内置 UU/雷神/奇游/迅游/Biubiu/GearUP/ExitLag 之外补充）。"
+
+msgid "Custom Game Accelerator CIDRs (Anti-FP)"
+msgstr "自定义游戏加速器网段白名单（防误杀）"
+
+msgid "Comma-separated IP/CIDR blocks for custom game accelerator relay servers."
+msgstr "逗号分隔的自定义游戏加速器中转节点 IP/CIDR 网段。"
+
+msgid "Enable Async Webhook / Syslog Alerts"
+msgstr "启用异步 Webhook / Syslog 告警推送"
+
+msgid "Asynchronously forwards block/route alerts over a bounded non-blocking queue (never stalls packet forwarding)."
+msgstr "通过有界非阻塞队列异步推送阻断/分流告警，绝不阻塞报文转发。"
+
+msgid "Webhook URL (HTTP/HTTPS JSON)"
+msgstr "Webhook 推送地址（HTTP/HTTPS JSON）"
+
+msgid "Webhook HMAC-SHA256 Secret (Optional)"
+msgstr "Webhook HMAC-SHA256 签名密钥（可选）"
+
+msgid "Remote Syslog SIEM Server (UDP host:514)"
+msgstr "远端 Syslog SIEM 服务器（UDP host:514）"
 
 msgid "LAN Device / Subnet Policies"
 msgstr "局域网设备 / 网段策略"
 
 msgid "Client IP or CIDR"
 msgstr "客户端 IP 或 CIDR 网段"
-
-msgid "Bypass / Whitelist"
-msgstr "放行 / 加白"
-
-msgid "Block"
-msgstr "阻断"
-
-msgid "Route to WAN"
-msgstr "路由到备用 WAN"
-
-msgid "Target WAN"
-msgstr "目标 WAN"
-
-msgid "Domain Policies (SNI / QUIC / HTTP / DNS)"
-msgstr "域名策略（SNI / QUIC / HTTP / DNS）"
-
-msgid "Domain / Wildcard"
-msgstr "域名或泛域名"
-
-msgid "Allow"
-msgstr "放行"
-
-msgid "DNS Sinkhole Rewrite"
-msgstr "DNS 应答重写（投毒）"
-
-msgid "Sinkhole IPv4"
-msgstr "重写目标 IPv4"
-
-msgid "Custom YAML Rules"
-msgstr "自定义 YAML 规则"
-
-msgid "Save Custom YAML"
-msgstr "保存自定义规则"
-
-msgid "Live Memory Audit Stream"
-msgstr "实时内存审计流"
-
-msgid "Events are stored exclusively in an in-memory circular buffer with zero flash write wear."
-msgstr "所有审计事件 100% 存储于内存环形缓冲区中，对路由器闪存零写入磨损。"
-
-msgid "All Protocols"
-msgstr "全部协议"
-
-msgid "All Actions"
-msgstr "全部动作"
-
-msgid "Route WAN"
-msgstr "分流 WAN"
-
-msgid "Modify"
-msgstr "改写"
-
-msgid "Search IP / SNI / Rule..."
-msgstr "搜索 IP / SNI / 规则名..."
-
-msgid "Clear Buffer"
-msgstr "清空内存缓存"
-
-msgid "Time"
-msgstr "时间"
-
-msgid "Source"
-msgstr "源地址"
-
-msgid "Destination"
-msgstr "目标地址"
-
-msgid "Protocol"
-msgstr "协议"
-
-msgid "Detail"
-msgstr "详情"
-
-msgid "Quick Action"
-msgstr "快捷处置"
-
-msgid "No audited events in memory ring buffer."
-msgstr "内存审计缓冲区暂无记录。"
-
-msgid "Protocol Hit Breakdown"
-msgstr "协议命中分布"
-
-msgid "Smart"
-msgstr "智能过滤"
-
-msgid "Strict"
-msgstr "严格防御"
-
-msgid "DNS Warmup"
-msgstr "DNS 预热期"
-
-msgid "Dyn Blocklist"
-msgstr "动态黑名单"
-
-msgid "Global Port / Range Whitelist"
-msgstr "全局端口 / 端口段放行白名单"
-
-msgid "V2Ray GeoIP Database (geoip.dat)"
-msgstr "V2Ray GeoIP 数据库（geoip.dat）"
-
-msgid "V2Ray GeoSite Database (geosite.dat)"
-msgstr "V2Ray GeoSite 数据库（geosite.dat）"
 
 msgid "Transport"
 msgstr "传输协议"
@@ -339,50 +666,38 @@ msgstr "全部"
 msgid "Destination Ports (Optional)"
 msgstr "目标端口 / 端口段（可选）"
 
-msgid "Domain / Wildcard / GeoSite"
-msgstr "域名 / 泛域名 / GeoSite 标签"
-
-msgid "Dynamic Blocklist"
-msgstr "动态黑名单"
-
-msgid "DNS Pre-Route"
-msgstr "DNS 预分流"
-
-msgid "Active Runtime Dynamic Blocklist"
-msgstr "当前生效的实时动态黑名单"
-
-msgid "Blocked IP"
-msgstr "已阻断 IP"
-
-msgid "Reason"
-msgstr "阻断原因"
-
-msgid "Unblock"
-msgstr "解除阻断"
-
-msgid "No active IPs in dynamic blocklist."
-msgstr "当前动态黑名单中无生效条目。"
-
-msgid "Environment Doctor"
-msgstr "运行环境自检"
-
-msgid "Environment Diagnostics"
-msgstr "路由器运行环境诊断"
-
 msgid "Active Time Window"
 msgstr "生效时间段"
 
 msgid "Weekdays"
 msgstr "生效星期"
 
+msgid "Bypass / Whitelist"
+msgstr "放行 / 加白"
+
+msgid "Route to WAN"
+msgstr "路由到备用 WAN"
+
+msgid "Target WAN"
+msgstr "目标 WAN"
+
+msgid "Domain Policies (SNI / QUIC / HTTP / DNS)"
+msgstr "域名策略（SNI / QUIC / HTTP / DNS）"
+
+msgid "Domain / Wildcard / GeoSite"
+msgstr "域名 / 泛域名 / GeoSite 标签"
+
+msgid "DNS Sinkhole Rewrite"
+msgstr "DNS 应答重写（投毒）"
+
+msgid "Sinkhole IPv4"
+msgstr "重写目标 IPv4"
+
 msgid "Policy Dry-Run Simulator"
 msgstr "策略规则在线模拟器（Dry-Run）"
 
-msgid "Run Simulation"
-msgstr "执行模拟测试"
-
-msgid "No Proto Hint"
-msgstr "无协议模拟"
+msgid "Test how active rules and Pre-Route DNS-to-PBR evaluate a flow without modifying kernel sets or live traffic."
+msgstr "零副作用模拟测试当前生效规则及 DNS 预分流命中结果，不会修改内核集合或影响现网流量。"
 
 msgid "Source IP (192.168.1.100)"
 msgstr "源设备 IP (192.168.1.100)"
@@ -396,41 +711,17 @@ msgstr "端口"
 msgid "Domain / SNI (e.g. api.openai.com)"
 msgstr "目标域名 / SNI (例如 api.openai.com)"
 
-msgid "Exempt / Allow (Anti-FP)"
-msgstr "豁免放行（防误杀）"
+msgid "No Proto Hint"
+msgstr "无协议模拟"
 
-msgid "Game Accelerator"
-msgstr "游戏加速器"
-
-msgid "Custom Game Accelerator Domains (Anti-FP)"
-msgstr "自定义游戏加速器域名白名单（防误杀）"
-
-msgid "Custom Game Accelerator CIDRs (Anti-FP)"
-msgstr "自定义游戏加速器网段白名单（防误杀）"
-
-msgid "Live Traffic & Enforcement Trend (10s buckets)"
-msgstr "实时流量与拦截/分流趋势图（10秒粒度）"
-
-msgid "Blocked / WAN Routed"
-msgstr "已拦截 / 已分流 WAN"
-
-msgid "Collecting live traffic telemetry..."
-msgstr "正在采集实时流量遥测数据..."
-
-msgid "Enable Async Webhook / Syslog Alerts"
-msgstr "启用异步 Webhook / Syslog 告警推送"
-
-msgid "Webhook URL (HTTP/HTTPS JSON)"
-msgstr "Webhook 推送地址（HTTP/HTTPS JSON）"
-
-msgid "Webhook HMAC-SHA256 Secret (Optional)"
-msgstr "Webhook HMAC-SHA256 签名密钥（可选）"
-
-msgid "Remote Syslog SIEM Server (UDP host:514)"
-msgstr "远端 Syslog SIEM 服务器（UDP host:514）"
+msgid "Run Simulation"
+msgstr "执行模拟测试"
 
 msgid "GeoIP / GeoSite & Intelligence Databases"
 msgstr "GeoIP / GeoSite 与情报库状态"
+
+msgid "Databases and rules hot-reloaded."
+msgstr "情报数据库与规则集已热重载。"
 
 msgid "Hot Reload Databases"
 msgstr "热重载数据库"
@@ -438,8 +729,14 @@ msgstr "热重载数据库"
 msgid "Export Config Backup"
 msgstr "导出配置备份"
 
+msgid "codes"
+msgstr "个国家/地区码"
+
 msgid "Not loaded"
 msgstr "未加载"
+
+msgid "tags"
+msgstr "个分类标签"
 
 msgid "Offline Lists"
 msgstr "离线名单"
@@ -447,8 +744,23 @@ msgstr "离线名单"
 msgid "Game Accelerators"
 msgstr "游戏加速器库"
 
+msgid "built-in"
+msgstr "个内置"
+
+msgid "custom"
+msgstr "个自定义"
+
+msgid "Custom YAML Rules"
+msgstr "自定义 YAML 规则"
+
+msgid "Validated, saved, and hot-reloaded custom YAML rules."
+msgstr "自定义 YAML 规则已校验、保存并热重载。"
+
 msgid "Validate, Save & Hot Reload"
 msgstr "校验、保存并热重载"
+
+msgid "Rolled back to last known-good custom rules and reloaded."
+msgstr "已回滚至上次正常运行的自定义规则并重载。"
 
 msgid "Rollback Last Good Rules"
 msgstr "回滚至上次正常规则"

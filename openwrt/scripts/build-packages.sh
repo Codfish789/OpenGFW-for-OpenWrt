@@ -13,6 +13,10 @@ LDFLAGS="-s -w -X main.Version=${VERSION} -X main.GitCommit=${GIT_COMMIT} -X mai
 
 mkdir -p "$OUT_DIR"
 
+if command -v go >/dev/null 2>&1 && [ -f "cmd/po2lmo/main.go" ]; then
+	go run ./cmd/po2lmo -po-dir openwrt/luci-app-opengfw/po -out-dir openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
+fi
+
 build_target() {
 	local label="$1"
 	local opkg_arch="$2"
@@ -29,7 +33,7 @@ build_target() {
 	sh openwrt/scripts/build-ipk.sh opengfw "${stage}/opengfwd" "$opkg_arch" "$OUT_DIR" "$VERSION"
 
 	cp -r openwrt/opengfw openwrt/luci-app-opengfw openwrt/scripts "${stage}/openwrt/"
-	cp LICENSE README.md "${stage}/"
+	cp LICENSE README.md README.en.md "${stage}/"
 	tar -czf "${stage}.tar.gz" -C "$OUT_DIR" "$(basename "$stage")"
 	rm -rf "$stage"
 }

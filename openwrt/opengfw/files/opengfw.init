@@ -239,9 +239,38 @@ emit_yaml_csv_list() {
 	IFS="$old_ifs"
 }
 
+append_access_entry_yaml() {
+	local cfg="$1"
+	local enabled entry scope formatted
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get entry "$cfg" entry ""
+	config_get scope "$cfg" scope "auto"
+	entry="$(sanitize_val "$entry")"
+	scope="$(sanitize_val "$scope")"
+	[ -n "$entry" ] || return 0
+	case "$scope" in
+		src|dst|domain)
+			case "$entry" in
+				src:*|dst:*|domain:*) formatted="$entry" ;;
+				*) formatted="${scope}:${entry}" ;;
+			esac
+			;;
+		*)
+			formatted="$entry"
+			;;
+	esac
+	if [ "$ACCESS_HEADER_WRITTEN" -eq 0 ]; then
+		echo "  ${ACCESS_YAML_KEY}:" >> "$CFG_FILE"
+		ACCESS_HEADER_WRITTEN=1
+	fi
+	echo "    - \"${formatted}\"" >> "$CFG_FILE"
+}
+
 generate_runtime_configs() {
 	local mode hook_mode fw_backend dns_snoop rst qnum qsize ring_size log_level
 	local upstream_verify upstream_dns hop_thresh bypass_ports geoip_file geosite_file
+	local whitelist_file blacklist_file
 	local accel_domains accel_cidrs routing_enabled loose_rp custom_rules
 	local notify_enabled webhook_url webhook_secret syslog_addr
 
@@ -263,6 +292,8 @@ generate_runtime_configs() {
 	config_get bypass_ports main bypass_ports ""
 	config_get geoip_file main geoip_file ""
 	config_get geosite_file main geosite_file ""
+	config_get whitelist_file main whitelist_file "/etc/opengfw/whitelist.txt"
+	config_get blacklist_file main blacklist_file "/etc/opengfw/blacklist.txt"
 	config_get accel_domains main accelerator_domains ""
 	config_get accel_cidrs main accelerator_cidrs ""
 	config_get_bool routing_enabled main routing_enabled 1
@@ -276,6 +307,8 @@ generate_runtime_configs() {
 	bypass_ports="$(sanitize_val "$bypass_ports")"
 	geoip_file="$(sanitize_val "$geoip_file")"
 	geosite_file="$(sanitize_val "$geosite_file")"
+	whitelist_file="$(sanitize_val "$whitelist_file")"
+	blacklist_file="$(sanitize_val "$blacklist_file")"
 	webhook_url="$(sanitize_val "$webhook_url")"
 	webhook_secret="$(sanitize_val "$webhook_secret")"
 	syslog_addr="$(sanitize_val "$syslog_addr")"
@@ -316,9 +349,17 @@ intel:
   port_hop_max_tracked: 4096
   geoip_file: "${geoip_file}"
   geosite_file: "${geosite_file}"
+  whitelist_file: "${whitelist_file}"
+  blacklist_file: "${blacklist_file}"
 EOF
 	emit_yaml_csv_list "accelerator_domains" "$accel_domains"
 	emit_yaml_csv_list "accelerator_cidrs" "$accel_cidrs"
+	ACCESS_YAML_KEY="whitelist_entries"
+	ACCESS_HEADER_WRITTEN=0
+	config_foreach append_access_entry_yaml whitelist
+	ACCESS_YAML_KEY="blacklist_entries"
+	ACCESS_HEADER_WRITTEN=0
+	config_foreach append_access_entry_yaml blacklist
 	cat >> "$CFG_FILE" <<EOF
 routing:
   enabled: $(bool_yaml "$routing_enabled")

@@ -81,15 +81,19 @@ func TestRunDoctorWithMockProcAndSys(t *testing.T) {
 	_ = os.MkdirAll(emptyMod, 0o755)
 	emptyProc := filepath.Join(dir, "empty_modules")
 	_ = os.WriteFile(emptyProc, []byte("nf_tables 100 1 - Live 0x0\n"), 0o600)
+	fwCfg := filepath.Join(dir, "firewall")
+	_ = os.WriteFile(fwCfg, []byte("config defaults\n\toption flow_offloading '1'\n\toption flow_offloading_hw '1'\n"), 0o600)
 	fbRep := RunDoctor(DoctorOptions{
-		Backend:        "afpacket(br-lan)+nftables(fw4)",
-		RoutingEnabled: false,
-		SysModuleDir:   emptyMod,
-		ProcModules:    emptyProc,
-		RPFilterPath:   rpFilter,
+		Backend:            "afpacket(br-lan)+nftables(fw4)",
+		RoutingEnabled:     false,
+		SysModuleDir:       emptyMod,
+		ProcModules:        emptyProc,
+		RPFilterPath:       rpFilter,
+		FirewallConfigPath: fwCfg,
 	})
 	foundFallbackOK := false
 	foundNFQWarn := false
+	foundOffloadWarn := false
 	for _, c := range fbRep.Checks {
 		if c.Name == "capture_backend" && c.Status == StatusOK {
 			foundFallbackOK = true
@@ -97,8 +101,11 @@ func TestRunDoctorWithMockProcAndSys(t *testing.T) {
 		if c.Name == "kmod_nfnetlink_queue" && c.Status == StatusWarn {
 			foundNFQWarn = true
 		}
+		if c.Name == "flow_offload" && c.Status == StatusWarn {
+			foundOffloadWarn = true
+		}
 	}
-	if !foundFallbackOK || !foundNFQWarn {
-		t.Fatalf("expected afpacket fallback doctor checks, got %+v", fbRep.Checks)
+	if !foundFallbackOK || !foundNFQWarn || !foundOffloadWarn {
+		t.Fatalf("expected afpacket fallback & flow_offload doctor checks, got %+v", fbRep.Checks)
 	}
 }

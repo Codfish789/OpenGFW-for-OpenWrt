@@ -201,3 +201,49 @@ func TestDynamicBlocklistAndGeoIntegration(t *testing.T) {
 		t.Fatalf("IP should no longer be blocked after UnblockIP")
 	}
 }
+
+func TestGlobalWhitelistAndBlacklistAccessLists(t *testing.T) {
+	hub := NewHub(config.IntelConfig{
+		WhitelistEntries: []string{
+			"src:192.168.1.55",
+			"dst:1.1.1.1",
+			"10.20.30.0/24",
+			"*.trusted.example.com",
+			"full:exact.allow.org",
+		},
+		BlacklistEntries: []string{
+			"203.0.113.0/24",
+			"dst:198.51.100.99",
+			"*.blocked.example",
+		},
+	}, nil)
+
+	st := hub.GeoStats()
+	if st.WhitelistIPs != 3 || st.WhitelistDomains != 2 || st.BlacklistIPs != 2 || st.BlacklistDomains != 1 {
+		t.Fatalf("unexpected access list stats: %+v", st)
+	}
+	if !hub.IsWhitelistedIP(net.ParseIP("192.168.1.55"), net.ParseIP("8.8.8.8")) {
+		t.Fatalf("expected src:192.168.1.55 to match whitelist")
+	}
+	if hub.IsWhitelistedIP(net.ParseIP("8.8.8.8"), net.ParseIP("192.168.1.55")) {
+		t.Fatalf("src-only whitelist entry should not match dst")
+	}
+	if !hub.IsWhitelistedIP(net.ParseIP("192.168.1.50"), net.ParseIP("1.1.1.1")) {
+		t.Fatalf("expected dst:1.1.1.1 to match whitelist")
+	}
+	if !hub.IsWhitelistedDomain("sub.trusted.example.com") || !hub.IsWhitelistedDomain("exact.allow.org") {
+		t.Fatalf("expected whitelisted domains to match")
+	}
+	if hub.IsWhitelistedDomain("sub.exact.allow.org") {
+		t.Fatalf("full: whitelist domain must not match subdomain")
+	}
+	if !hub.IsBlacklistedIP(net.ParseIP("192.168.1.50"), net.ParseIP("203.0.113.42")) {
+		t.Fatalf("expected CIDR blacklist to match")
+	}
+	if !hub.IsBlacklistedDomain("evil.blocked.example") {
+		t.Fatalf("expected wildcard blacklist domain to match")
+	}
+	if !hub.IPInList(net.ParseIP("203.0.113.42"), "blacklist") || !hub.DomainInList("a.trusted.example.com", "whitelist") {
+		t.Fatalf("expected named list lookup compatibility for whitelist/blacklist")
+	}
+}

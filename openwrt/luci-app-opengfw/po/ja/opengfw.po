@@ -1,0 +1,766 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ja\n"
+
+msgid "OpenGFW"
+msgstr "OpenGFW ファイアウォール"
+
+msgid "Overview & Shields"
+msgstr "概要とプロトコル保護"
+
+msgid "Multi-WAN Routing"
+msgstr "マルチ WAN ルーティング"
+
+msgid "Whitelist & Blacklist"
+msgstr "ホワイトリスト / ブラックリスト"
+
+msgid "Rules & Hardening"
+msgstr "ルールとゲートウェイ強化"
+
+msgid "Live Audit"
+msgstr "リアルタイム監査"
+
+msgid "Time"
+msgstr "時刻"
+
+msgid "Source"
+msgstr "送信元"
+
+msgid "Destination"
+msgstr "宛先"
+
+msgid "Protocol"
+msgstr "プロトコル"
+
+msgid "Rule"
+msgstr "一致ルール"
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Detail"
+msgstr "詳細"
+
+msgid "Quick Action"
+msgstr "クイック操作"
+
+msgid "No audited events in memory ring buffer."
+msgstr "メモリ監査バッファにイベントはありません。"
+
+msgid "audit"
+msgstr "監査"
+
+msgid "Instantly blocked %s in runtime dynamic blocklist."
+msgstr "%s をリアルタイム動的ブロックリストに追加し遮断しました。"
+
+msgid "Block"
+msgstr "遮断"
+
+msgid "Added %s to persistent Blacklist and reloaded."
+msgstr "%s を永続ブラックリストに追加し再読み込みしました。"
+
+msgid "Blacklist"
+msgstr "ブラックリスト"
+
+msgid "Diverted %s to WAN target %s"
+msgstr "%s を WAN ターゲット %s に振り分けました"
+
+msgid "Route -> "
+msgstr "経路 -> "
+
+msgid "Whitelisted %s and hot-reloaded policy."
+msgstr "%s をホワイトリストに追加しポリシーを再読み込みしました。"
+
+msgid "Whitelist"
+msgstr "ホワイトリスト"
+
+msgid "Blocked IP"
+msgstr "遮断済み IP"
+
+msgid "Reason"
+msgstr "理由"
+
+msgid "Expires"
+msgstr "有効期限"
+
+msgid "No active IPs in dynamic blocklist."
+msgstr "動的ブロックリストに有効なエントリはありません。"
+
+msgid "Unblock"
+msgstr "遮断解除"
+
+msgid "Live Memory Audit Stream"
+msgstr "リアルタイムメモリ監査ストリーム"
+
+msgid "Events are stored exclusively in an in-memory circular buffer with zero flash write wear."
+msgstr "すべての監査イベントはメモリ上のリングバッファのみに保存され、フラッシュへの書き込み摩耗はゼロです。"
+
+msgid "All Protocols"
+msgstr "すべてのプロトコル"
+
+msgid "Game Accelerator"
+msgstr "ゲームアクセラレータ"
+
+msgid "DNS Pre-Route"
+msgstr "DNS 事前ルーティング"
+
+msgid "Dynamic Blocklist"
+msgstr "動的ブロックリスト"
+
+msgid "All Actions"
+msgstr "すべてのアクション"
+
+msgid "Route WAN"
+msgstr "WAN 振り分け"
+
+msgid "Modify"
+msgstr "書き換え"
+
+msgid "Allow"
+msgstr "許可"
+
+msgid "Search IP / SNI / Rule..."
+msgstr "IP / SNI / ルール名で検索..."
+
+msgid "Clear Buffer"
+msgstr "バッファを消去"
+
+msgid "Active Runtime Dynamic Blocklist"
+msgstr "有効なリアルタイム動的ブロックリスト"
+
+msgid "Whitelist Total"
+msgstr "ホワイトリスト合計"
+
+msgid "IP"
+msgstr "IP"
+
+msgid "Domain"
+msgstr "ドメイン"
+
+msgid "Blacklist Total"
+msgstr "ブラックリスト合計"
+
+msgid "Runtime Dynamic Blocklist"
+msgstr "リアルタイム動的ブロックリスト"
+
+msgid "Promote to Blacklist"
+msgstr "永続ブラックリストへ昇格"
+
+msgid "Quick Add to Whitelist or Blacklist"
+msgstr "ホワイトリスト / ブラックリストへクイック追加"
+
+msgid "Whitelist always has the highest priority and overrides Blacklist, dynamic blocklist, and all DPI protocol shields."
+msgstr "ホワイトリストは常に最優先され、ブラックリスト・動的ブロックリストおよびすべての DPI プロトコル保護より優先されます。"
+
+msgid "IP, CIDR, or Domain (e.g. 192.168.1.50 or *.example.com)"
+msgstr "IP、CIDR、またはドメイン（例: 192.168.1.50 または *.example.com）"
+
+msgid "Auto Detect"
+msgstr "自動判別"
+
+msgid "Source IP / CIDR"
+msgstr "送信元 IP / CIDR"
+
+msgid "Destination IP / CIDR"
+msgstr "宛先 IP / CIDR"
+
+msgid "Domain / Wildcard"
+msgstr "ドメイン / ワイルドカード"
+
+msgid "Note (Optional)"
+msgstr "メモ（任意）"
+
+msgid "Added %s to persistent Whitelist and reloaded."
+msgstr "%s を永続ホワイトリストに追加し再読み込みしました。"
+
+msgid "Add to Whitelist"
+msgstr "ホワイトリストに追加"
+
+msgid "Add to Blacklist"
+msgstr "ブラックリストに追加"
+
+msgid "Manage global IP/CIDR and domain access lists. Whitelisted traffic bypasses all inspection and blocking; blacklisted traffic is dropped immediately."
+msgstr "グローバルな IP/CIDR およびドメインのアクセスリストを管理します。ホワイトリスト対象は常に許可され、ブラックリスト対象は即座に遮断されます。"
+
+msgid "Enabled"
+msgstr "有効"
+
+msgid "IP / CIDR / Domain"
+msgstr "IP / CIDR / ドメイン"
+
+msgid "Online"
+msgstr "オンライン"
+
+msgid "Match Scope"
+msgstr "一致範囲"
+
+msgid "Note"
+msgstr "メモ"
+
+msgid "Optional description"
+msgstr "任意の説明"
+
+msgid "Global Whitelist (Always Allow)"
+msgstr "グローバルホワイトリスト（常に許可）"
+
+msgid "Matched LAN devices, destination IPs/CIDRs, or domains always bypass blocking and DPI shields."
+msgstr "一致する LAN デバイス、宛先 IP/CIDR、またはドメインは常に遮断と DPI 検査をバイパスします。"
+
+msgid "Global Blacklist (Always Block)"
+msgstr "グローバルブラックリスト（常に遮断）"
+
+msgid "Matched IPs/CIDRs or domains are blocked immediately across TCP, UDP, TLS SNI, QUIC, HTTP, and DNS."
+msgstr "一致する IP/CIDR またはドメインは TCP / UDP / TLS SNI / QUIC / HTTP / DNS の全経路で即座に遮断されます。"
+
+msgid "Bulk Whitelist & Blacklist Files"
+msgstr "一括ホワイトリスト / ブラックリストファイル編集"
+
+msgid "Edit one IP, CIDR, or domain per line. Prefix with src:, dst:, or full: for exact matching. Invalid syntax triggers automatic rollback."
+msgstr "1 行に 1 つの IP・CIDR・ドメインを記述します。src:、dst:、full: 接頭辞に対応し、構文エラー時は自動ロールバックします。"
+
+msgid "Whitelist File"
+msgstr "ホワイトリストファイル"
+
+msgid "Validated, saved, and hot-reloaded Whitelist file."
+msgstr "ホワイトリストファイルを検証・保存しホットリロードしました。"
+
+msgid "Save & Hot Reload Whitelist"
+msgstr "ホワイトリストを保存して再読み込み"
+
+msgid "Blacklist File"
+msgstr "ブラックリストファイル"
+
+msgid "Validated, saved, and hot-reloaded Blacklist file."
+msgstr "ブラックリストファイルを検証・保存しホットリロードしました。"
+
+msgid "Save & Hot Reload Blacklist"
+msgstr "ブラックリストを保存して再読み込み"
+
+msgid "Game Accelerators (Anti-FP)"
+msgstr "ゲームアクセラレータ誤検知防止"
+
+msgid "UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)"
+msgstr "UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet（誤検知回避またはゲーム用 WAN へ振分）"
+
+msgid "VLESS + REALITY"
+msgstr "VLESS + REALITY 保護"
+
+msgid "DNS-SNI-IP consistency + TLS 1.3 SessionID entropy"
+msgstr "DNS-SNI-IP 整合性検証 + TLS 1.3 SessionID エントロピー検査"
+
+msgid "Hysteria 2 (QUIC / Salamander)"
+msgstr "Hysteria 2（QUIC / Salamander 難読化）"
+
+msgid "QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET"
+msgstr "QUIC Initial 復号 + ポートホッピング相関 + MTU 認識 Salamander UDP-FET"
+
+msgid "TUIC v4 / v5 (QUIC Proxy)"
+msgstr "TUIC v4 / v5（QUIC プロキシ）"
+
+msgid "QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation"
+msgstr "QUIC Initial ALPN 特徴 + DNS-SNI 整合性 + 非 443 ポート相関"
+
+msgid "AnyTLS / ShadowTLS v3"
+msgstr "AnyTLS / ShadowTLS v3 保護"
+
+msgid "Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)"
+msgstr "パディング済み TLS 1.3 複数レコードバースト + SNI-IP 異常検出（共有 CDN 対応）"
+
+msgid "XHTTP / SplitHTTP / NaiveProxy"
+msgstr "XHTTP / SplitHTTP / NaiveProxy 転送"
+
+msgid "Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding"
+msgstr "Xray XHTTP の x-padding/UUID 分割ストリームおよび NaiveProxy CONNECT パディング検出"
+
+msgid "Mieru (TCP / UDP Proxy)"
+msgstr "Mieru（TCP / UDP プロキシ）"
+
+msgid "Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping"
+msgstr "双方向 XChaCha20-Poly1305 ハンドシェイクおよび UDP ポートホッピング検出"
+
+msgid "TCP Fully Encrypted (FET)"
+msgstr "TCP 完全暗号化ストリーム（FET）"
+
+msgid "Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP"
+msgstr "Shadowsocks、SS-2022、生 VMess、生 VLESS、Mieru-TCP を検出"
+
+msgid "UDP Fully Encrypted"
+msgstr "UDP 完全暗号化ストリーム（UDP-FET）"
+
+msgid "AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)"
+msgstr "AmneziaWG、Salamander、Shadowsocks-UDP（小パケットゲーム通信は除外）"
+
+msgid "Trojan / TLS-in-TLS"
+msgstr "Trojan / TLS-in-TLS 多重トンネル"
+
+msgid "Post-handshake TLS-in-TLS burst sequence detection"
+msgstr "ハンドシェイク後の内層 TLS バースト長シーケンス検出"
+
+msgid "WireGuard / AmneziaWG VPN"
+msgstr "WireGuard / AmneziaWG VPN"
+
+msgid "Noise_IKpsk2 & AmneziaWG obfuscated handshake index correlation"
+msgstr "Noise_IKpsk2 および AmneziaWG 難読化ハンドシェイクのインデックス相関検出"
+
+msgid "OpenVPN (TCP & UDP)"
+msgstr "OpenVPN（TCP / UDP）"
+
+msgid "Control Hard-Reset handshake state machine"
+msgstr "OpenVPN 制御チャネル Hard-Reset 状態遷移検出"
+
+msgid "IPsec / L2TP / PPTP"
+msgstr "IPsec / L2TP / PPTP VPN"
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)"
+msgstr "IKEv1/IKEv2、NAT-T（4500）、L2TP（1701）、PPTP（1723）対応"
+
+msgid "SOCKS4 / SOCKS5 Proxy"
+msgstr "SOCKS4 / SOCKS5 プロキシ"
+
+msgid "Full SOCKS4/4a/5 state machine (addr/port/user)"
+msgstr "SOCKS4/4a/5 完全ステートマシン解析（アドレス/ポート/認証）"
+
+msgid "HTTP CONNECT Tunnel"
+msgstr "HTTP CONNECT トンネル"
+
+msgid "HTTP proxy CONNECT tunnel detection"
+msgstr "平文 HTTP プロキシ CONNECT トンネル検出"
+
+msgid "Outbound SSH Tunnel"
+msgstr "外向き SSH トンネル"
+
+msgid "Bidirectional RFC 4253 SSH version banner detection"
+msgstr "双方向 RFC 4253 SSH バージョンバナー検出"
+
+msgid "Smart"
+msgstr "スマート"
+
+msgid "Audit Only"
+msgstr "監査のみ"
+
+msgid "Strict"
+msgstr "厳格防御"
+
+msgid "STOPPED"
+msgstr "停止中"
+
+msgid "RUNNING"
+msgstr "稼働中"
+
+msgid "DNS Warmup"
+msgstr "DNS ウォームアップ中"
+
+msgid "Configuration reloaded without interrupting LAN."
+msgstr "LAN 通信を切断せずに設定をホットリロードしました。"
+
+msgid "Hot Reload"
+msgstr "ホットリロード"
+
+msgid "Restart"
+msgstr "再起動"
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "Environment Doctor"
+msgstr "環境診断"
+
+msgid "Mode"
+msgstr "動作モード"
+
+msgid "Packets"
+msgstr "検査パケット"
+
+msgid "Streams"
+msgstr "ストリーム数"
+
+msgid "Blocked"
+msgstr "遮断数"
+
+msgid "WAN Routed"
+msgstr "WAN 振分数"
+
+msgid "Active PBR"
+msgstr "有効 PBR"
+
+msgid "DNS Cache"
+msgstr "DNS キャッシュ"
+
+msgid "Dyn Blocklist"
+msgstr "動的遮断"
+
+msgid "Protocol Hit Breakdown"
+msgstr "プロトコル別検出内訳"
+
+msgid "Environment Diagnostics"
+msgstr "ルーター環境診断"
+
+msgid "Collecting live traffic telemetry..."
+msgstr "リアルタイムトラフィック統計を収集中..."
+
+msgid "Live Traffic & Enforcement Trend (10s buckets)"
+msgstr "リアルタイムトラフィックと遮断/振分トレンド（10 秒間隔）"
+
+msgid "Blocked / WAN Routed"
+msgstr "遮断 / WAN 振分"
+
+msgid "OpenGFW-for-OpenWrt"
+msgstr "OpenGFW-for-OpenWrt"
+
+msgid "Enterprise DPI & Multi-WAN Policy-Based Routing firewall. Detected protocols can be audited, blocked, or dynamically steered to an alternate WAN interface."
+msgstr "エンタープライズ級 DPI およびマルチ WAN ポリシールーティングファイアウォール。検出したプロトコルを監査・遮断・別 WAN 振分できます。"
+
+msgid "Core Service Settings"
+msgstr "コアサービス設定"
+
+msgid "Enable OpenGFW"
+msgstr "OpenGFW を有効化"
+
+msgid "Enforcement Mode"
+msgstr "実行モード"
+
+msgid "Smart Filtering (Enforce confirmed rules)"
+msgstr "スマートフィルタリング（高信頼度ルールのみ実行）"
+
+msgid "Bypass Observation (Audit only, never block or reroute)"
+msgstr "バイパス監視（監査ログのみ、遮断・振分しない）"
+
+msgid "Strict Defense (Enable high-sensitivity heuristic rules)"
+msgstr "厳格防御（高感度ヒューリスティックルールを有効化）"
+
+msgid "Netfilter Hook Mode"
+msgstr "Netfilter フックモード"
+
+msgid "PREROUTING (Recommended: Full DPI + Multi-WAN PBR)"
+msgstr "PREROUTING（推奨: フル DPI + マルチ WAN PBR）"
+
+msgid "FORWARD (Forwarding inspection only)"
+msgstr "FORWARD（転送トラフィックのみ検査）"
+
+msgid "Firewall Backend"
+msgstr "ファイアウォールバックエンド"
+
+msgid "Auto Detect (nftables fw4 / iptables fw3)"
+msgstr "自動検出（nftables fw4 / iptables fw3）"
+
+msgid "nftables (fw4)"
+msgstr "nftables（fw4）"
+
+msgid "iptables (fw3)"
+msgstr "iptables（fw3）"
+
+msgid "Send TCP RST on Block / Reroute"
+msgstr "遮断・経路変更時に TCP RST を送信"
+
+msgid "Immediately resets matched TCP sessions so clients fail fast or reconnect cleanly onto the target WAN."
+msgstr "一致した TCP セッションを即座にリセットし、高速な遮断または対象 WAN への再接続を促します。"
+
+msgid "DNS Response Snooping"
+msgstr "DNS 応答スヌーピング"
+
+msgid "Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation."
+msgstr "高精度な VLESS+REALITY および Hysteria 2 の DNS-SNI-IP 相関検証に必要です。"
+
+msgid "Disposition"
+msgstr "処置"
+
+msgid "Disabled"
+msgstr "無効"
+
+msgid "Exempt / Allow (Anti-FP)"
+msgstr "除外許可（誤検知防止）"
+
+msgid "Block Connection"
+msgstr "接続を遮断"
+
+msgid "Route to Alternate WAN"
+msgstr "別 WAN へルーティング"
+
+msgid "Target WAN Profile"
+msgstr "宛先 WAN プロファイル"
+
+msgid "Enable Suspect Heuristic in Strict Mode"
+msgstr "厳格モードで疑わしいヒューリスティックを有効化"
+
+msgid "WAN Target"
+msgstr "WAN ターゲット"
+
+msgid "Matched Key / IP"
+msgstr "一致キー / IP"
+
+msgid "Mark"
+msgstr "マーク"
+
+msgid "No active dynamic policy routes."
+msgstr "有効な動的ポリシールートはありません。"
+
+msgid "Removed dynamic route %s"
+msgstr "動的ルート %s を削除しました"
+
+msgid "Remove"
+msgstr "削除"
+
+msgid "Multi-WAN Policy-Based Routing"
+msgstr "マルチ WAN ポリシールーティング（PBR）"
+
+msgid "Define alternate WAN or tunnel interfaces. When a DPI rule uses action \"Route to Alternate WAN\", matched endpoints are inserted into kernel policy sets and steered cleanly out the target WAN."
+msgstr "予備 WAN やトンネルインターフェースを定義します。DPI ルールで「別 WAN へルーティング」を指定すると、一致先がカーネルセットに登録され指定 WAN から送出されます。"
+
+msgid "Global Routing Options"
+msgstr "グローバルルーティング設定"
+
+msgid "Enable Multi-WAN Policy Routing"
+msgstr "マルチ WAN ポリシールーティングを有効化"
+
+msgid "Enable Loose Reverse Path Filtering (rp_filter=2)"
+msgstr "緩やかな逆経路フィルタを有効化（rp_filter=2）"
+
+msgid "Required by Linux for multi-WAN return packets to be accepted without asymmetric drop."
+msgstr "マルチ WAN 環境で非対称な戻りパケットが破棄されないようにするために必要です。"
+
+msgid "Alternate WAN / Tunnel Targets"
+msgstr "予備 WAN / トンネルターゲット"
+
+msgid "Profile Name"
+msgstr "プロファイル名"
+
+msgid "Linux Interface (dev)"
+msgstr "Linux インターフェース（dev）"
+
+msgid "IPv4 Gateway (Optional)"
+msgstr "IPv4 ゲートウェイ（任意）"
+
+msgid "Auto-detect"
+msgstr "自動検出"
+
+msgid "Routing Table ID (1-252)"
+msgstr "ルーティングテーブル ID（1-252）"
+
+msgid "FWMark (Hex)"
+msgstr "FWMark（16 進数）"
+
+msgid "Dynamic Route TTL"
+msgstr "動的ルート TTL"
+
+msgid "TCP RST on Reroute"
+msgstr "経路変更時に TCP RST 送信"
+
+msgid "Granularity"
+msgstr "振分粒度"
+
+msgid "Destination IP"
+msgstr "宛先 IP"
+
+msgid "Destination IP:Port"
+msgstr "宛先 IP:ポート"
+
+msgid "Source + Destination IP"
+msgstr "送信元 + 宛先 IP"
+
+msgid "Active Dynamic Policy Routes"
+msgstr "有効な動的ポリシールート"
+
+msgid "Synchronized WAN gateways and routing tables."
+msgstr "WAN ゲートウェイとルーティングテーブルを同期しました。"
+
+msgid "Sync WAN Gateways"
+msgstr "WAN ゲートウェイを同期"
+
+msgid "Rules & Gateway Hardening"
+msgstr "ルールとゲートウェイ強化"
+
+msgid "Configure DNS enforcement, per-device scheduled rules, per-domain/GeoSite rules, dry-run simulation, and custom expr-lang YAML policies."
+msgstr "DNS 強制・端末別スケジュールルール・ドメイン/GeoSite ルール・ドライラン検証・カスタム YAML ポリシーを設定します。"
+
+msgid "Gateway DNS & QUIC Hardening"
+msgstr "ゲートウェイ DNS / QUIC 強化"
+
+msgid "Force LAN DNS to Router"
+msgstr "LAN の DNS をルーターへ強制転送"
+
+msgid "Redirects LAN UDP/TCP port 53 to router DNS so DNS-SNI-IP consistency verification sees all resolutions."
+msgstr "LAN の UDP/TCP 53 番ポートをルーターの DNS へ転送し、すべての名前解決を DNS-SNI-IP 検証に可視化します。"
+
+msgid "Block External DoT / DoQ (Port 853)"
+msgstr "外部 DoT / DoQ（853 番ポート）を遮断"
+
+msgid "Prevents clients from bypassing local DNS visibility via DNS-over-TLS or DNS-over-QUIC."
+msgstr "クライアントが DoT/DoQ 経由でローカル DNS 監視を回避するのを防ぎます。"
+
+msgid "Force QUIC/HTTP3 Fallback to TCP (Block UDP 443)"
+msgstr "QUIC/HTTP3 を TCP へフォールバック強制（UDP 443 遮断）"
+
+msgid "Optional aggressive control: browsers transparently fall back to TCP 443 while neutralizing QUIC proxies."
+msgstr "任意の強力制御: ブラウザは透過的に TCP 443 へフォールバックしつつ QUIC プロキシを無効化します。"
+
+msgid "Enable Protected Upstream DNS Verification"
+msgstr "保護された上流 DNS 整合性検証を有効化"
+
+msgid "Asynchronously cross-checks mismatched TLS/QUIC SNIs via a protected socket to eliminate CDN false positives."
+msgstr "保護ソケット経由で不一致 TLS/QUIC SNI を非同期照合し、CDN 誤検知を排除します。"
+
+msgid "Verification DNS Server"
+msgstr "検証用 DNS サーバー"
+
+msgid "UDP Port-Hopping Threshold (Distinct Ports / 60s)"
+msgstr "UDP ポートホッピング閾値（60 秒あたりの異なるポート数）"
+
+msgid "Global Port / Range Whitelist"
+msgstr "グローバルポート / 範囲ホワイトリスト"
+
+msgid "Comma-separated ports or ranges to bypass DPI (e.g. 123,500,20000-30000)."
+msgstr "DPI をバイパスするカンマ区切りのポートまたは範囲（例: 123,500,20000-30000）。"
+
+msgid "V2Ray GeoIP Database (geoip.dat)"
+msgstr "V2Ray GeoIP データベース（geoip.dat）"
+
+msgid "Optional path to V2Ray geoip.dat for geoip(ip.dst, \"cn\") rules."
+msgstr "geoip(ip.dst, \"cn\") ルール用の V2Ray geoip.dat パス（任意）。"
+
+msgid "V2Ray GeoSite Database (geosite.dat)"
+msgstr "V2Ray GeoSite データベース（geosite.dat）"
+
+msgid "Optional path to V2Ray geosite.dat for geosite(tls.sni, \"google@cn\") and geosite: domain rules."
+msgstr "geosite(tls.sni, \"google@cn\") および geosite: ドメインルール用の V2Ray geosite.dat パス（任意）。"
+
+msgid "Custom Game Accelerator Domains (Anti-FP)"
+msgstr "カスタムゲームアクセラレータドメイン（誤検知防止）"
+
+msgid "Comma-separated extra game booster domains automatically exempted from proxy rules (in addition to built-in UU/Leigod/Qiyou/XunYou/Biubiu/GearUP/ExitLag)."
+msgstr "内蔵アクセラレータ一覧に加え、自動的にプロキシ遮断から除外する追加ドメインをカンマ区切りで指定します。"
+
+msgid "Custom Game Accelerator CIDRs (Anti-FP)"
+msgstr "カスタムゲームアクセラレータ CIDR（誤検知防止）"
+
+msgid "Comma-separated IP/CIDR blocks for custom game accelerator relay servers."
+msgstr "カスタムゲームアクセラレータ中継サーバーの IP/CIDR をカンマ区切りで指定します。"
+
+msgid "Enable Async Webhook / Syslog Alerts"
+msgstr "非同期 Webhook / Syslog アラートを有効化"
+
+msgid "Asynchronously forwards block/route alerts over a bounded non-blocking queue (never stalls packet forwarding)."
+msgstr "有界非ブロッキングキュー経由で遮断・振分アラートを非同期送信します（転送性能を阻害しません）。"
+
+msgid "Webhook URL (HTTP/HTTPS JSON)"
+msgstr "Webhook URL（HTTP/HTTPS JSON）"
+
+msgid "Webhook HMAC-SHA256 Secret (Optional)"
+msgstr "Webhook HMAC-SHA256 シークレット（任意）"
+
+msgid "Remote Syslog SIEM Server (UDP host:514)"
+msgstr "リモート Syslog SIEM サーバー（UDP host:514）"
+
+msgid "LAN Device / Subnet Policies"
+msgstr "LAN デバイス / サブネットポリシー"
+
+msgid "Client IP or CIDR"
+msgstr "クライアント IP または CIDR"
+
+msgid "Transport"
+msgstr "トランスポート"
+
+msgid "All"
+msgstr "すべて"
+
+msgid "Destination Ports (Optional)"
+msgstr "宛先ポート（任意）"
+
+msgid "Active Time Window"
+msgstr "有効時間帯"
+
+msgid "Weekdays"
+msgstr "有効曜日"
+
+msgid "Bypass / Whitelist"
+msgstr "バイパス / 許可"
+
+msgid "Route to WAN"
+msgstr "WAN へ振分"
+
+msgid "Target WAN"
+msgstr "宛先 WAN"
+
+msgid "Domain Policies (SNI / QUIC / HTTP / DNS)"
+msgstr "ドメインポリシー（SNI / QUIC / HTTP / DNS）"
+
+msgid "Domain / Wildcard / GeoSite"
+msgstr "ドメイン / ワイルドカード / GeoSite"
+
+msgid "DNS Sinkhole Rewrite"
+msgstr "DNS シンクホール書き換え"
+
+msgid "Sinkhole IPv4"
+msgstr "シンクホール IPv4"
+
+msgid "Policy Dry-Run Simulator"
+msgstr "ポリシードライランシミュレータ"
+
+msgid "Test how active rules and Pre-Route DNS-to-PBR evaluate a flow without modifying kernel sets or live traffic."
+msgstr "カーネルセットや実通信を変更せずに、有効なルールと DNS 事前ルーティングの判定結果をテストします。"
+
+msgid "Source IP (192.168.1.100)"
+msgstr "送信元 IP (192.168.1.100)"
+
+msgid "Dest IP (198.51.100.1)"
+msgstr "宛先 IP (198.51.100.1)"
+
+msgid "Port"
+msgstr "ポート"
+
+msgid "Domain / SNI (e.g. api.openai.com)"
+msgstr "ドメイン / SNI (例: api.openai.com)"
+
+msgid "No Proto Hint"
+msgstr "プロトコル指定なし"
+
+msgid "Run Simulation"
+msgstr "シミュレーション実行"
+
+msgid "GeoIP / GeoSite & Intelligence Databases"
+msgstr "GeoIP / GeoSite・インテリジェンス DB"
+
+msgid "Databases and rules hot-reloaded."
+msgstr "データベースとルールをホットリロードしました。"
+
+msgid "Hot Reload Databases"
+msgstr "DB をホットリロード"
+
+msgid "Export Config Backup"
+msgstr "設定バックアップを書き出し"
+
+msgid "codes"
+msgstr "件のコード"
+
+msgid "Not loaded"
+msgstr "未読み込み"
+
+msgid "tags"
+msgstr "件のタグ"
+
+msgid "Offline Lists"
+msgstr "オフラインリスト"
+
+msgid "Game Accelerators"
+msgstr "ゲームアクセラレータ DB"
+
+msgid "built-in"
+msgstr "件内蔵"
+
+msgid "custom"
+msgstr "件カスタム"
+
+msgid "Custom YAML Rules"
+msgstr "カスタム YAML ルール"
+
+msgid "Validated, saved, and hot-reloaded custom YAML rules."
+msgstr "カスタム YAML ルールを検証・保存しホットリロードしました。"
+
+msgid "Validate, Save & Hot Reload"
+msgstr "検証・保存して再読み込み"
+
+msgid "Rolled back to last known-good custom rules and reloaded."
+msgstr "前回正常動作したカスタムルールへロールバックし再読み込みしました。"
+
+msgid "Rollback Last Good Rules"
+msgstr "前回の正常ルールへ戻す"

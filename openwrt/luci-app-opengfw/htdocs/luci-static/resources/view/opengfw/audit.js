@@ -45,6 +45,13 @@ var callBlockDel = rpc.declare({
 	expect: {}
 });
 
+var callAddAccessEntry = rpc.declare({
+	object: 'opengfw',
+	method: 'add_access_entry',
+	params: ['kind', 'entry', 'scope', 'note'],
+	expect: {}
+});
+
 var callServiceAction = rpc.declare({
 	object: 'opengfw',
 	method: 'service_action',
@@ -88,7 +95,7 @@ return view.extend({
 				]));
 			} else {
 				events.forEach(function(ev) {
-					var actLabel = ev.action + (ev.route_target ? ' -> ' + ev.route_target : '') + (ev.enforced ? '' : ' (audit)');
+					var actLabel = ev.action + (ev.route_target ? ' -> ' + ev.route_target : '') + (ev.enforced ? '' : ' (' + _('audit') + ')');
 					rows.push(E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td' }, ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '-'),
 						E('td', { 'class': 'td' }, ev.src_ip + (ev.src_port ? ':' + ev.src_port : '')),
@@ -109,6 +116,20 @@ return view.extend({
 								}
 							}, '- ' + _('Block')),
 							E('button', {
+								'class': 'cbi-button cbi-button-reset',
+								'style': 'margin-right:4px;',
+								'click': function() {
+									return callAddAccessEntry('blacklist', ev.dst_ip, 'dst', 'audit-' + (ev.detected_protocol || 'ip')).then(function(res) {
+										if (res && res.error) {
+											ui.addNotification(null, E('p', res.error), 'error');
+										} else {
+											ui.addNotification(null, E('p', _('Added %s to persistent Blacklist and reloaded.').format(ev.dst_ip)));
+											refresh();
+										}
+									});
+								}
+							}, '- ' + _('Blacklist')),
+							E('button', {
 								'class': 'cbi-button cbi-button-action',
 								'style': 'margin-right:4px;',
 								'click': function() {
@@ -120,19 +141,16 @@ return view.extend({
 							E('button', {
 								'class': 'cbi-button cbi-button-positive',
 								'click': function() {
-									var sid = uci.add('opengfw', 'device_policy');
-									uci.set('opengfw', sid, 'enabled', '1');
-									uci.set('opengfw', sid, 'src', ev.src_ip);
-									uci.set('opengfw', sid, 'action', 'allow');
-									return uci.save().then(function() {
-										return uci.apply();
-									}).then(function() {
-										return callServiceAction('reload');
-									}).then(function() {
-										ui.addNotification(null, E('p', _('Whitelisted %s and hot-reloaded policy.').format(ev.src_ip)));
+									return callAddAccessEntry('whitelist', ev.src_ip, 'src', 'audit-whitelist').then(function(res) {
+										if (res && res.error) {
+											ui.addNotification(null, E('p', res.error), 'error');
+										} else {
+											ui.addNotification(null, E('p', _('Whitelisted %s and hot-reloaded policy.').format(ev.src_ip)));
+											refresh();
+										}
 									});
 								}
-							}, '+ ' + _('Allow'))
+							}, '+ ' + _('Whitelist'))
 						])
 					]));
 				});
@@ -217,7 +235,9 @@ return view.extend({
 					E('option', { 'value': 'ipsec' }, 'IPsec/L2TP'),
 					E('option', { 'value': 'socks' }, 'SOCKS'),
 					E('option', { 'value': 'ssh' }, 'SSH'),
-					E('option', { 'value': 'dns_preroute' }, 'DNS Pre-Route'),
+					E('option', { 'value': 'dns_preroute' }, _('DNS Pre-Route')),
+					E('option', { 'value': 'whitelist' }, _('Whitelist')),
+					E('option', { 'value': 'blacklist' }, _('Blacklist')),
 					E('option', { 'value': 'blocklist' }, _('Dynamic Blocklist'))
 				]),
 				E('select', {

@@ -1,0 +1,766 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Project-Id-Version: luci-app-opengfw\n"
+
+msgid "OpenGFW"
+msgstr ""
+
+msgid "Overview & Shields"
+msgstr ""
+
+msgid "Multi-WAN Routing"
+msgstr ""
+
+msgid "Whitelist & Blacklist"
+msgstr ""
+
+msgid "Rules & Hardening"
+msgstr ""
+
+msgid "Live Audit"
+msgstr ""
+
+msgid "Time"
+msgstr ""
+
+msgid "Source"
+msgstr ""
+
+msgid "Destination"
+msgstr ""
+
+msgid "Protocol"
+msgstr ""
+
+msgid "Rule"
+msgstr ""
+
+msgid "Action"
+msgstr ""
+
+msgid "Detail"
+msgstr ""
+
+msgid "Quick Action"
+msgstr ""
+
+msgid "No audited events in memory ring buffer."
+msgstr ""
+
+msgid "audit"
+msgstr ""
+
+msgid "Instantly blocked %s in runtime dynamic blocklist."
+msgstr ""
+
+msgid "Block"
+msgstr ""
+
+msgid "Added %s to persistent Blacklist and reloaded."
+msgstr ""
+
+msgid "Blacklist"
+msgstr ""
+
+msgid "Diverted %s to WAN target %s"
+msgstr ""
+
+msgid "Route -> "
+msgstr ""
+
+msgid "Whitelisted %s and hot-reloaded policy."
+msgstr ""
+
+msgid "Whitelist"
+msgstr ""
+
+msgid "Blocked IP"
+msgstr ""
+
+msgid "Reason"
+msgstr ""
+
+msgid "Expires"
+msgstr ""
+
+msgid "No active IPs in dynamic blocklist."
+msgstr ""
+
+msgid "Unblock"
+msgstr ""
+
+msgid "Live Memory Audit Stream"
+msgstr ""
+
+msgid "Events are stored exclusively in an in-memory circular buffer with zero flash write wear."
+msgstr ""
+
+msgid "All Protocols"
+msgstr ""
+
+msgid "Game Accelerator"
+msgstr ""
+
+msgid "DNS Pre-Route"
+msgstr ""
+
+msgid "Dynamic Blocklist"
+msgstr ""
+
+msgid "All Actions"
+msgstr ""
+
+msgid "Route WAN"
+msgstr ""
+
+msgid "Modify"
+msgstr ""
+
+msgid "Allow"
+msgstr ""
+
+msgid "Search IP / SNI / Rule..."
+msgstr ""
+
+msgid "Clear Buffer"
+msgstr ""
+
+msgid "Active Runtime Dynamic Blocklist"
+msgstr ""
+
+msgid "Whitelist Total"
+msgstr ""
+
+msgid "IP"
+msgstr ""
+
+msgid "Domain"
+msgstr ""
+
+msgid "Blacklist Total"
+msgstr ""
+
+msgid "Runtime Dynamic Blocklist"
+msgstr ""
+
+msgid "Promote to Blacklist"
+msgstr ""
+
+msgid "Quick Add to Whitelist or Blacklist"
+msgstr ""
+
+msgid "Whitelist always has the highest priority and overrides Blacklist, dynamic blocklist, and all DPI protocol shields."
+msgstr ""
+
+msgid "IP, CIDR, or Domain (e.g. 192.168.1.50 or *.example.com)"
+msgstr ""
+
+msgid "Auto Detect"
+msgstr ""
+
+msgid "Source IP / CIDR"
+msgstr ""
+
+msgid "Destination IP / CIDR"
+msgstr ""
+
+msgid "Domain / Wildcard"
+msgstr ""
+
+msgid "Note (Optional)"
+msgstr ""
+
+msgid "Added %s to persistent Whitelist and reloaded."
+msgstr ""
+
+msgid "Add to Whitelist"
+msgstr ""
+
+msgid "Add to Blacklist"
+msgstr ""
+
+msgid "Manage global IP/CIDR and domain access lists. Whitelisted traffic bypasses all inspection and blocking; blacklisted traffic is dropped immediately."
+msgstr ""
+
+msgid "Enabled"
+msgstr ""
+
+msgid "IP / CIDR / Domain"
+msgstr ""
+
+msgid "Online"
+msgstr ""
+
+msgid "Match Scope"
+msgstr ""
+
+msgid "Note"
+msgstr ""
+
+msgid "Optional description"
+msgstr ""
+
+msgid "Global Whitelist (Always Allow)"
+msgstr ""
+
+msgid "Matched LAN devices, destination IPs/CIDRs, or domains always bypass blocking and DPI shields."
+msgstr ""
+
+msgid "Global Blacklist (Always Block)"
+msgstr ""
+
+msgid "Matched IPs/CIDRs or domains are blocked immediately across TCP, UDP, TLS SNI, QUIC, HTTP, and DNS."
+msgstr ""
+
+msgid "Bulk Whitelist & Blacklist Files"
+msgstr ""
+
+msgid "Edit one IP, CIDR, or domain per line. Prefix with src:, dst:, or full: for exact matching. Invalid syntax triggers automatic rollback."
+msgstr ""
+
+msgid "Whitelist File"
+msgstr ""
+
+msgid "Validated, saved, and hot-reloaded Whitelist file."
+msgstr ""
+
+msgid "Save & Hot Reload Whitelist"
+msgstr ""
+
+msgid "Blacklist File"
+msgstr ""
+
+msgid "Validated, saved, and hot-reloaded Blacklist file."
+msgstr ""
+
+msgid "Save & Hot Reload Blacklist"
+msgstr ""
+
+msgid "Game Accelerators (Anti-FP)"
+msgstr ""
+
+msgid "UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)"
+msgstr ""
+
+msgid "VLESS + REALITY"
+msgstr ""
+
+msgid "DNS-SNI-IP consistency + TLS 1.3 SessionID entropy"
+msgstr ""
+
+msgid "Hysteria 2 (QUIC / Salamander)"
+msgstr ""
+
+msgid "QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET"
+msgstr ""
+
+msgid "TUIC v4 / v5 (QUIC Proxy)"
+msgstr ""
+
+msgid "QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation"
+msgstr ""
+
+msgid "AnyTLS / ShadowTLS v3"
+msgstr ""
+
+msgid "Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)"
+msgstr ""
+
+msgid "XHTTP / SplitHTTP / NaiveProxy"
+msgstr ""
+
+msgid "Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding"
+msgstr ""
+
+msgid "Mieru (TCP / UDP Proxy)"
+msgstr ""
+
+msgid "Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping"
+msgstr ""
+
+msgid "TCP Fully Encrypted (FET)"
+msgstr ""
+
+msgid "Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP"
+msgstr ""
+
+msgid "UDP Fully Encrypted"
+msgstr ""
+
+msgid "AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)"
+msgstr ""
+
+msgid "Trojan / TLS-in-TLS"
+msgstr ""
+
+msgid "Post-handshake TLS-in-TLS burst sequence detection"
+msgstr ""
+
+msgid "WireGuard / AmneziaWG VPN"
+msgstr ""
+
+msgid "Noise_IKpsk2 & AmneziaWG obfuscated handshake index correlation"
+msgstr ""
+
+msgid "OpenVPN (TCP & UDP)"
+msgstr ""
+
+msgid "Control Hard-Reset handshake state machine"
+msgstr ""
+
+msgid "IPsec / L2TP / PPTP"
+msgstr ""
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)"
+msgstr ""
+
+msgid "SOCKS4 / SOCKS5 Proxy"
+msgstr ""
+
+msgid "Full SOCKS4/4a/5 state machine (addr/port/user)"
+msgstr ""
+
+msgid "HTTP CONNECT Tunnel"
+msgstr ""
+
+msgid "HTTP proxy CONNECT tunnel detection"
+msgstr ""
+
+msgid "Outbound SSH Tunnel"
+msgstr ""
+
+msgid "Bidirectional RFC 4253 SSH version banner detection"
+msgstr ""
+
+msgid "Smart"
+msgstr ""
+
+msgid "Audit Only"
+msgstr ""
+
+msgid "Strict"
+msgstr ""
+
+msgid "STOPPED"
+msgstr ""
+
+msgid "RUNNING"
+msgstr ""
+
+msgid "DNS Warmup"
+msgstr ""
+
+msgid "Configuration reloaded without interrupting LAN."
+msgstr ""
+
+msgid "Hot Reload"
+msgstr ""
+
+msgid "Restart"
+msgstr ""
+
+msgid "Stop"
+msgstr ""
+
+msgid "Environment Doctor"
+msgstr ""
+
+msgid "Mode"
+msgstr ""
+
+msgid "Packets"
+msgstr ""
+
+msgid "Streams"
+msgstr ""
+
+msgid "Blocked"
+msgstr ""
+
+msgid "WAN Routed"
+msgstr ""
+
+msgid "Active PBR"
+msgstr ""
+
+msgid "DNS Cache"
+msgstr ""
+
+msgid "Dyn Blocklist"
+msgstr ""
+
+msgid "Protocol Hit Breakdown"
+msgstr ""
+
+msgid "Environment Diagnostics"
+msgstr ""
+
+msgid "Collecting live traffic telemetry..."
+msgstr ""
+
+msgid "Live Traffic & Enforcement Trend (10s buckets)"
+msgstr ""
+
+msgid "Blocked / WAN Routed"
+msgstr ""
+
+msgid "OpenGFW-for-OpenWrt"
+msgstr ""
+
+msgid "Enterprise DPI & Multi-WAN Policy-Based Routing firewall. Detected protocols can be audited, blocked, or dynamically steered to an alternate WAN interface."
+msgstr ""
+
+msgid "Core Service Settings"
+msgstr ""
+
+msgid "Enable OpenGFW"
+msgstr ""
+
+msgid "Enforcement Mode"
+msgstr ""
+
+msgid "Smart Filtering (Enforce confirmed rules)"
+msgstr ""
+
+msgid "Bypass Observation (Audit only, never block or reroute)"
+msgstr ""
+
+msgid "Strict Defense (Enable high-sensitivity heuristic rules)"
+msgstr ""
+
+msgid "Netfilter Hook Mode"
+msgstr ""
+
+msgid "PREROUTING (Recommended: Full DPI + Multi-WAN PBR)"
+msgstr ""
+
+msgid "FORWARD (Forwarding inspection only)"
+msgstr ""
+
+msgid "Firewall Backend"
+msgstr ""
+
+msgid "Auto Detect (nftables fw4 / iptables fw3)"
+msgstr ""
+
+msgid "nftables (fw4)"
+msgstr ""
+
+msgid "iptables (fw3)"
+msgstr ""
+
+msgid "Send TCP RST on Block / Reroute"
+msgstr ""
+
+msgid "Immediately resets matched TCP sessions so clients fail fast or reconnect cleanly onto the target WAN."
+msgstr ""
+
+msgid "DNS Response Snooping"
+msgstr ""
+
+msgid "Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation."
+msgstr ""
+
+msgid "Disposition"
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "Exempt / Allow (Anti-FP)"
+msgstr ""
+
+msgid "Block Connection"
+msgstr ""
+
+msgid "Route to Alternate WAN"
+msgstr ""
+
+msgid "Target WAN Profile"
+msgstr ""
+
+msgid "Enable Suspect Heuristic in Strict Mode"
+msgstr ""
+
+msgid "WAN Target"
+msgstr ""
+
+msgid "Matched Key / IP"
+msgstr ""
+
+msgid "Mark"
+msgstr ""
+
+msgid "No active dynamic policy routes."
+msgstr ""
+
+msgid "Removed dynamic route %s"
+msgstr ""
+
+msgid "Remove"
+msgstr ""
+
+msgid "Multi-WAN Policy-Based Routing"
+msgstr ""
+
+msgid "Define alternate WAN or tunnel interfaces. When a DPI rule uses action \"Route to Alternate WAN\", matched endpoints are inserted into kernel policy sets and steered cleanly out the target WAN."
+msgstr ""
+
+msgid "Global Routing Options"
+msgstr ""
+
+msgid "Enable Multi-WAN Policy Routing"
+msgstr ""
+
+msgid "Enable Loose Reverse Path Filtering (rp_filter=2)"
+msgstr ""
+
+msgid "Required by Linux for multi-WAN return packets to be accepted without asymmetric drop."
+msgstr ""
+
+msgid "Alternate WAN / Tunnel Targets"
+msgstr ""
+
+msgid "Profile Name"
+msgstr ""
+
+msgid "Linux Interface (dev)"
+msgstr ""
+
+msgid "IPv4 Gateway (Optional)"
+msgstr ""
+
+msgid "Auto-detect"
+msgstr ""
+
+msgid "Routing Table ID (1-252)"
+msgstr ""
+
+msgid "FWMark (Hex)"
+msgstr ""
+
+msgid "Dynamic Route TTL"
+msgstr ""
+
+msgid "TCP RST on Reroute"
+msgstr ""
+
+msgid "Granularity"
+msgstr ""
+
+msgid "Destination IP"
+msgstr ""
+
+msgid "Destination IP:Port"
+msgstr ""
+
+msgid "Source + Destination IP"
+msgstr ""
+
+msgid "Active Dynamic Policy Routes"
+msgstr ""
+
+msgid "Synchronized WAN gateways and routing tables."
+msgstr ""
+
+msgid "Sync WAN Gateways"
+msgstr ""
+
+msgid "Rules & Gateway Hardening"
+msgstr ""
+
+msgid "Configure DNS enforcement, per-device scheduled rules, per-domain/GeoSite rules, dry-run simulation, and custom expr-lang YAML policies."
+msgstr ""
+
+msgid "Gateway DNS & QUIC Hardening"
+msgstr ""
+
+msgid "Force LAN DNS to Router"
+msgstr ""
+
+msgid "Redirects LAN UDP/TCP port 53 to router DNS so DNS-SNI-IP consistency verification sees all resolutions."
+msgstr ""
+
+msgid "Block External DoT / DoQ (Port 853)"
+msgstr ""
+
+msgid "Prevents clients from bypassing local DNS visibility via DNS-over-TLS or DNS-over-QUIC."
+msgstr ""
+
+msgid "Force QUIC/HTTP3 Fallback to TCP (Block UDP 443)"
+msgstr ""
+
+msgid "Optional aggressive control: browsers transparently fall back to TCP 443 while neutralizing QUIC proxies."
+msgstr ""
+
+msgid "Enable Protected Upstream DNS Verification"
+msgstr ""
+
+msgid "Asynchronously cross-checks mismatched TLS/QUIC SNIs via a protected socket to eliminate CDN false positives."
+msgstr ""
+
+msgid "Verification DNS Server"
+msgstr ""
+
+msgid "UDP Port-Hopping Threshold (Distinct Ports / 60s)"
+msgstr ""
+
+msgid "Global Port / Range Whitelist"
+msgstr ""
+
+msgid "Comma-separated ports or ranges to bypass DPI (e.g. 123,500,20000-30000)."
+msgstr ""
+
+msgid "V2Ray GeoIP Database (geoip.dat)"
+msgstr ""
+
+msgid "Optional path to V2Ray geoip.dat for geoip(ip.dst, \"cn\") rules."
+msgstr ""
+
+msgid "V2Ray GeoSite Database (geosite.dat)"
+msgstr ""
+
+msgid "Optional path to V2Ray geosite.dat for geosite(tls.sni, \"google@cn\") and geosite: domain rules."
+msgstr ""
+
+msgid "Custom Game Accelerator Domains (Anti-FP)"
+msgstr ""
+
+msgid "Comma-separated extra game booster domains automatically exempted from proxy rules (in addition to built-in UU/Leigod/Qiyou/XunYou/Biubiu/GearUP/ExitLag)."
+msgstr ""
+
+msgid "Custom Game Accelerator CIDRs (Anti-FP)"
+msgstr ""
+
+msgid "Comma-separated IP/CIDR blocks for custom game accelerator relay servers."
+msgstr ""
+
+msgid "Enable Async Webhook / Syslog Alerts"
+msgstr ""
+
+msgid "Asynchronously forwards block/route alerts over a bounded non-blocking queue (never stalls packet forwarding)."
+msgstr ""
+
+msgid "Webhook URL (HTTP/HTTPS JSON)"
+msgstr ""
+
+msgid "Webhook HMAC-SHA256 Secret (Optional)"
+msgstr ""
+
+msgid "Remote Syslog SIEM Server (UDP host:514)"
+msgstr ""
+
+msgid "LAN Device / Subnet Policies"
+msgstr ""
+
+msgid "Client IP or CIDR"
+msgstr ""
+
+msgid "Transport"
+msgstr ""
+
+msgid "All"
+msgstr ""
+
+msgid "Destination Ports (Optional)"
+msgstr ""
+
+msgid "Active Time Window"
+msgstr ""
+
+msgid "Weekdays"
+msgstr ""
+
+msgid "Bypass / Whitelist"
+msgstr ""
+
+msgid "Route to WAN"
+msgstr ""
+
+msgid "Target WAN"
+msgstr ""
+
+msgid "Domain Policies (SNI / QUIC / HTTP / DNS)"
+msgstr ""
+
+msgid "Domain / Wildcard / GeoSite"
+msgstr ""
+
+msgid "DNS Sinkhole Rewrite"
+msgstr ""
+
+msgid "Sinkhole IPv4"
+msgstr ""
+
+msgid "Policy Dry-Run Simulator"
+msgstr ""
+
+msgid "Test how active rules and Pre-Route DNS-to-PBR evaluate a flow without modifying kernel sets or live traffic."
+msgstr ""
+
+msgid "Source IP (192.168.1.100)"
+msgstr ""
+
+msgid "Dest IP (198.51.100.1)"
+msgstr ""
+
+msgid "Port"
+msgstr ""
+
+msgid "Domain / SNI (e.g. api.openai.com)"
+msgstr ""
+
+msgid "No Proto Hint"
+msgstr ""
+
+msgid "Run Simulation"
+msgstr ""
+
+msgid "GeoIP / GeoSite & Intelligence Databases"
+msgstr ""
+
+msgid "Databases and rules hot-reloaded."
+msgstr ""
+
+msgid "Hot Reload Databases"
+msgstr ""
+
+msgid "Export Config Backup"
+msgstr ""
+
+msgid "codes"
+msgstr ""
+
+msgid "Not loaded"
+msgstr ""
+
+msgid "tags"
+msgstr ""
+
+msgid "Offline Lists"
+msgstr ""
+
+msgid "Game Accelerators"
+msgstr ""
+
+msgid "built-in"
+msgstr ""
+
+msgid "custom"
+msgstr ""
+
+msgid "Custom YAML Rules"
+msgstr ""
+
+msgid "Validated, saved, and hot-reloaded custom YAML rules."
+msgstr ""
+
+msgid "Validate, Save & Hot Reload"
+msgstr ""
+
+msgid "Rolled back to last known-good custom rules and reloaded."
+msgstr ""
+
+msgid "Rollback Last Good Rules"
+msgstr ""
