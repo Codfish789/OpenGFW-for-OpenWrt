@@ -337,20 +337,33 @@ func (s *ipsecUDPStream) Close(_ bool) *protocol.PropUpdate { return nil }
 
 type pptpTCPStream struct {
 	ctx pkganalyzer.Context
+	buf []byte
 }
 
 func (s *pptpTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
-	if skip != 0 || dir != pkganalyzer.DirClientToServer {
-		return nil, skip != 0
+	if skip != 0 {
+		return nil, true
+	}
+	if dir != pkganalyzer.DirClientToServer || len(data) == 0 {
+		return nil, false
+	}
+	s.buf = append(s.buf, data...)
+	if len(s.buf) < 12 {
+		return nil, false
 	}
 	// PPTP Control Connection (RFC 2637): Magic Cookie 0x1A2B3C4D at bytes 4..8.
-	if len(data) >= 12 && binary.BigEndian.Uint32(data[4:8]) == 0x1a2b3c4d {
+	if binary.BigEndian.Uint32(s.buf[4:8]) == 0x1a2b3c4d {
+		s.buf = nil
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"detected": true, "subtype": "pptp"},
 		}, true
 	}
+	s.buf = nil
 	return nil, true
 }
 
-func (s *pptpTCPStream) Close(_ bool) *protocol.PropUpdate { return nil }
+func (s *pptpTCPStream) Close(_ bool) *protocol.PropUpdate {
+	s.buf = nil
+	return nil
+}

@@ -108,10 +108,15 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	score := 0
 	reason := "normal"
 	if ms.IsFullyEncrypted && ms.ShannonEntropy >= 5.0 {
-		score = 80
-		reason = "mieru_bidir_encrypted_tcp"
-		if s.ctx.Intel != nil && !s.ctx.Intel.HasAnyDNSRecord(s.ctx.Flow.DstIP) {
-			score = 90
+		if s.ctx.Intel != nil && s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()) {
+			score = 50
+			reason = "p2p_pcdn_fanout"
+		} else {
+			score = 80
+			reason = "mieru_bidir_encrypted_tcp"
+			if s.ctx.Intel != nil && !s.ctx.Intel.HasAnyDNSRecord(s.ctx.Flow.DstIP) {
+				score = 90
+			}
 		}
 	}
 	return &protocol.PropUpdate{
@@ -163,13 +168,6 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 		return nil, true
 	}
 
-	if !s.hopRecorded && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil {
-		s.hopRecorded = true
-		s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
-			s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
-		)
-	}
-
 	s.pkts++
 	if len(payload) >= 600 {
 		s.largePkts++
@@ -177,11 +175,19 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	m := fet.AnalyzeUDP(payload)
 	if m.IsFullyEncrypted {
 		s.highEntHits++
+		// Only record UDP port-hopping for large high-entropy tunnel packets (>=600B),
+		// never for small encrypted gaming ticks or BitTorrent/P2P DHT probes.
+		if !s.hopRecorded && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil && len(payload) >= 600 {
+			s.hopRecorded = true
+			s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
+				s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
+			)
+		}
 	} else if m.KnownProtocol {
 		return nil, true
 	}
 
-	if (s.portHopping && s.highEntHits >= 1) || (s.highEntHits >= 3 && s.largePkts >= 2) {
+	if (s.portHopping && s.highEntHits >= 2 && s.largePkts >= 1) || (s.highEntHits >= 3 && s.largePkts >= 2) {
 		score := 0
 		reason := "normal"
 		if s.portHopping {

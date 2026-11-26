@@ -28,14 +28,16 @@ import (
 
 // Controller exposes runtime lifecycle operations invoked by the local API.
 type Controller struct {
-	Version    string
-	Backend    string
-	Policy     func() pkgpolicy.Engine
-	Audit      pkgaudit.Recorder
-	Intel      pkgintel.Hub
-	Router     pkgrouting.PolicyRouter
-	Notifier   *notify.Dispatcher
-	ReloadFunc func() error
+	Version     string
+	Backend     string
+	Policy      func() pkgpolicy.Engine
+	Audit       pkgaudit.Recorder
+	Intel       pkgintel.Hub
+	Router      pkgrouting.PolicyRouter
+	Notifier    *notify.Dispatcher
+	ReloadFunc  func() error
+	OnBlockIP   func(net.IP, time.Duration)
+	OnUnblockIP func(net.IP) bool
 }
 
 // Server serves a lightweight JSON control API over Unix domain socket and/or loopback TCP
@@ -489,6 +491,9 @@ func (s *Server) handleBlocklistAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if s.ctrl.OnBlockIP != nil {
+		s.ctrl.OnBlockIP(ip, ttl)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "blocked", "ip": ip.String()})
 }
 
@@ -514,6 +519,9 @@ func (s *Server) handleBlocklistRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	removed := s.ctrl.Intel.UnblockIP(ip)
+	if s.ctrl.OnUnblockIP != nil && s.ctrl.OnUnblockIP(ip) {
+		removed = true
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "unblocked", "removed": removed})
 }
 

@@ -50,6 +50,14 @@ type AFPacketIO struct {
 	wg             sync.WaitGroup
 	rulesInstalled bool
 	blockedCache   map[string]time.Time
+	onBlock        func(net.IP, time.Duration)
+}
+
+// SetBlockNotifier registers a callback invoked whenever DPI auto-blocks an IP in nftables.
+func (a *AFPacketIO) SetBlockNotifier(fn func(net.IP, time.Duration)) {
+	a.mu.Lock()
+	a.onBlock = fn
+	a.mu.Unlock()
 }
 
 // NewAFPacketIO creates a zero-kmod AF_PACKET capture backend bound to LAN bridge(s).
@@ -291,22 +299,62 @@ func (a *AFPacketIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecisio
 	if IsPrivateOrSpecialIP(target) {
 		return nil
 	}
-	a.enforceNFTBlock(target)
+	a.enforceNFTBlock(target, 10*time.Minute, true, false)
 	return nil
 }
 
-func (a *AFPacketIO) enforceNFTBlock(ip net.IP) {
+// BlockIPNow immediately enforces a manual blocklist entry in the nftables set.
+func (a *AFPacketIO) BlockIPNow(ip net.IP, ttl time.Duration) {
+	if ip == nil || IsPrivateOrSpecialIP(ip) || !a.useNFT {
+		return
+	}
+	a.enforceNFTBlock(ip, ttl, false, true)
+}
+
+// UnblockIPNow immediately removes an IP from the nftables set and local dedupe cache.
+func (a *AFPacketIO) UnblockIPNow(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	key := ip.String()
+	a.mu.Lock()
+	_, wasCached := a.blockedCache[key]
+	delete(a.blockedCache, key)
+	installed := a.rulesInstalled
+	a.mu.Unlock()
+
+	if !installed || !a.useNFT {
+		return wasCached
+	}
+	setName := "blocked_v6"
+	if ip.To4() != nil {
+		setName = "blocked_v4"
+	}
+	elem := fmt.Sprintf("{ %s }", key)
+	err := exec.Command("nft", "delete", "element", "inet", nftBlockTableName, setName, elem).Run()
+	return wasCached || err == nil
+}
+
+func (a *AFPacketIO) enforceNFTBlock(ip net.IP, ttl time.Duration, notify bool, force bool) {
 	key := ip.String()
 	now := time.Now()
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if ttl > 24*time.Hour {
+		ttl = 24 * time.Hour
+	}
 
 	a.mu.Lock()
 	if !a.rulesInstalled {
 		a.mu.Unlock()
 		return
 	}
-	if exp, ok := a.blockedCache[key]; ok && now.Before(exp) {
-		a.mu.Unlock()
-		return
+	if !force {
+		if exp, ok := a.blockedCache[key]; ok && now.Before(exp) {
+			a.mu.Unlock()
+			return
+		}
 	}
 	if len(a.blockedCache) >= 4096 {
 		for k, exp := range a.blockedCache {
@@ -318,16 +366,25 @@ func (a *AFPacketIO) enforceNFTBlock(ip net.IP) {
 			a.blockedCache = make(map[string]time.Time, 256)
 		}
 	}
-	a.blockedCache[key] = now.Add(5 * time.Minute)
+	a.blockedCache[key] = now.Add(ttl / 2)
+	cb := a.onBlock
 	a.mu.Unlock()
 
 	setName := "blocked_v6"
 	if ip.To4() != nil {
 		setName = "blocked_v4"
 	}
-	elem := fmt.Sprintf("{ %s timeout 10m }", key)
+	secs := int(ttl.Seconds())
+	if secs < 10 {
+		secs = 10
+	}
+	elem := fmt.Sprintf("{ %s timeout %ds }", key, secs)
 	if out, err := exec.Command("nft", "add", "element", "inet", nftBlockTableName, setName, elem).CombinedOutput(); err != nil {
 		a.logger.Debug("nft dynamic block insert skipped", slog.String("ip", key), slog.String("out", strings.TrimSpace(string(out))), slog.Any("err", err))
+		return
+	}
+	if notify && cb != nil {
+		cb(ip, ttl)
 	}
 }
 

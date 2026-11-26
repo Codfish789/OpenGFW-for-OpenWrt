@@ -556,17 +556,66 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 		t.Fatalf("AnyTLS FALSE POSITIVE on Cloudflare CDN: %+v", aUpdCF)
 	}
 
-	// 6. XHTTP (x_padding + UUID grpc) & NaiveProxy (CONNECT + Padding) detection.
+	// 6. XHTTP (query x_padding, Xray 26 Referer x_padding + response X-Padding) & NaiveProxy (CONNECT + Padding) detection.
 	xh := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
 	xhUpd, _ := xh.Feed(pkganalyzer.DirClientToServer, true, false, 0,
 		[]byte("POST /xhttp/550e8400-e29b-41d4-a716-446655440000?x_padding=XXXX HTTP/1.1\r\nHost: node.example.com\r\nContent-Type: application/octet-stream\r\n\r\n"))
 	if xhUpd == nil || !xhUpd.Props.Bool("is_xhttp") {
 		t.Fatalf("XHTTP transport not detected: %+v", xhUpd)
 	}
+	// Xray 26.2.6 real XHTTP wire format: Referer queryInHeader + server X-Padding response header.
+	xh26 := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	xh26Req, _ := xh26.Feed(pkganalyzer.DirClientToServer, true, false, 0,
+		[]byte("GET /xhttp-lab/ac06c75f-8aaa-4b3c-80b9-e086efcda893 HTTP/1.1\r\nHost: node.example.com\r\nReferer: http://node.example.com/xhttp-lab/ac06c75f-8aaa-4b3c-80b9-e086efcda893?x_padding=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\n\r\n"))
+	if xh26Req == nil || !xh26Req.Props.Bool("is_xhttp") {
+		t.Fatalf("Xray 26 XHTTP Referer x_padding not detected: %+v", xh26Req)
+	}
+	xh26RespOnly := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
+	_, _ = xh26RespOnly.Feed(pkganalyzer.DirClientToServer, true, false, 0,
+		[]byte("GET /stream/ac06c75f-8aaa-4b3c-80b9-e086efcda893 HTTP/1.1\r\nHost: node.example.com\r\n\r\n"))
+	xh26Resp, _ := xh26RespOnly.Feed(pkganalyzer.DirServerToClient, false, false, 0,
+		[]byte("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nX-Padding: XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\n\r\n"))
+	if xh26Resp == nil || !xh26Resp.Props.Bool("is_xhttp") {
+		t.Fatalf("Xray 26 XHTTP response X-Padding not detected: %+v", xh26Resp)
+	}
 	np := (&classic.HTTPAnalyzer{}).NewTCPStream(pkganalyzer.Context{})
 	npUpd, _ := np.Feed(pkganalyzer.DirClientToServer, true, false, 0,
 		[]byte("CONNECT target.example.com:443 HTTP/1.1\r\nHost: target.example.com:443\r\nPadding: ~~~~123456\r\n\r\n"))
 	if npUpd == nil || !npUpd.Props.Bool("is_naive_proxy") {
 		t.Fatalf("NaiveProxy CONNECT padding not detected: %+v", npUpd)
+	}
+
+	// 7. Segmented Trojan TLS-in-TLS (MTU-split S1 & two-record S2 like real Xray 26.2.6).
+	trSeg := (&trojan.Analyzer{}).NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 443}, Intel: hub})
+	trSeg.Feed(pkganalyzer.DirClientToServer, true, false, 0, nil) // TCP SYN
+	trSeg.Feed(pkganalyzer.DirClientToServer, false, false, 0, buildTLS13ClientHello("trojan.vps.example", []string{"h2"}, true))
+	trSeg.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(120))
+	trSeg.Feed(pkganalyzer.DirClientToServer, false, false, 0, append([]byte{20, 3, 3, 0, 1, 1}, makeTLSAppData(53)...))
+	trSeg.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(602))
+	s1Full := makeTLSAppData(2800)
+	trSeg.Feed(pkganalyzer.DirServerToClient, false, false, 0, s1Full[:1448]) // Split across 2 MTU segments!
+	trSeg.Feed(pkganalyzer.DirServerToClient, false, false, 0, s1Full[1448:])
+	trSeg.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(81))
+	trSeg.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(123))
+	uFirst, doneFirst := trSeg.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(89))
+	if doneFirst || uFirst != nil {
+		t.Fatalf("Trojan should wait for remaining Turn-3 S2 records when first S2 record is 89B, got done=%v upd=%+v", doneFirst, uFirst)
+	}
+	uSecond, doneSecond := trSeg.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(41))
+	if !doneSecond || uSecond == nil || !uSecond.Props.Bool("detected") {
+		t.Fatalf("Segmented Trojan TLS-in-TLS not detected on second S2 record: done=%v upd=%+v", doneSecond, uSecond)
+	}
+
+	// 8. PPTP Control Connection after empty TCP SYN packet.
+	pptpSt := (&vpn.IPsecAnalyzer{}).NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 1723}})
+	if _, d := pptpSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, nil); d {
+		t.Fatalf("PPTP analyzer terminated prematurely on empty TCP SYN")
+	}
+	pptpPkt := make([]byte, 24)
+	binary.BigEndian.PutUint16(pptpPkt[0:2], 24)
+	binary.BigEndian.PutUint32(pptpPkt[4:8], 0x1a2b3c4d)
+	pptpUpd, donePPTP := pptpSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, pptpPkt)
+	if !donePPTP || pptpUpd == nil || !pptpUpd.Props.Bool("detected") || pptpUpd.Props.String("subtype") != "pptp" {
+		t.Fatalf("PPTP not detected after SYN: done=%v upd=%+v", donePPTP, pptpUpd)
 	}
 }

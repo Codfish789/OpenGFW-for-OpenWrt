@@ -266,6 +266,21 @@ func cmdRun(args []string) error {
 		return nil
 	}
 
+	type dynamicBlockSyncer interface {
+		BlockIPNow(net.IP, time.Duration)
+		UnblockIPNow(net.IP) bool
+		SetBlockNotifier(func(net.IP, time.Duration))
+	}
+	var onBlockIP func(net.IP, time.Duration)
+	var onUnblockIP func(net.IP) bool
+	if bs, ok := pktIO.(dynamicBlockSyncer); ok {
+		bs.SetBlockNotifier(func(ip net.IP, ttl time.Duration) {
+			_ = hub.BlockIP(ip, "dpi_auto_block", ttl)
+		})
+		onBlockIP = bs.BlockIPNow
+		onUnblockIP = bs.UnblockIPNow
+	}
+
 	apiSrv := api.NewServer(cfg.API, api.Controller{
 		Version: Version,
 		Backend: pktIO.BackendName(),
@@ -274,11 +289,13 @@ func cmdRun(args []string) error {
 			defer polMu.RUnlock()
 			return curPolicy
 		},
-		Audit:      auditRec,
-		Intel:      hub,
-		Router:     pbr,
-		Notifier:   notifier,
-		ReloadFunc: reloadFn,
+		Audit:       auditRec,
+		Intel:       hub,
+		Router:      pbr,
+		Notifier:    notifier,
+		ReloadFunc:  reloadFn,
+		OnBlockIP:   onBlockIP,
+		OnUnblockIP: onUnblockIP,
 	}, logger)
 	if err := apiSrv.Start(); err != nil {
 		return fmt.Errorf("start control API: %w", err)

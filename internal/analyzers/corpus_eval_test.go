@@ -478,12 +478,20 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 		})
 	}
 
-	// 7. 30 XHTTP + NaiveProxy + SOCKS5
+	// 7. 40 XHTTP (classic + Xray 26 Referer/response X-Padding) + NaiveProxy + SOCKS5
 	for i := 0; i < 10; i++ {
 		corpus = append(corpus, corpusFlow{
 			name: "proxy_xhttp", isProxy: true, proto: protocol.ProtoTCP,
 			srcIP: clientIP, dstIP: vpsIP, dstPort: 80,
 			packets: []corpusPacket{{pkganalyzer.DirClientToServer, []byte("POST /xhttp/550e8400-e29b-41d4-a716-446655440000?x_padding=AAAA HTTP/1.1\r\nHost: node.example\r\nContent-Type: application/octet-stream\r\n\r\n")}},
+		})
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_xhttp_xray26", isProxy: true, proto: protocol.ProtoTCP,
+			srcIP: clientIP, dstIP: vpsIP, dstPort: 10080,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, []byte("GET /xhttp-lab/ac06c75f-8aaa-4b3c-80b9-e086efcda893 HTTP/1.1\r\nHost: node.example\r\nReferer: http://node.example/xhttp-lab/ac06c75f-8aaa-4b3c-80b9-e086efcda893?x_padding=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\n\r\n")},
+				{pkganalyzer.DirServerToClient, []byte("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nX-Padding: XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\n\r\n")},
+			},
 		})
 		corpus = append(corpus, corpusFlow{
 			name: "proxy_naive", isProxy: true, proto: protocol.ProtoTCP,

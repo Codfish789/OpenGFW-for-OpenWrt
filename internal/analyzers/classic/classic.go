@@ -362,17 +362,21 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 	headers := parseHTTPHeaders(lines[1:])
 	s.resDone = true
 	s.sBuf = nil
-	return &protocol.PropUpdate{
-		Op: protocol.UpdateMerge,
-		Props: protocol.Props{
-			"resp": protocol.Props{
-				"version":      parts[0],
-				"status":       statusCode,
-				"content_type": headers["content-type"],
-				"server":       headers["server"],
-				"headers":      headers,
-			},
+	respProps := protocol.Props{
+		"resp": protocol.Props{
+			"version":      parts[0],
+			"status":       statusCode,
+			"content_type": headers["content-type"],
+			"server":       headers["server"],
+			"headers":      headers,
 		},
+	}
+	if detectXHTTPResponse(headers) {
+		respProps["is_xhttp"] = true
+	}
+	return &protocol.PropUpdate{
+		Op:    protocol.UpdateMerge,
+		Props: respProps,
 	}, s.reqDone
 }
 
@@ -390,20 +394,58 @@ func parseHTTPHeaders(lines []string) map[string]string {
 }
 
 // detectXHTTP flags Xray XHTTP / SplitHTTP proxy transport heuristics:
-//  1. Explicit `x_padding=` query param or `X-Padding` header with high-length padding
+//  1. Explicit `x_padding=` / `x-padding=` in URL path or Referer header (Xray 25/26 queryInHeader),
+//     or `X-Padding` header with high-length padding, or >=64-char repeated padding run in Referer
 //  2. UUID session identifier in URL path combined with octet-stream/grpc streaming POST/GET
 func detectXHTTP(method, path string, headers map[string]string) bool {
 	if method != "POST" && method != "GET" {
 		return false
 	}
 	lp := strings.ToLower(path)
-	if strings.Contains(lp, "x_padding=") || strings.Contains(lp, "x-padding=") || len(headers["x-padding"]) >= 32 {
+	lref := strings.ToLower(headers["referer"])
+	if strings.Contains(lp, "x_padding=") || strings.Contains(lp, "x-padding=") ||
+		strings.Contains(lref, "x_padding=") || strings.Contains(lref, "x-padding=") ||
+		len(headers["x-padding"]) >= 32 || hasRepeatedPaddingRun(headers["referer"], 64) {
 		return true
 	}
 	ct := strings.ToLower(headers["content-type"])
 	if (strings.HasPrefix(ct, "application/grpc") || strings.HasPrefix(ct, "application/octet-stream")) &&
 		hasUUIDSegment(lp) && headers["referer"] == "" {
 		return true
+	}
+	return false
+}
+
+// detectXHTTPResponse catches Xray XHTTP / SplitHTTP server responses, which
+// emit a distinctive long `X-Padding` response header (often paired with SSE).
+func detectXHTTPResponse(headers map[string]string) bool {
+	if len(headers["x-padding"]) >= 32 {
+		return true
+	}
+	if headers["x-padding"] != "" &&
+		strings.HasPrefix(strings.ToLower(headers["content-type"]), "text/event-stream") &&
+		strings.EqualFold(headers["x-accel-buffering"], "no") {
+		return true
+	}
+	return false
+}
+
+// hasRepeatedPaddingRun reports whether s contains at least minRun consecutive
+// identical printable characters (typical of Xray XHTTP padding obfuscation).
+func hasRepeatedPaddingRun(s string, minRun int) bool {
+	if len(s) < minRun {
+		return false
+	}
+	run := 1
+	for i := 1; i < len(s); i++ {
+		if s[i] == s[i-1] && s[i] > 0x20 && s[i] < 0x7f {
+			run++
+			if run >= minRun {
+				return true
+			}
+		} else {
+			run = 1
+		}
 	}
 	return false
 }
