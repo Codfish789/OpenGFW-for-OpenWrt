@@ -167,8 +167,11 @@ type Hub struct {
 	geoLookupCache  map[string]pkgintel.IPGeoInfo
 	accel           *gameAccelClassifier
 
-	blockMu sync.RWMutex
-	blocked map[string]pkgintel.BlockedEntry
+	blockMu       sync.RWMutex
+	blocked       map[string]pkgintel.BlockedEntry
+	autoListMu    sync.RWMutex
+	autoWhitelist map[string]pkgintel.AutoListEntry
+	autoBlacklist map[string]pkgintel.AutoListEntry
 }
 
 type lookupEntry struct {
@@ -252,6 +255,8 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		blacklist:     newEmptyAccessList(),
 		accel:         newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
 		blocked:       make(map[string]pkgintel.BlockedEntry),
+		autoWhitelist: make(map[string]pkgintel.AutoListEntry),
+		autoBlacklist: make(map[string]pkgintel.AutoListEntry),
 	}
 	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)
 	_ = h.ReloadAccessLists(cfg.WhitelistEntries, cfg.BlacklistEntries, cfg.WhitelistFile, cfg.BlacklistFile)
@@ -414,6 +419,11 @@ func (h *Hub) GeoStats() pkgintel.GeoStats {
 		st.BlacklistIPs = h.blacklist.ipCount
 		st.BlacklistDomains = h.blacklist.domainCount
 	}
+	autoWL, autoBL := h.countActiveAutoLists()
+	st.AutoWhitelistIPs = autoWL
+	st.AutoBlacklistIPs = autoBL
+	st.WhitelistIPs += autoWL
+	st.BlacklistIPs += autoBL
 	return st
 }
 

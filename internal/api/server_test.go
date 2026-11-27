@@ -5,9 +5,11 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/audit"
@@ -211,5 +213,22 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"circumvention"`)) {
 		t.Fatalf("expected 200 classifier rules, got code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 12. Layer-3 runtime Auto-List inspect & remove endpoints.
+	hub.AddAutoAccessIP("blacklist", "dst", net.ParseIP("198.51.100.88"), "L3:category-circumvention", time.Hour)
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/autolist?kind=all", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"198.51.100.88"`)) {
+		t.Fatalf("expected 198.51.100.88 in /api/v1/autolist, got code=%d body=%s", w.Code, w.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/autolist/remove", bytes.NewBufferString(`{"kind":"blacklist","scope":"dst","ip":"198.51.100.88"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"removed":true`)) {
+		t.Fatalf("expected removed:true on /api/v1/autolist/remove, got code=%d body=%s", w.Code, w.Body.String())
 	}
 }

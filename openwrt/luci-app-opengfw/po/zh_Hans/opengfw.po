@@ -1082,3 +1082,63 @@ msgstr "第一层：协议特征检测与直通覆写"
 
 msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
 msgstr "第一层对 TCP/UDP 流量执行 16 项代理、VPN 与游戏加速器协议特征识别，并将检测结果送入第二层分类器。常规三层架构建议保持「交由第二层分类器处理（推荐）」；如需针对单一协议跳过第二层直接处置，可单独设置直通覆写动作。"
+
+msgid "Auto Add to List"
+msgstr "自动加入黑白名单"
+
+msgid "Do Not Add"
+msgstr "不添加"
+
+msgid "Add Dest IP to Blacklist"
+msgstr "将目标 IP 加入黑名单"
+
+msgid "Add Source IP to Blacklist"
+msgstr "将源设备 IP 加入黑名单"
+
+msgid "Add Dest IP to Whitelist"
+msgstr "将目标 IP 加入白名单"
+
+msgid "Add Source IP to Whitelist"
+msgstr "将源设备 IP 加入白名单"
+
+msgid "Auto List Expiry"
+msgstr "自动名单有效期"
+
+msgid "1 Hour"
+msgstr "1 小时"
+
+msgid "6 Hours"
+msgstr "6 小时"
+
+msgid "24 Hours (Default)"
+msgstr "24 小时（默认）"
+
+msgid "7 Days (168h)"
+msgstr "7 天（168 小时）"
+
+msgid "Until Restart"
+msgstr "直到重启"
+
+msgid "Layer 3 Auto-Added Whitelist & Blacklist (Runtime)"
+msgstr "第三层自动加入的黑白名单（运行时）"
+
+msgid "IPs automatically added by Layer-3 policies take immediate effect in Layer 0 with zero flash wear. Promote any entry to save permanently."
+msgstr "由第三层规则自动加入的 IP 会立即在第 0 层生效（纯内存、零闪存磨损），点击「转为永久名单」可写入配置持久化保存。"
+
+msgid "List"
+msgstr "名单类型"
+
+msgid "Scope"
+msgstr "匹配方向"
+
+msgid "No active Layer-3 auto-added IPs."
+msgstr "暂无第三层自动加入的黑白名单条目。"
+
+msgid "Promote to Permanent"
+msgstr "转为永久名单"
+
+msgid "Removed %s from runtime auto-list."
+msgstr "已从运行时自动名单中移除 %s。"
+
+msgid "Source IP"
+msgstr "源设备 IP"

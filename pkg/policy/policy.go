@@ -4,6 +4,7 @@ package policy
 
 import (
 	"net"
+	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
@@ -16,6 +17,8 @@ type LogMatch struct {
 	DetectedProtocol string
 	Category         string
 	Detail           string
+	AutoList         string
+	AutoListTTL      time.Duration
 }
 
 // Decision is the result of evaluating a stream against the active policy ruleset.
@@ -25,6 +28,8 @@ type Decision struct {
 	DetectedProtocol string
 	Category         string
 	RouteTarget      string
+	AutoList         string
+	AutoListTTL      time.Duration
 	Detail           string
 	Log              bool
 	Modifier         modifier.UDPModifier

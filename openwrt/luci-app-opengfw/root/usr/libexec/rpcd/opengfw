@@ -29,6 +29,8 @@ case "$1" in
   "routes": {},
   "targets": {},
   "blocklist": {},
+  "autolist": { "kind": "all" },
+  "autolist_del": { "kind": "blacklist", "scope": "dst", "ip": "" },
   "clients": {},
   "doctor": {},
   "timeseries": { "limit": 30 },
@@ -96,6 +98,31 @@ EOF
 					"$PROG" ctl -s "$SOCK" blocklist 2>/dev/null || echo '{"entries":[]}'
 				else
 					echo '{"entries":[]}'
+				fi
+				;;
+			autolist)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "all"
+				case "$kind" in all|whitelist|blacklist) ;; *) kind="all" ;; esac
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" autolist "$kind" 2>/dev/null || echo '{"entries":[]}'
+				else
+					echo '{"entries":[]}'
+				fi
+				;;
+			autolist_del)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "blacklist"
+				json_get_var scope scope "dst"
+				json_get_var ip ip ""
+				case "$kind" in whitelist|blacklist) ;; *) kind="blacklist" ;; esac
+				case "$scope" in src|dst) ;; *) scope="dst" ;; esac
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" autolist-del "$kind" "$scope" "$ip" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
 				fi
 				;;
 			clients)

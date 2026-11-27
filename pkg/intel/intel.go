@@ -25,6 +25,17 @@ type BlockedEntry struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// AutoListEntry represents a runtime whitelist or blacklist IP entry automatically
+// populated by a Layer-3 policy rule.
+type AutoListEntry struct {
+	Kind      string    `json:"kind"`  // "whitelist" | "blacklist"
+	Scope     string    `json:"scope"` // "src" | "dst"
+	IP        string    `json:"ip"`
+	Reason    string    `json:"reason,omitempty"`
+	AddedAt   time.Time `json:"added_at"`
+	ExpiresAt time.Time `json:"expires_at"` // zero time = until daemon restart
+}
+
 // IPGeoInfo summarizes geographic region and service category classification for an IP.
 type IPGeoInfo struct {
 	IP          string   `json:"ip"`
@@ -62,6 +73,8 @@ type GeoStats struct {
 	WhitelistDomains   int    `json:"whitelist_domains"`
 	BlacklistIPs       int    `json:"blacklist_ips"`
 	BlacklistDomains   int    `json:"blacklist_domains"`
+	AutoWhitelistIPs   int    `json:"auto_whitelist_ips"`
+	AutoBlacklistIPs   int    `json:"auto_blacklist_ips"`
 }
 
 // Hub provides thread-safe cross-layer network intelligence shared across
@@ -182,4 +195,15 @@ type Hub interface {
 
 	// IsBlacklistedDomain reports whether domain matches the global persistent blacklist.
 	IsBlacklistedDomain(domain string) bool
+
+	// AddAutoAccessIP inserts a runtime IP entry into Layer-0 whitelist or blacklist
+	// triggered by a Layer-3 rule (kind: "whitelist"|"blacklist", scope: "src"|"dst").
+	// Returns true when newly added or refreshed; false if skipped by safety guards.
+	AddAutoAccessIP(kind, scope string, ip net.IP, reason string, ttl time.Duration) bool
+
+	// RemoveAutoAccessIP deletes a runtime Layer-3 auto-added whitelist or blacklist IP.
+	RemoveAutoAccessIP(kind, scope string, ip net.IP) bool
+
+	// ListAutoAccessIPs returns active runtime auto-added entries filtered by kind ("whitelist"|"blacklist"|"").
+	ListAutoAccessIPs(kind string) []AutoListEntry
 }

@@ -31,6 +31,8 @@ type RuleSpec struct {
 	ProtocolTag string        `yaml:"protocol,omitempty" json:"protocol,omitempty"`
 	Action      string        `yaml:"action" json:"action"`
 	RouteTarget string        `yaml:"route_target,omitempty" json:"route_target,omitempty"`
+	AutoList    string        `yaml:"auto_list,omitempty" json:"auto_list,omitempty"`
+	AutoListTTL string        `yaml:"auto_list_ttl,omitempty" json:"auto_list_ttl,omitempty"`
 	StrictOnly  bool          `yaml:"strict_only,omitempty" json:"strict_only,omitempty"`
 	Log         bool          `yaml:"log" json:"log"`
 	Modifier    *ModifierSpec `yaml:"modifier,omitempty" json:"modifier,omitempty"`
@@ -62,6 +64,8 @@ type compiledRule struct {
 	action           protocol.Action
 	hasAction        bool
 	routeTarget      string
+	autoList         string
+	autoListTTL      time.Duration
 	strictOnly       bool
 	log              bool
 	preRouteEligible bool
@@ -269,6 +273,26 @@ func Compile(
 			strictOnly:  sp.StrictOnly,
 			log:         sp.Log,
 		}
+		if al := strings.ToLower(strings.TrimSpace(sp.AutoList)); al != "" && al != "none" {
+			switch al {
+			case "whitelist_src", "whitelist_dst", "blacklist_src", "blacklist_dst":
+				cr.autoList = al
+			default:
+				return nil, fmt.Errorf("rule %q: invalid auto_list %q (expected none|whitelist_src|whitelist_dst|blacklist_src|blacklist_dst)", sp.Name, sp.AutoList)
+			}
+			ttlStr := strings.TrimSpace(sp.AutoListTTL)
+			if ttlStr == "" {
+				cr.autoListTTL = 24 * time.Hour
+			} else if ttlStr == "0" || ttlStr == "0s" {
+				cr.autoListTTL = 0
+			} else {
+				d, err := time.ParseDuration(ttlStr)
+				if err != nil || d < 0 {
+					return nil, fmt.Errorf("rule %q: invalid auto_list_ttl %q", sp.Name, sp.AutoListTTL)
+				}
+				cr.autoListTTL = d
+			}
+		}
 
 		if sp.Action != "" {
 			act, err := protocol.ParseAction(sp.Action)
@@ -457,18 +481,22 @@ func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) 
 				DetectedProtocol: detProto,
 				Category:         clsCat,
 				RouteTarget:      r.routeTarget,
+				AutoList:         r.autoList,
+				AutoListTTL:      r.autoListTTL,
 				Detail:           summarizeDetail(detProto, bag),
 				Log:              r.log,
 				Modifier:         r.modifier,
 				LogMatches:       logMatches,
 			}
 		}
-		if r.log {
+		if r.log || r.autoList != "" {
 			logMatches = append(logMatches, pkgpolicy.LogMatch{
 				RuleName:         r.name,
 				DetectedProtocol: detProto,
 				Category:         clsCat,
 				Detail:           summarizeDetail(detProto, bag),
+				AutoList:         r.autoList,
+				AutoListTTL:      r.autoListTTL,
 			})
 		}
 	}

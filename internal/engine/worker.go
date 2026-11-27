@@ -36,6 +36,7 @@ type workerOptions struct {
 	router     pkgrouting.PolicyRouter
 	audit      pkgaudit.Recorder
 	notifier   EventSink
+	onBlockIP  func(net.IP, time.Duration)
 	logger     *slog.Logger
 	nextStream func() int64
 }
@@ -52,9 +53,10 @@ type worker struct {
 	policy     atomic.Pointer[policyHolder]
 	classifier atomic.Pointer[classifier.Engine]
 	intel      pkgintel.Hub
-	router   pkgrouting.PolicyRouter
-	audit    pkgaudit.Recorder
-	notifier EventSink
+	router     pkgrouting.PolicyRouter
+	audit      pkgaudit.Recorder
+	notifier   EventSink
+	onBlockIP  func(net.IP, time.Duration)
 
 	tcpFactory   *tcpStreamFactory
 	tcpAssembler *reassembly.Assembler
@@ -81,14 +83,15 @@ func newWorker(opts workerOptions) *worker {
 	}
 
 	w := &worker{
-		id:       opts.id,
-		ch:       make(chan *workerPacket, qSize),
-		logger:   opts.logger,
-		intel:    opts.intel,
-		router:   opts.router,
-		audit:    opts.audit,
-		notifier: opts.notifier,
-		serBuf:   gopacket.NewSerializeBuffer(),
+		id:        opts.id,
+		ch:        make(chan *workerPacket, qSize),
+		logger:    opts.logger,
+		intel:     opts.intel,
+		router:    opts.router,
+		audit:     opts.audit,
+		notifier:  opts.notifier,
+		onBlockIP: opts.onBlockIP,
+		serBuf:    gopacket.NewSerializeBuffer(),
 	}
 	w.policy.Store(&policyHolder{engine: opts.policy})
 	if opts.classifier != nil {
@@ -332,16 +335,68 @@ func (w *worker) preRouteFromDNS(meta protocol.FlowMeta, bag protocol.PropertyBa
 	}
 }
 
+func (w *worker) applyAutoList(meta protocol.FlowMeta, autoList string, ttl time.Duration, ruleName string, enforced bool) string {
+	if autoList == "" || autoList == "none" || w.intel == nil {
+		return ""
+	}
+	if !enforced {
+		return "auto_list_preview=" + autoList
+	}
+	var kind, scope string
+	var targetIP net.IP
+	switch autoList {
+	case "whitelist_src":
+		kind, scope, targetIP = "whitelist", "src", meta.SrcIP
+	case "whitelist_dst":
+		kind, scope, targetIP = "whitelist", "dst", meta.DstIP
+	case "blacklist_src":
+		kind, scope, targetIP = "blacklist", "src", meta.SrcIP
+	case "blacklist_dst":
+		kind, scope, targetIP = "blacklist", "dst", meta.DstIP
+	default:
+		return ""
+	}
+	if targetIP == nil {
+		return ""
+	}
+	if !w.intel.AddAutoAccessIP(kind, scope, targetIP, "L3:"+ruleName, ttl) {
+		return ""
+	}
+	if kind == "blacklist" && scope == "dst" && w.onBlockIP != nil {
+		kernTTL := ttl
+		if kernTTL <= 0 {
+			kernTTL = 24 * time.Hour
+		}
+		w.onBlockIP(targetIP, kernTTL)
+	}
+	return "auto_list=" + autoList
+}
+
+func appendDetailTag(base, tag string) string {
+	if tag == "" {
+		return base
+	}
+	if base == "" {
+		return tag
+	}
+	return base + " " + tag
+}
+
 func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.LogMatch, logged map[string]struct{}, mode protocol.Mode) {
-	if w.audit == nil || len(matches) == 0 {
+	if len(matches) == 0 {
 		return
 	}
+	enforced := mode != protocol.ModeAudit
 	for _, m := range matches {
 		if logged != nil {
 			if _, seen := logged[m.RuleName]; seen {
 				continue
 			}
 			logged[m.RuleName] = struct{}{}
+		}
+		autoTag := w.applyAutoList(meta, m.AutoList, m.AutoListTTL, m.RuleName, enforced)
+		if w.audit == nil {
+			continue
 		}
 		geoCountry, geoTags := w.enrichGeo(meta.DstIP)
 		w.audit.Record(pkgaudit.Event{
@@ -358,7 +413,7 @@ func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.Lo
 			RuleName:         m.RuleName,
 			Action:           "audit",
 			Enforced:         false,
-			Detail:           m.Detail,
+			Detail:           appendDetailTag(m.Detail, autoTag),
 			Mode:             mode,
 		})
 		w.audit.IncDisposition(protocol.ActionBlock, m.DetectedProtocol, "", false)
@@ -367,11 +422,13 @@ func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.Lo
 }
 
 func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decision, mode protocol.Mode) (protocol.VerdictDecision, bool) {
-	// Audit mode records every detection without dropping or rerouting traffic.
+	// Audit mode records every detection without dropping, rerouting, or mutating access lists.
 	enforced := mode != protocol.ModeAudit
+	autoTag := w.applyAutoList(meta, dec.AutoList, dec.AutoListTTL, dec.RuleName, enforced)
+	detail := appendDetailTag(dec.Detail, autoTag)
 
-	if dec.Log || dec.Action != protocol.ActionAllow {
-		if dec.Log || dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute || dec.Action == protocol.ActionModify {
+	if dec.Log || dec.Action != protocol.ActionAllow || autoTag != "" {
+		if dec.Log || autoTag != "" || dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute || dec.Action == protocol.ActionModify {
 			geoCountry, geoTags := w.enrichGeo(meta.DstIP)
 			ev := pkgaudit.Event{
 				Timestamp:        time.Now(),
@@ -388,7 +445,7 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 				Action:           dec.Action.String(),
 				Enforced:         enforced,
 				RouteTarget:      dec.RouteTarget,
-				Detail:           dec.Detail,
+				Detail:           detail,
 				Mode:             mode,
 			}
 			if w.audit != nil {

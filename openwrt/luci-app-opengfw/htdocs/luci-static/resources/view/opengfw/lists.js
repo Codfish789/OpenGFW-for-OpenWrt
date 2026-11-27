@@ -35,6 +35,20 @@ var callBlockDel = rpc.declare({
 	expect: {}
 });
 
+var callAutoList = rpc.declare({
+	object: 'opengfw',
+	method: 'autolist',
+	params: ['kind'],
+	expect: { entries: [] }
+});
+
+var callAutoListDel = rpc.declare({
+	object: 'opengfw',
+	method: 'autolist_del',
+	params: ['kind', 'scope', 'ip'],
+	expect: {}
+});
+
 var callSaveAccessList = rpc.declare({
 	object: 'opengfw',
 	method: 'save_access_list',
@@ -77,7 +91,8 @@ return view.extend({
 			fs.read(BLACKLIST_PATH).catch(function() { return ''; }),
 			callClients().catch(function() { return []; }),
 			callGeoStatus().catch(function() { return {}; }),
-			callBlocklist().catch(function() { return []; })
+			callBlocklist().catch(function() { return []; }),
+			callAutoList('all').catch(function() { return []; })
 		]);
 	},
 
@@ -87,6 +102,70 @@ return view.extend({
 		var clients = Array.isArray(data[3]) ? data[3] : [];
 		var geoStats = data[4] || {};
 		var dynEntries = Array.isArray(data[5]) ? data[5] : [];
+		var autoEntries = Array.isArray(data[6]) ? data[6] : [];
+
+		function renderAutoTable(entries) {
+			var rows = [
+				E('tr', { 'class': 'tr table-titles' }, [
+					E('th', { 'class': 'th' }, _('List')),
+					E('th', { 'class': 'th' }, _('IP')),
+					E('th', { 'class': 'th' }, _('Scope')),
+					E('th', { 'class': 'th' }, _('Reason')),
+					E('th', { 'class': 'th' }, _('Expires')),
+					E('th', { 'class': 'th' }, _('Action'))
+				])
+			];
+			if (!entries || entries.length === 0) {
+				rows.push(E('tr', { 'class': 'tr placeholder' }, [
+					E('td', { 'class': 'td', 'colspan': '6' }, _('No active Layer-3 auto-added IPs.'))
+				]));
+			} else {
+				entries.forEach(function(item) {
+					var isWL = item.kind === 'whitelist';
+					var expStr = (item.expires_at && !String(item.expires_at).startsWith('0001-'))
+						? new Date(item.expires_at).toLocaleString()
+						: _('Until Restart');
+					rows.push(E('tr', { 'class': 'tr' }, [
+						E('td', { 'class': 'td' }, E('span', {
+							'style': 'display:inline-block;padding:1px 7px;border-radius:10px;color:#fff;font-size:11px;font-weight:700;background:' + (isWL ? '#2e7d32' : '#c62828') + ';'
+						}, isWL ? _('Whitelist') : _('Blacklist'))),
+						E('td', { 'class': 'td' }, item.ip),
+						E('td', { 'class': 'td' }, item.scope === 'src' ? _('Source IP') : _('Destination IP')),
+						E('td', { 'class': 'td' }, item.reason || '-'),
+						E('td', { 'class': 'td' }, expStr),
+						E('td', { 'class': 'td', 'style': 'white-space:nowrap;' }, [
+							E('button', {
+								'class': 'cbi-button ' + (isWL ? 'cbi-button-positive' : 'cbi-button-negative'),
+								'style': 'margin-right:6px;',
+								'click': function() {
+									return callAddAccessEntry(item.kind, item.ip, item.scope || 'dst', 'promoted-' + (item.reason || 'auto')).then(function(res) {
+										if (res && res.error) {
+											ui.addNotification(null, E('p', res.error), 'error');
+										} else {
+											var msg = isWL
+												? _('Added %s to persistent Whitelist and reloaded.').format(item.ip)
+												: _('Added %s to persistent Blacklist and reloaded.').format(item.ip);
+											ui.addNotification(null, E('p', msg));
+											refreshLive();
+										}
+									});
+								}
+							}, _('Promote to Permanent')),
+							E('button', {
+								'class': 'cbi-button cbi-button-reset',
+								'click': function() {
+									return callAutoListDel(item.kind, item.scope || 'dst', item.ip).then(function() {
+										ui.addNotification(null, E('p', _('Removed %s from runtime auto-list.').format(item.ip)));
+										refreshLive();
+									});
+								}
+							}, _('Remove'))
+						])
+					]));
+				});
+			}
+			return E('table', { 'class': 'table' }, rows);
+		}
 
 		function renderDynTable(entries) {
 			var rows = [
@@ -138,12 +217,18 @@ return view.extend({
 		function refreshLive() {
 			return Promise.all([
 				callGeoStatus().catch(function() { return {}; }),
-				callBlocklist().catch(function() { return []; })
+				callBlocklist().catch(function() { return []; }),
+				callAutoList('all').catch(function() { return []; })
 			]).then(function(res) {
 				var sumEl = document.getElementById('opengfw-lists-summary');
 				if (sumEl) {
 					sumEl.innerHTML = '';
 					sumEl.appendChild(renderSummary(res[0], res[1]));
+				}
+				var autoEl = document.getElementById('opengfw-lists-auto');
+				if (autoEl) {
+					autoEl.innerHTML = '';
+					autoEl.appendChild(renderAutoTable(res[2]));
 				}
 				var dynEl = document.getElementById('opengfw-lists-dyn');
 				if (dynEl) {
@@ -315,13 +400,19 @@ return view.extend({
 			])
 		]);
 
+		var autoBox = E('div', { 'class': 'cbi-section', 'style': 'padding:12px 16px;' }, [
+			E('h3', {}, _('Layer 3 Auto-Added Whitelist & Blacklist (Runtime)')),
+			E('p', { 'style': 'opacity:0.85;' }, _('IPs automatically added by Layer-3 policies take immediate effect in Layer 0 with zero flash wear. Promote any entry to save permanently.')),
+			E('div', { 'id': 'opengfw-lists-auto' }, renderAutoTable(autoEntries))
+		]);
+
 		var dynBox = E('div', { 'class': 'cbi-section', 'style': 'padding:12px 16px;' }, [
 			E('h3', {}, _('Active Runtime Dynamic Blocklist')),
 			E('div', { 'id': 'opengfw-lists-dyn' }, renderDynTable(dynEntries))
 		]);
 
 		return m.render().then(function(mapEl) {
-			return E('div', {}, [quickBox, mapEl, bulkBox, dynBox]);
+			return E('div', {}, [quickBox, mapEl, bulkBox, autoBox, dynBox]);
 		});
 	}
 });

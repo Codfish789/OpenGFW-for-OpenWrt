@@ -86,7 +86,7 @@ func usage() {
 %s
   opengfwd run      -c <config.yaml> [-r <rules.yaml>]
   opengfwd validate -c <config.yaml> [-r <rules.yaml>]
-  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|geo-update|geo-lookup <ip>|classifier|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
+  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|geo-update|geo-lookup <ip>|classifier|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|autolist [kind]|autolist-del <kind> <scope> <ip>|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
   opengfwd version
 
 %s
@@ -497,6 +497,19 @@ func cmdCtl(args []string) error {
 		body = map[string]string{"target": rem[1], "key": rem[2]}
 	case "blocklist":
 		endpoint = "/api/v1/blocklist"
+	case "autolist":
+		kind := "all"
+		if len(rem) >= 2 && strings.TrimSpace(rem[1]) != "" {
+			kind = strings.TrimSpace(rem[1])
+		}
+		endpoint = "/api/v1/autolist?kind=" + url.QueryEscape(kind)
+	case "autolist-del":
+		if len(rem) < 4 {
+			return fmt.Errorf("autolist-del requires <whitelist|blacklist> <src|dst> <ip>")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/autolist/remove"
+		body = map[string]string{"kind": rem[1], "scope": rem[2], "ip": rem[3]}
 	case "block-add":
 		if len(rem) < 2 {
 			return fmt.Errorf("block-add requires <ip> [reason]")

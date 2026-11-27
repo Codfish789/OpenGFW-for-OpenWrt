@@ -127,7 +127,7 @@ append_expr_clause() {
 
 append_device_rule() {
 	local cfg="$1"
-	local enabled src cat_filter det_proto proto ports sched days action target
+	local enabled src cat_filter det_proto proto ports sched days action target auto_list auto_list_ttl
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 	config_get src "$cfg" src "any"
@@ -139,6 +139,8 @@ append_device_rule() {
 	config_get days "$cfg" weekdays ""
 	config_get action "$cfg" action "allow"
 	config_get target "$cfg" route_target ""
+	config_get auto_list "$cfg" auto_list "none"
+	config_get auto_list_ttl "$cfg" auto_list_ttl "24h"
 	src="$(sanitize_val "$src")"
 	cat_filter="$(sanitize_val "$cat_filter")"
 	det_proto="$(sanitize_val "$det_proto")"
@@ -148,6 +150,8 @@ append_device_rule() {
 	days="$(sanitize_val "$days")"
 	action="$(sanitize_val "$action")"
 	target="$(sanitize_val "$target")"
+	auto_list="$(sanitize_val "$auto_list")"
+	auto_list_ttl="$(sanitize_val "$auto_list_ttl")"
 
 	local expr_str=""
 	if [ -n "$src" ] && [ "$src" != "any" ] && [ "$src" != "*" ]; then
@@ -195,6 +199,10 @@ append_device_rule() {
 EOF
 	[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
 	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	if [ -n "$auto_list" ] && [ "$auto_list" != "none" ]; then
+		echo "  auto_list: \"${auto_list}\"" >> "$RULES_FILE"
+		[ -n "$auto_list_ttl" ] && echo "  auto_list_ttl: \"${auto_list_ttl}\"" >> "$RULES_FILE"
+	fi
 	cat >> "$RULES_FILE" <<EOF
   log: ${rule_log}
   expr: '${expr_str}'
@@ -203,17 +211,21 @@ EOF
 
 append_domain_rule() {
 	local cfg="$1"
-	local enabled pattern action target sinkhole
+	local enabled pattern action target sinkhole auto_list auto_list_ttl
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 	config_get pattern "$cfg" domain ""
 	config_get action "$cfg" action "block"
 	config_get target "$cfg" route_target ""
 	config_get sinkhole "$cfg" sinkhole_ip "0.0.0.0"
+	config_get auto_list "$cfg" auto_list "none"
+	config_get auto_list_ttl "$cfg" auto_list_ttl "24h"
 	pattern="$(sanitize_val "$pattern")"
 	action="$(sanitize_val "$action")"
 	target="$(sanitize_val "$target")"
 	sinkhole="$(sanitize_val "$sinkhole")"
+	auto_list="$(sanitize_val "$auto_list")"
+	auto_list_ttl="$(sanitize_val "$auto_list_ttl")"
 	[ -n "$pattern" ] || return 0
 
 	local is_geosite=0
@@ -255,6 +267,10 @@ EOF
   action: "${action}"
 EOF
 	[ "$action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	if [ -n "$auto_list" ] && [ "$auto_list" != "none" ]; then
+		echo "  auto_list: \"${auto_list}\"" >> "$RULES_FILE"
+		[ -n "$auto_list_ttl" ] && echo "  auto_list_ttl: \"${auto_list_ttl}\"" >> "$RULES_FILE"
+	fi
 	cat >> "$RULES_FILE" <<EOF
   log: true
   expr: '${dom_expr}'
@@ -265,9 +281,13 @@ emit_category_rule() {
 	local cat="$1"
 	local action="$2"
 	local target="$3"
+	local auto_list="$4"
+	local auto_list_ttl="$5"
 	cat="$(sanitize_val "$cat")"
 	action="$(sanitize_val "$action")"
 	target="$(sanitize_val "$target")"
+	auto_list="$(sanitize_val "$auto_list")"
+	auto_list_ttl="$(sanitize_val "$auto_list_ttl")"
 	[ -n "$cat" ] || return 0
 	[ "$action" = "off" ] && return 0
 
@@ -287,6 +307,10 @@ emit_category_rule() {
   action: "${yaml_action}"
 EOF
 	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	if [ -n "$auto_list" ] && [ "$auto_list" != "none" ]; then
+		echo "  auto_list: \"${auto_list}\"" >> "$RULES_FILE"
+		[ -n "$auto_list_ttl" ] && echo "  auto_list_ttl: \"${auto_list_ttl}\"" >> "$RULES_FILE"
+	fi
 	cat >> "$RULES_FILE" <<EOF
   log: ${cat_log}
   expr: 'classify.detected == true && classify.category == "${cat}"'
@@ -295,12 +319,14 @@ EOF
 
 append_category_policy() {
 	local cfg="$1"
-	local cat action target
+	local cat action target auto_list auto_list_ttl
 	config_get cat "$cfg" category "$cfg"
 	config_get action "$cfg" action "off"
 	config_get target "$cfg" route_target "wan2"
+	config_get auto_list "$cfg" auto_list "none"
+	config_get auto_list_ttl "$cfg" auto_list_ttl "24h"
 	CAT_POLICY_COUNT=$((CAT_POLICY_COUNT + 1))
-	emit_category_rule "$cat" "$action" "$target"
+	emit_category_rule "$cat" "$action" "$target" "$auto_list" "$auto_list_ttl"
 }
 
 emit_indented_csv_list() {

@@ -80,6 +80,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/v1/blocklist", s.handleBlocklist)
 	mux.HandleFunc("/api/v1/blocklist/add", s.handleBlocklistAdd)
 	mux.HandleFunc("/api/v1/blocklist/remove", s.handleBlocklistRemove)
+	mux.HandleFunc("/api/v1/autolist", s.handleAutoList)
+	mux.HandleFunc("/api/v1/autolist/remove", s.handleAutoListRemove)
 	mux.HandleFunc("/api/v1/clients", s.handleClients)
 	mux.HandleFunc("/api/v1/doctor", s.handleDoctor)
 	mux.HandleFunc("/api/v1/test", s.handlePolicyTest)
@@ -551,6 +553,50 @@ func (s *Server) handleBlocklistRemove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "unblocked", "removed": removed})
 }
 
+func (s *Server) handleAutoList(w http.ResponseWriter, r *http.Request) {
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	var entries []pkgintel.AutoListEntry
+	if s.ctrl.Intel != nil {
+		entries = s.ctrl.Intel.ListAutoAccessIPs(kind)
+	}
+	if entries == nil {
+		entries = []pkgintel.AutoListEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) handleAutoListRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req struct {
+		Kind  string `json:"kind"`
+		Scope string `json:"scope"`
+		IP    string `json:"ip"`
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ip := net.ParseIP(strings.TrimSpace(req.IP))
+	if ip == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ip"})
+		return
+	}
+	if s.ctrl.Intel == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "intel hub unavailable"})
+		return
+	}
+	removed := s.ctrl.Intel.RemoveAutoAccessIP(req.Kind, req.Scope, ip)
+	if strings.EqualFold(strings.TrimSpace(req.Kind), "blacklist") && s.ctrl.OnUnblockIP != nil {
+		if s.ctrl.OnUnblockIP(ip) {
+			removed = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "removed", "removed": removed})
+}
+
 func (s *Server) handleClients(w http.ResponseWriter, _ *http.Request) {
 	clients := sysinfo.DiscoverLANClients(nil, "")
 	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
@@ -800,6 +846,14 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 		resp["category"] = dec.Category
 	}
 	resp["route_target"] = dec.RouteTarget
+	if dec.AutoList != "" {
+		resp["auto_list"] = dec.AutoList
+		if dec.AutoListTTL > 0 {
+			resp["auto_list_ttl"] = dec.AutoListTTL.String()
+		} else {
+			resp["auto_list_ttl"] = "0"
+		}
+	}
 	resp["detail"] = dec.Detail
 	resp["matched"] = dec.Action != protocol.ActionMaybe || len(dec.LogMatches) > 0
 	if len(dec.LogMatches) > 0 {

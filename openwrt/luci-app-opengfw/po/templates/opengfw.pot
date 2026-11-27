@@ -1082,3 +1082,66 @@ msgstr ""
 
 msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
 msgstr ""
+
+msgid "Auto Add to List"
+msgstr ""
+
+msgid "Do Not Add"
+msgstr ""
+
+msgid "Add Dest IP to Blacklist"
+msgstr ""
+
+msgid "Add Source IP to Blacklist"
+msgstr ""
+
+msgid "Add Dest IP to Whitelist"
+msgstr ""
+
+msgid "Add Source IP to Whitelist"
+msgstr ""
+
+msgid "Auto List Expiry"
+msgstr ""
+
+msgid "1 Hour"
+msgstr ""
+
+msgid "6 Hours"
+msgstr ""
+
+msgid "24 Hours (Default)"
+msgstr ""
+
+msgid "7 Days (168h)"
+msgstr ""
+
+msgid "Until Restart"
+msgstr ""
+
+msgid "Layer 3 Auto-Added Whitelist & Blacklist (Runtime)"
+msgstr ""
+
+msgid "IPs automatically added by Layer-3 policies take immediate effect in Layer 0 with zero flash wear. Promote any entry to save permanently."
+msgstr ""
+
+msgid "List"
+msgstr ""
+
+msgid "Scope"
+msgstr ""
+
+msgid "No active Layer-3 auto-added IPs."
+msgstr ""
+
+msgid "Promote to Permanent"
+msgstr ""
+
+msgid "Removed %s from runtime auto-list."
+msgstr ""
+
+msgid "Source IP"
+msgstr ""
+
+msgid "Destination IP"
+msgstr ""

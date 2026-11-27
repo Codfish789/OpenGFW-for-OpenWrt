@@ -136,6 +136,26 @@ return view.extend({
 		o.depends('action', 'route');
 		wanTargets.forEach(function(t) { o.value(t[0], t[1]); });
 
+		o = cp.option(form.ListValue, 'auto_list', _('Auto Add to List'));
+		o.value('none', _('Do Not Add'));
+		o.value('blacklist_dst', _('Add Dest IP to Blacklist'));
+		o.value('blacklist_src', _('Add Source IP to Blacklist'));
+		o.value('whitelist_dst', _('Add Dest IP to Whitelist'));
+		o.value('whitelist_src', _('Add Source IP to Whitelist'));
+		o.default = 'none';
+
+		o = cp.option(form.ListValue, 'auto_list_ttl', _('Auto List Expiry'));
+		o.value('1h', _('1 Hour'));
+		o.value('6h', _('6 Hours'));
+		o.value('24h', _('24 Hours (Default)'));
+		o.value('168h', _('7 Days (168h)'));
+		o.value('0', _('Until Restart'));
+		o.default = '24h';
+		o.depends('auto_list', 'blacklist_dst');
+		o.depends('auto_list', 'blacklist_src');
+		o.depends('auto_list', 'whitelist_dst');
+		o.depends('auto_list', 'whitelist_src');
+
 		// Route Targets (WAN Interface OR Next-Hop Gateway IP)
 		var s = m.section(form.GridSection, 'wan_target', _('Route Targets (WAN Interface / Next-Hop Gateway IP)'));
 		s.addremove = true;

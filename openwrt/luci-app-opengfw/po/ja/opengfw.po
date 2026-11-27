@@ -1082,3 +1082,63 @@ msgstr "第1層：プロトコル検出と直接上書き"
 
 msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
 msgstr "第1層は TCP/UDP フローから 16 種類のプロキシ・VPN・ゲームアクセラレータプロトコルを検出し、第2層分類器へ渡します。通常は「第2層分類器へ委任（推奨）」のままにし、個別プロトコルを直接制御したい場合のみ上書き設定を行ってください。"
+
+msgid "Auto Add to List"
+msgstr "白黒リストへ自動追加"
+
+msgid "Do Not Add"
+msgstr "追加しない"
+
+msgid "Add Dest IP to Blacklist"
+msgstr "宛先 IP をブラックリストへ追加"
+
+msgid "Add Source IP to Blacklist"
+msgstr "送信元 IP をブラックリストへ追加"
+
+msgid "Add Dest IP to Whitelist"
+msgstr "宛先 IP をホワイトリストへ追加"
+
+msgid "Add Source IP to Whitelist"
+msgstr "送信元 IP をホワイトリストへ追加"
+
+msgid "Auto List Expiry"
+msgstr "自動リスト有効期限"
+
+msgid "1 Hour"
+msgstr "1 時間"
+
+msgid "6 Hours"
+msgstr "6 時間"
+
+msgid "24 Hours (Default)"
+msgstr "24 時間（既定）"
+
+msgid "7 Days (168h)"
+msgstr "7 日間（168 時間）"
+
+msgid "Until Restart"
+msgstr "再起動まで"
+
+msgid "Layer 3 Auto-Added Whitelist & Blacklist (Runtime)"
+msgstr "第3層から自動追加された白黒リスト（ランタイム）"
+
+msgid "IPs automatically added by Layer-3 policies take immediate effect in Layer 0 with zero flash wear. Promote any entry to save permanently."
+msgstr "第3層ポリシーで自動追加された IP はフラッシュ摩耗ゼロで即座に第0層へ反映されます。「永続化へ昇格」で設定へ保存できます。"
+
+msgid "List"
+msgstr "リスト種別"
+
+msgid "Scope"
+msgstr "対象方向"
+
+msgid "No active Layer-3 auto-added IPs."
+msgstr "第3層から自動追加された IP はありません。"
+
+msgid "Promote to Permanent"
+msgstr "永続化へ昇格"
+
+msgid "Removed %s from runtime auto-list."
+msgstr "%s をランタイム自動リストから削除しました。"
+
+msgid "Source IP"
+msgstr "送信元 IP"

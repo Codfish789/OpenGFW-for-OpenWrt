@@ -223,6 +223,28 @@ return view.extend({
 		o.depends('action', 'route');
 		wanTargets.forEach(function(t) { o.value(t[0], t[1]); });
 
+		o = dev.option(form.ListValue, 'auto_list', _('Auto Add to List'));
+		o.value('none', _('Do Not Add'));
+		o.value('blacklist_dst', _('Add Dest IP to Blacklist'));
+		o.value('blacklist_src', _('Add Source IP to Blacklist'));
+		o.value('whitelist_dst', _('Add Dest IP to Whitelist'));
+		o.value('whitelist_src', _('Add Source IP to Whitelist'));
+		o.default = 'none';
+		o.modalonly = true;
+
+		o = dev.option(form.ListValue, 'auto_list_ttl', _('Auto List Expiry'));
+		o.value('1h', _('1 Hour'));
+		o.value('6h', _('6 Hours'));
+		o.value('24h', _('24 Hours (Default)'));
+		o.value('168h', _('7 Days (168h)'));
+		o.value('0', _('Until Restart'));
+		o.default = '24h';
+		o.modalonly = true;
+		o.depends('auto_list', 'blacklist_dst');
+		o.depends('auto_list', 'blacklist_src');
+		o.depends('auto_list', 'whitelist_dst');
+		o.depends('auto_list', 'whitelist_src');
+
 		// Per-domain policies
 		var dom = m.section(form.GridSection, 'domain_rule', _('Domain Policies (SNI / QUIC / HTTP / DNS)'));
 		dom.addremove = true;
@@ -250,6 +272,28 @@ return view.extend({
 		o = dom.option(form.Value, 'sinkhole_ip', _('Sinkhole IPv4'));
 		o.depends('action', 'dns_sinkhole');
 		o.default = '0.0.0.0';
+
+		o = dom.option(form.ListValue, 'auto_list', _('Auto Add to List'));
+		o.value('none', _('Do Not Add'));
+		o.value('blacklist_dst', _('Add Dest IP to Blacklist'));
+		o.value('blacklist_src', _('Add Source IP to Blacklist'));
+		o.value('whitelist_dst', _('Add Dest IP to Whitelist'));
+		o.value('whitelist_src', _('Add Source IP to Whitelist'));
+		o.default = 'none';
+		o.modalonly = true;
+
+		o = dom.option(form.ListValue, 'auto_list_ttl', _('Auto List Expiry'));
+		o.value('1h', _('1 Hour'));
+		o.value('6h', _('6 Hours'));
+		o.value('24h', _('24 Hours (Default)'));
+		o.value('168h', _('7 Days (168h)'));
+		o.value('0', _('Until Restart'));
+		o.default = '24h';
+		o.modalonly = true;
+		o.depends('auto_list', 'blacklist_dst');
+		o.depends('auto_list', 'blacklist_src');
+		o.depends('auto_list', 'whitelist_dst');
+		o.depends('auto_list', 'whitelist_src');
 
 		// Interactive Zero-Side-Effect Policy Dry-Run Simulator
 		var simResult = E('pre', {

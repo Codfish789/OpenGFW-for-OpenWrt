@@ -6,9 +6,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -78,6 +80,14 @@ func New(opts Options) (*Engine, error) {
 		workers: make([]*worker, numWorkers),
 	}
 
+	type kernelBlocker interface {
+		BlockIPNow(net.IP, time.Duration)
+	}
+	var onBlockIP func(net.IP, time.Duration)
+	if kb, ok := opts.IO.(kernelBlocker); ok {
+		onBlockIP = kb.BlockIPNow
+	}
+
 	for i := 0; i < numWorkers; i++ {
 		e.workers[i] = newWorker(workerOptions{
 			id:         i,
@@ -88,6 +98,7 @@ func New(opts Options) (*Engine, error) {
 			router:     opts.Router,
 			audit:      opts.Audit,
 			notifier:   opts.Notifier,
+			onBlockIP:  onBlockIP,
 			logger:     logger,
 			nextStream: func() int64 { return e.streamSeq.Add(1) },
 		})
