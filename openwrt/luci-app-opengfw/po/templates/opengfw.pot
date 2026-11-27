@@ -1067,3 +1067,18 @@ msgstr ""
 
 msgid "Weekly (168h - Recommended)"
 msgstr ""
+
+msgid "Overview"
+msgstr ""
+
+msgid "Layer 1 Detection"
+msgstr ""
+
+msgid "Layer 0 (Whitelist & Blacklist) -> Layer 1 (Protocol Detection) -> Layer 2 (Classifier & GeoIP) -> Layer 3 (Routing & Policies)."
+msgstr ""
+
+msgid "Layer 1: Protocol Detection & Direct Overrides"
+msgstr ""
+
+msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
+msgstr ""

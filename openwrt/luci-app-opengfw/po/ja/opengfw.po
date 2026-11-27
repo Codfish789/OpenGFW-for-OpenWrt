@@ -1067,3 +1067,18 @@ msgstr "更新日時"
 
 msgid "Weekly (168h - Recommended)"
 msgstr "毎週（168時間・推奨）"
+
+msgid "Overview"
+msgstr "概要"
+
+msgid "Layer 1 Detection"
+msgstr "第1層：プロトコル検出"
+
+msgid "Layer 0 (Whitelist & Blacklist) -> Layer 1 (Protocol Detection) -> Layer 2 (Classifier & GeoIP) -> Layer 3 (Routing & Policies)."
+msgstr "第0層（白黒リスト）→ 第1層（プロトコル検出）→ 第2層（分類器 & GeoIP）→ 第3層（ルーティング & ポリシー）。"
+
+msgid "Layer 1: Protocol Detection & Direct Overrides"
+msgstr "第1層：プロトコル検出と直接上書き"
+
+msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
+msgstr "第1層は TCP/UDP フローから 16 種類のプロキシ・VPN・ゲームアクセラレータプロトコルを検出し、第2層分類器へ渡します。通常は「第2層分類器へ委任（推奨）」のままにし、個別プロトコルを直接制御したい場合のみ上書き設定を行ってください。"

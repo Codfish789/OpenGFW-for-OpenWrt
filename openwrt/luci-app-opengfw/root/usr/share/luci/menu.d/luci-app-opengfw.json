@@ -11,11 +11,19 @@
     }
   },
   "admin/services/opengfw/overview": {
-    "title": "Overview & Layer 1",
+    "title": "Overview",
     "order": 10,
     "action": {
       "type": "view",
       "path": "opengfw/overview"
+    }
+  },
+  "admin/services/opengfw/layer1": {
+    "title": "Layer 1 Detection",
+    "order": 12,
+    "action": {
+      "type": "view",
+      "path": "opengfw/layer1"
     }
   },
   "admin/services/opengfw/classifier": {

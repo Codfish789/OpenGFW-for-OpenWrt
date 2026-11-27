@@ -1067,3 +1067,18 @@ msgstr "更新时间"
 
 msgid "Weekly (168h - Recommended)"
 msgstr "每周（168 小时，推荐）"
+
+msgid "Overview"
+msgstr "运行总览"
+
+msgid "Layer 1 Detection"
+msgstr "第一层：协议检测"
+
+msgid "Layer 0 (Whitelist & Blacklist) -> Layer 1 (Protocol Detection) -> Layer 2 (Classifier & GeoIP) -> Layer 3 (Routing & Policies)."
+msgstr "第 0 层（黑白名单）-> 第 1 层（协议检测）-> 第 2 层（分类器与 GeoIP）-> 第 3 层（路由与分类处置）。"
+
+msgid "Layer 1: Protocol Detection & Direct Overrides"
+msgstr "第一层：协议特征检测与直通覆写"
+
+msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
+msgstr "第一层对 TCP/UDP 流量执行 16 项代理、VPN 与游戏加速器协议特征识别，并将检测结果送入第二层分类器。常规三层架构建议保持「交由第二层分类器处理（推荐）」；如需针对单一协议跳过第二层直接处置，可单独设置直通覆写动作。"

@@ -1067,3 +1067,18 @@ msgstr "更新時間"
 
 msgid "Weekly (168h - Recommended)"
 msgstr "每週（168 小時，建議）"
+
+msgid "Overview"
+msgstr "執行總覽"
+
+msgid "Layer 1 Detection"
+msgstr "第一層：協定偵測"
+
+msgid "Layer 0 (Whitelist & Blacklist) -> Layer 1 (Protocol Detection) -> Layer 2 (Classifier & GeoIP) -> Layer 3 (Routing & Policies)."
+msgstr "第 0 層（黑白名單）-> 第 1 層（協定偵測）-> 第 2 層（分類器與 GeoIP）-> 第 3 層（路由與分類處置）。"
+
+msgid "Layer 1: Protocol Detection & Direct Overrides"
+msgstr "第一層：協定特徵偵測與直通覆寫"
+
+msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
+msgstr "第一層對 TCP/UDP 流量執行 16 項代理、VPN 與遊戲加速器協定特徵辨識，並將偵測結果送入第二層分類器。常規三層架構建議保持「交由第二層分類器處理（建議）」；如需針對單一協定跳過第二層直接處置，可單獨設定直通覆寫動作。"
