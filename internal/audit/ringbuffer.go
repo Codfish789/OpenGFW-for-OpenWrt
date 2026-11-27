@@ -29,10 +29,12 @@ type RingRecorder struct {
 	auditOnlyTotal atomic.Uint64
 	eventSeq       atomic.Uint64
 
-	mu              sync.RWMutex
-	buf             []pkgaudit.Event
-	head            int
-	count           int
+	mu    sync.RWMutex
+	buf   []pkgaudit.Event
+	head  int
+	count int
+
+	statsMu         sync.RWMutex
 	protocolHits    map[string]uint64
 	categoryHits    map[string]uint64
 	routeTargetHits map[string]uint64
@@ -72,7 +74,7 @@ func (r *RingRecorder) IncStream() {
 }
 
 func (r *RingRecorder) IncDisposition(action protocol.Action, detectedProto, routeTarget string, enforced bool) {
-	if !enforced && (action == protocol.ActionBlock || action == protocol.ActionDrop || action == protocol.ActionRoute) {
+	if !enforced && (action == protocol.ActionBlock || action == protocol.ActionDrop || action == protocol.ActionRoute || action == protocol.ActionModify) {
 		r.auditOnlyTotal.Add(1)
 	} else {
 		switch action {
@@ -90,14 +92,14 @@ func (r *RingRecorder) IncDisposition(action protocol.Action, detectedProto, rou
 	}
 
 	if detectedProto != "" || routeTarget != "" {
-		r.mu.Lock()
+		r.statsMu.Lock()
 		if detectedProto != "" {
 			r.protocolHits[detectedProto]++
 		}
 		if routeTarget != "" {
 			r.routeTargetHits[routeTarget]++
 		}
-		r.mu.Unlock()
+		r.statsMu.Unlock()
 	}
 }
 
@@ -105,9 +107,9 @@ func (r *RingRecorder) IncCategory(category string) {
 	if category == "" {
 		return
 	}
-	r.mu.Lock()
+	r.statsMu.Lock()
 	r.categoryHits[category]++
-	r.mu.Unlock()
+	r.statsMu.Unlock()
 }
 
 func (r *RingRecorder) Record(ev pkgaudit.Event) {
@@ -182,7 +184,7 @@ func matchesQuery(ev pkgaudit.Event, q string) bool {
 }
 
 func (r *RingRecorder) Stats() pkgaudit.Stats {
-	r.mu.RLock()
+	r.statsMu.RLock()
 	protoCopy := make(map[string]uint64, len(r.protocolHits))
 	for k, v := range r.protocolHits {
 		protoCopy[k] = v
@@ -195,7 +197,7 @@ func (r *RingRecorder) Stats() pkgaudit.Stats {
 	for k, v := range r.routeTargetHits {
 		routeCopy[k] = v
 	}
-	r.mu.RUnlock()
+	r.statsMu.RUnlock()
 
 	return pkgaudit.Stats{
 		StartTime:       r.startTime,

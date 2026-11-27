@@ -4,6 +4,7 @@ package classifier
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -309,13 +310,15 @@ func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub 
 			if matchedProto == "" {
 				continue
 			}
-		} else {
-			// Rule matches purely by GeoIP / GeoSite / Domain / CIDR; attach any detected protocol if present.
-			for p, reason := range detected {
-				matchedProto = p
-				matchedReason = reason
-				break
+		} else if len(detected) > 0 {
+			// Rule matches purely by GeoIP / GeoSite / Domain / CIDR; attach detected protocol deterministically.
+			names := make([]string, 0, len(detected))
+			for p := range detected {
+				names = append(names, p)
 			}
+			sort.Strings(names)
+			matchedProto = names[0]
+			matchedReason = detected[matchedProto]
 		}
 
 		// Prevent circumvention rule from matching verified game_accel flows (unless REALITY SNI spoof).

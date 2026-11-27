@@ -27,14 +27,15 @@ Leveraging the router's unique first-hop vantage point (passive DNS response sno
 | **Trojan / TLS-in-TLS** (`trojan`) | Trojan, VMess+TLS, WS+TLS | Framed TLS record tracker + post-handshake turn-length & dual-record browser C2 detection |
 | **VPN & Classic Proxies** (`wireguard`, `openvpn`, `ipsec`, `socks`, `ssh`) | WireGuard, **AmneziaWG**, OpenVPN (TCP/UDP), IPsec (IKEv1/v2 & NAT-T), L2TP, PPTP, SOCKS4/4a/5, HTTP CONNECT, SSH | Full bidirectional handshake & index-correlation state machines |
 
-### 2. Global Whitelist & Blacklist + Flexible Dispositions
-- **Global Whitelist & Blacklist (`Access Lists`)**: Supports IPv4/IPv6, CIDR, directional `src:` / `dst:` prefixes, wildcard domains (`*.example.com`), and exact domains (`full:api.example.com`) via both structured UCI tables and bulk files (`/etc/opengfw/whitelist.txt`, `/etc/opengfw/blacklist.txt` with automatic rollback on invalid syntax). **Whitelist always takes highest priority**, overriding Blacklist, dynamic blocklist, and all DPI shields.
-- **Zero-Kmod `AF_PACKET + nftables` Fallback**: Automatically falls back when custom kernels omit `kmod-nfnetlink-queue` / `kmod-nft-queue`, enforcing **per-device composite `(src . dst)` `nftables` blocking** (so whitelisted LAN clients are never collateral-blocked) with real-time LuCI blocklist/unblock sync.
-- **Multi-WAN PBR & Pre-Route DNS-to-PBR**: Pure Netlink (`<50µs`) dynamic policy routing with `rp_filter=2` and zero-reconnect DNS pre-routing.
-- **Modes**: `Smart` (enforce confirmed rules), `Audit` (zero-disruption observation), `Strict` (also enforce suspect heuristics).
+### 2. Three-Layer Decoupled Pipeline (Layer 0 / 1 / 2 / 3)
+- **Layer 0 — Global Whitelist & Blacklist (`Access Lists`)**: Supports IPv4/IPv6, CIDR, directional `src:` / `dst:` prefixes, wildcard (`*.example.com`) and exact (`full:`) domains via UCI tables, bulk files (`/etc/opengfw/whitelist.txt`, `/etc/opengfw/blacklist.txt` with rollback), plus **Layer-3 runtime auto-list** entries in RAM (zero flash wear, router-self protection). **Whitelist always takes highest priority**, overriding Blacklist and all inspection layers.
+- **Layer 1 — Selective Protocol Detection**: Dynamically compiles and activates only the analyzers referenced by active policy and Layer-2 classifier rules.
+- **Layer 2 — Programmable Classifier & Auto-Updating GeoIP/GeoSite**: Ships with `circumvention` (mainstream proxy protocols only, domestic CN whitelisted by default), `accelerator`, and `other`, with full user customization by protocol, GeoIP country/category, GeoSite, domain, and CIDR. Includes SSRF-hardened HTTPS auto-updates and an `O(log M)` unified interval index for reverse IP lookup.
+- **Layer 3 — Routing / Enforcement & Optional Auto-List**: Supports `block`/`drop`, Multi-WAN or LAN side-router `gateway_ip` PBR (pure Netlink `<50µs`, anti-loop guards, `suppress_prefixlength 0`, Pre-Route DNS-to-PBR), zero-kmod `AF_PACKET + nftables` per-device `(src . dst)` blocking & TCP 4-tuple reroute resets, optional per-rule `auto_list` (`none|blacklist_dst|blacklist_src|whitelist_dst|whitelist_src`), and strictly non-disruptive `audit` mode.
 
-### 3. Full Project Internationalization (i18n)
-- **4-Locale LuCI WebUI**: Built-in zero-dependency Go `po2lmo` compiler (`cmd/po2lmo`) with **100% unit-test-enforced translation coverage** across **English (`en`)**, **Simplified Chinese (`zh_Hans`)**, **Traditional Chinese (`zh_Hant`)**, and **Japanese (`ja`)** for all 5 LuCI views (Overview & Shields, Multi-WAN Routing, Whitelist & Blacklist, Rules & Hardening, Live Audit).
+### 3. Full Project Internationalization (i18n) & Multi-Arch Packaging
+- **4-Locale LuCI WebUI**: Built-in zero-dependency Go `po2lmo` compiler (`cmd/po2lmo`) with **100% unit-test-enforced translation coverage** across **English (`en`)**, **Simplified Chinese (`zh_Hans`)**, **Traditional Chinese (`zh_Hant`)**, and **Japanese (`ja`)** for all 7 LuCI views (`Overview`, `Layer 1 Detection`, `Layer 2 Classifier & GeoIP`, `Layer 3 Routing & Policies`, `Fine Rules & Hardening`, `Whitelist & Blacklist`, `Live Audit`).
+- **Static Zero-CGO Cross-Compilation**: Covers `amd64`, `arm64`, `armv7`, `mipsle`, `mips`, and `riscv64`.
 - **Localized CLI**: `opengfwd` honors `OPENGFW_LANG` / `LANG` / `LC_ALL` (`en`, `zh-cn`, `zh-tw`, `ja`).
 
 ---

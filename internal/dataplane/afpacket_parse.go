@@ -178,11 +178,77 @@ func IsPrivateOrSpecialIP(ip net.IP) bool {
 	return false
 }
 
+// EncodeNFTIPKey encodes an IPv4 (4B) or IPv6 (16B) address for Linux nf_tables Netlink sets.
+func EncodeNFTIPKey(ip net.IP) ([]byte, bool) {
+	if ip == nil {
+		return nil, false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		out := make([]byte, 4)
+		copy(out, v4)
+		return out, false
+	}
+	if v6 := ip.To16(); v6 != nil {
+		out := make([]byte, 16)
+		copy(out, v6)
+		return out, true
+	}
+	return nil, false
+}
+
+// EncodeNFTPairKey encodes a concatenated (clientIP . remoteIP) key for blocked_pair_v4/v6.
+func EncodeNFTPairKey(clientIP, remoteIP net.IP) ([]byte, bool, bool) {
+	if clientIP == nil || remoteIP == nil {
+		return nil, false, false
+	}
+	c4, r4 := clientIP.To4(), remoteIP.To4()
+	if (c4 == nil) != (r4 == nil) {
+		return nil, false, false
+	}
+	if c4 != nil {
+		out := make([]byte, 8)
+		copy(out[0:4], c4)
+		copy(out[4:8], r4)
+		return out, false, true
+	}
+	out := make([]byte, 32)
+	copy(out[0:16], clientIP.To16())
+	copy(out[16:32], remoteIP.To16())
+	return out, true, true
+}
+
+// EncodeNFTRerouteTupleKey encodes a 4-tuple (clientIP . remoteIP . clientPort . remotePort)
+// key padded to 4-byte nf_tables register boundaries for reroute_rst_v4/v6.
+func EncodeNFTRerouteTupleKey(clientIP, remoteIP net.IP, clientPort, remotePort uint16) ([]byte, bool, bool) {
+	if clientIP == nil || remoteIP == nil || clientPort == 0 || remotePort == 0 {
+		return nil, false, false
+	}
+	c4, r4 := clientIP.To4(), remoteIP.To4()
+	if (c4 == nil) != (r4 == nil) {
+		return nil, false, false
+	}
+	if c4 != nil {
+		out := make([]byte, 16)
+		copy(out[0:4], c4)
+		copy(out[4:8], r4)
+		binary.BigEndian.PutUint16(out[8:10], clientPort)
+		binary.BigEndian.PutUint16(out[12:14], remotePort)
+		return out, false, true
+	}
+	out := make([]byte, 40)
+	copy(out[0:16], clientIP.To16())
+	copy(out[16:32], remoteIP.To16())
+	binary.BigEndian.PutUint16(out[32:34], clientPort)
+	binary.BigEndian.PutUint16(out[36:38], remotePort)
+	return out, true, true
+}
+
 // BuildNFTBlockEnforcerScript generates a zero-kmod nftables table (using only stock
 // firewall4 modules: nf_tables, nft_hash, nft_reject) to enforce DPI block decisions
-// when running in AF_PACKET fallback mode on kernels without kmod-nft-queue.
+// and TCP reroute resets when running in AF_PACKET fallback mode on kernels without kmod-nft-queue.
 // Uses composite (src . dst) sets for per-device DPI blocks so whitelisted LAN devices
-// are never collateral-damaged, plus global (dst) sets for manual/blacklist IP blocks.
+// are never collateral-damaged, plus global (dst) sets for manual/blacklist IP blocks
+// and short-lived 4-tuple sets for clean TCP reroute resets.
 func BuildNFTBlockEnforcerScript(rst bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "table inet %s {\n", nftBlockTableName)
@@ -190,9 +256,13 @@ func BuildNFTBlockEnforcerScript(rst bool) string {
 	b.WriteString("  set blocked_v6 {\n    type ipv6_addr\n    flags timeout\n    timeout 10m\n  }\n")
 	b.WriteString("  set blocked_pair_v4 {\n    type ipv4_addr . ipv4_addr\n    flags timeout\n    timeout 10m\n  }\n")
 	b.WriteString("  set blocked_pair_v6 {\n    type ipv6_addr . ipv6_addr\n    flags timeout\n    timeout 10m\n  }\n")
+	b.WriteString("  set reroute_rst_v4 {\n    type ipv4_addr . ipv4_addr . inet_service . inet_service\n    flags timeout\n    timeout 3s\n  }\n")
+	b.WriteString("  set reroute_rst_v6 {\n    type ipv6_addr . ipv6_addr . inet_service . inet_service\n    flags timeout\n    timeout 3s\n  }\n")
 	b.WriteString("  chain forward_block {\n")
 	b.WriteString("    type filter hook forward priority filter - 5; policy accept;\n")
 	if rst {
+		b.WriteString("    ip saddr . ip daddr . tcp sport . tcp dport @reroute_rst_v4 counter reject with tcp reset\n")
+		b.WriteString("    ip6 saddr . ip6 daddr . tcp sport . tcp dport @reroute_rst_v6 counter reject with tcp reset\n")
 		b.WriteString("    ip saddr . ip daddr @blocked_pair_v4 meta l4proto tcp counter reject with tcp reset\n")
 		b.WriteString("    ip6 saddr . ip6 daddr @blocked_pair_v6 meta l4proto tcp counter reject with tcp reset\n")
 		b.WriteString("    ip daddr @blocked_v4 meta l4proto tcp counter reject with tcp reset\n")

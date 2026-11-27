@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/modifiers"
@@ -262,5 +263,49 @@ func TestTimeBetweenAndWeekdayScheduling(t *testing.T) {
 	eng.SetNowFunc(func() time.Time { return time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC) })
 	if dec := eng.Evaluate(meta, protocol.PropertyBag{}); dec.Action != protocol.ActionMaybe {
 		t.Fatalf("expected ActionMaybe on Saturday afternoon, got %+v", dec)
+	}
+}
+
+func TestCompileWithClassifierPrunesUnusedAnalyzers(t *testing.T) {
+	cls, err := classifier.NewEngine(config.ClassifierConfig{
+		Configured: true,
+		Rules: []config.ClassifierRuleConfig{
+			{
+				Name:      "circumvention-only",
+				Enabled:   true,
+				Category:  "circumvention",
+				Protocols: []string{"reality", "hysteria2"},
+			},
+			{
+				Name:      "disabled-legacy",
+				Enabled:   false,
+				Category:  "other",
+				Protocols: []string{"openvpn", "ipsec", "socks", "ssh"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("classifier.NewEngine: %v", err)
+	}
+	eng, err := CompileWithClassifier(
+		[]RuleSpec{{Name: "cat-circ", Action: "block", Expr: `classify.detected == true && classify.category == "circumvention"`}},
+		analyzers.DefaultRegistry(), nil, nil, cls, protocol.ModeSmart, nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileWithClassifier: %v", err)
+	}
+	active := make(map[string]bool)
+	for _, a := range eng.ActiveAnalyzers() {
+		active[a.Name()] = true
+	}
+	for _, want := range []string{"reality", "hysteria2", "dns", "game_accel"} {
+		if !active[want] {
+			t.Fatalf("expected analyzer %q to be active, got %v", want, active)
+		}
+	}
+	for _, unwanted := range []string{"openvpn", "ipsec", "socks", "ssh", "trojan"} {
+		if active[unwanted] {
+			t.Fatalf("unused analyzer %q should have been pruned by CompileWithClassifier, got %v", unwanted, active)
+		}
 	}
 }

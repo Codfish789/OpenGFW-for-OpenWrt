@@ -11,8 +11,12 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/audit"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/modifiers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
+	pkgmod "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 )
 
 func TestLayer3AutoAccessListEnforcementAndGuards(t *testing.T) {
@@ -105,5 +109,68 @@ func TestLayer3AutoAccessListEnforcementAndGuards(t *testing.T) {
 	}
 	if !hub.RemoveAutoAccessIP("blacklist", "dst", vps) || hub.IsBlacklistedIP(src, vps) {
 		t.Fatalf("RemoveAutoAccessIP failed for %s", vps)
+	}
+	// Safety guard M-6: loopback / router-local source IP must NEVER be auto-blacklisted.
+	if hub.AddAutoAccessIP("blacklist", "src", net.ParseIP("127.0.0.1"), "test-guard", time.Hour) {
+		t.Fatalf("safety violation: loopback 127.0.0.1 was allowed in blacklist_src")
+	}
+	if hub.AddAutoAccessIP("blacklist", "src", net.ParseIP("::1"), "test-guard", time.Hour) {
+		t.Fatalf("safety violation: loopback ::1 was allowed in blacklist_src")
+	}
+}
+
+func TestAuditModeNeverModifiesDNSAndRecordsAuditOnly(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	rec := audit.NewRingRecorder(16)
+	specs := []policy.RuleSpec{
+		{
+			Name:        "sinkhole-blocked-dns",
+			ProtocolTag: "dns",
+			Action:      "modify",
+			Log:         true,
+			Modifier: &policy.ModifierSpec{
+				Name: "dns_rewrite",
+				Args: map[string]any{"a": "0.0.0.0", "ttl": 60},
+			},
+			Expr: `dns != nil && domain_match(dns.qname, "bad.example")`,
+		},
+	}
+	pol, err := policy.Compile(specs, analyzers.DefaultRegistry(), []pkgmod.Modifier{&modifiers.DNSRewriteModifier{}}, hub, protocol.ModeAudit, nil)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	w := newWorker(workerOptions{id: 0, policy: pol, intel: hub, audit: rec, nextStream: func() int64 { return 1 }})
+
+	// Build a minimal valid DNS A query for "bad.example".
+	dnsQuery := []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		3, 'b', 'a', 'd', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
+		0x00, 0x01, 0x00, 0x01,
+	}
+	ipFlow, _ := gopacket.FlowFromEndpoints(layers.NewIPEndpoint(net.ParseIP("192.168.1.50").To4()), layers.NewIPEndpoint(net.ParseIP("192.168.1.1").To4()))
+	udp := &layers.UDP{SrcPort: 54321, DstPort: 53}
+	udp.Payload = dnsQuery
+
+	// In audit mode: Verdict must remain Accept (no payload modification), and audit_only_total must increment!
+	decAudit := w.handleUDP(1001, ipFlow, udp)
+	if decAudit.Verdict == protocol.VerdictAcceptModify || len(decAudit.ModifiedPayload) > 0 {
+		t.Fatalf("audit mode MUST NOT rewrite DNS payload, got verdict=%v len=%d", decAudit.Verdict, len(decAudit.ModifiedPayload))
+	}
+	st := rec.Stats()
+	if st.AuditOnlyTotal != 1 || st.ModifiedTotal != 0 {
+		t.Fatalf("expected audit_only_total=1 modified_total=0, got %+v", st)
+	}
+
+	// Switch to smart mode: DNS query MUST now be rewritten with VerdictAcceptModify.
+	if err := pol.SetMode(protocol.ModeSmart); err != nil {
+		t.Fatal(err)
+	}
+	decSmart := w.handleUDP(1002, ipFlow, udp)
+	if decSmart.Verdict != protocol.VerdictAcceptModify || len(decSmart.ModifiedPayload) == 0 {
+		t.Fatalf("expected smart mode DNS sinkhole VerdictAcceptModify, got verdict=%v", decSmart.Verdict)
+	}
+	st2 := rec.Stats()
+	if st2.ModifiedTotal != 1 {
+		t.Fatalf("expected modified_total=1 in smart mode, got %+v", st2)
 	}
 }

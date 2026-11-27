@@ -69,6 +69,7 @@ func TestGeoUpdaterDownloadValidateAndLookup(t *testing.T) {
 	}, nil)
 
 	updater := NewGeoUpdater(hub, nil, nil)
+	updater.allowInsecureLocal = true
 	res := updater.UpdateNow(context.Background())
 	if !res.Updated || res.Error != "" {
 		t.Fatalf("expected successful GeoUpdater.UpdateNow, got %+v", res)
@@ -132,5 +133,53 @@ func TestGeoUpdaterDownloadValidateAndLookup(t *testing.T) {
 	// Existing loaded DB must remain intact.
 	if !hub.MatchGeoIP(net.ParseIP("1.1.1.1"), "cloudflare") {
 		t.Fatalf("existing loaded GeoIP DB was corrupted after failed update")
+	}
+}
+
+func TestGeoUpdaterSSRFAndPathTraversalRejected(t *testing.T) {
+	// 1. Unsafe destination paths must be strictly rejected before any download/write.
+	for _, bad := range []string{"/etc/shadow", "/etc/opengfw/../../etc/passwd", "relative/geoip.dat", "/usr/bin/opengfwd"} {
+		if err := ValidateGeoPath(bad); err == nil {
+			t.Fatalf("expected ValidateGeoPath to reject unsafe path %q", bad)
+		}
+	}
+	for _, good := range []string{"/etc/opengfw/geoip.dat", "/tmp/geoip.dat", filepath.Join(t.TempDir(), "geoip.dat")} {
+		if err := ValidateGeoPath(good); err != nil {
+			t.Fatalf("expected ValidateGeoPath to accept safe path %q, got: %v", good, err)
+		}
+	}
+
+	// 2. Default GeoUpdater (allowInsecureLocal=false) must refuse HTTP & loopback SSRF targets.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buildRichTestGeoIPDat())
+	}))
+	defer srv.Close()
+
+	origIP := DefaultGeoIPMirrors
+	origSite := DefaultGeoSiteMirrors
+	DefaultGeoIPMirrors = nil
+	DefaultGeoSiteMirrors = nil
+	defer func() {
+		DefaultGeoIPMirrors = origIP
+		DefaultGeoSiteMirrors = origSite
+	}()
+
+	dir := t.TempDir()
+	hub := NewHub(config.IntelConfig{
+		GeoIPFile:  filepath.Join(dir, "geoip.dat"),
+		GeoIPURL:   srv.URL + "/geoip.dat",
+		GeoSiteURL: "https://127.0.0.1/geosite.dat",
+	}, nil)
+	updater := NewGeoUpdater(hub, nil, nil)
+	res := updater.UpdateNow(context.Background())
+	if res.Updated || res.Error == "" {
+		t.Fatalf("expected SSRF/non-HTTPS geo update to be rejected, got %+v", res)
+	}
+	if _, err := updater.validateDownloadURL("https://192.168.1.1/geoip.dat"); err == nil {
+		t.Fatalf("expected private LAN IP URL to be rejected")
+	}
+	if _, err := updater.validateDownloadURL("https://localhost/geoip.dat"); err == nil {
+		t.Fatalf("expected localhost URL to be rejected")
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	posixpath "path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -327,6 +329,25 @@ func (c *Config) Validate() error {
 	if c.Notify.Timeout <= 0 || c.Notify.Timeout > 15*time.Second {
 		c.Notify.Timeout = 3 * time.Second
 	}
+	if p := strings.TrimSpace(c.Intel.GeoIPFile); p != "" {
+		if err := validateGeoDataPath(p); err != nil {
+			return fmt.Errorf("invalid intel.geoip_file %q: %w", p, err)
+		}
+	}
+	if p := strings.TrimSpace(c.Intel.GeoSiteFile); p != "" {
+		if err := validateGeoDataPath(p); err != nil {
+			return fmt.Errorf("invalid intel.geosite_file %q: %w", p, err)
+		}
+	}
+	if addr := strings.TrimSpace(c.API.ListenAddr); addr != "" {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return fmt.Errorf("invalid api.listen_addr %q: %w", addr, err)
+		}
+		if !isLoopbackHost(host) && len(strings.TrimSpace(c.API.AuthToken)) < 16 {
+			return fmt.Errorf("api.listen_addr %q exposes non-loopback interface; api.auth_token (>= 16 chars) is required", addr)
+		}
+	}
 
 	// Validate multi-WAN policy routing targets for uniqueness and mark safety.
 	if c.Routing.MarkMask == 0 {
@@ -413,12 +434,46 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("routing target %q: invalid granularity %q", t.Name, t.Granularity)
 		}
-		if t.Gateway != "" && net.ParseIP(t.Gateway) == nil {
-			return fmt.Errorf("routing target %q: invalid gateway IP %q", t.Name, t.Gateway)
-		}
-		if t.Gateway6 != "" && net.ParseIP(t.Gateway6) == nil {
-			return fmt.Errorf("routing target %q: invalid gateway6 IP %q", t.Name, t.Gateway6)
-		}
 	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func validateGeoDataPath(raw string) error {
+	if strings.Contains(raw, "\x00") {
+		return errors.New("null byte in path")
+	}
+	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return errors.New("path traversal '..' is not allowed")
+		}
+	}
+	// Accept canonical POSIX router paths on all platforms (including cross-platform config validation on Windows).
+	if strings.HasPrefix(raw, "/") {
+		p := posixpath.Clean(raw)
+		for _, prefix := range []string{"/etc/opengfw/", "/var/etc/opengfw/", "/tmp/"} {
+			if strings.HasPrefix(p, prefix) && len(p) > len(prefix) {
+				return nil
+			}
+		}
+		return errors.New("must reside under /etc/opengfw, /var/etc/opengfw, or /tmp")
+	}
+	clean := filepath.Clean(raw)
+	if !filepath.IsAbs(clean) {
+		return errors.New("path must be absolute")
+	}
+	tempRoot := filepath.Clean(os.TempDir())
+	rel, err := filepath.Rel(tempRoot, clean)
+	if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil
+	}
+	return errors.New("must reside under /etc/opengfw, /var/etc/opengfw, or /tmp")
 }

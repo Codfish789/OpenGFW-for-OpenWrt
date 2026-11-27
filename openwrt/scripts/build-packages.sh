@@ -38,11 +38,12 @@ build_target() {
 	rm -rf "$stage"
 }
 
-build_target "linux-amd64"  "x86_64"          "amd64"  ""  ""
-build_target "linux-arm64"  "aarch64_generic" "arm64"  ""  ""
-build_target "linux-armv7"  "arm_cortex-a7"   "arm"    "7" ""
-build_target "linux-mipsle" "mipsel_24kc"     "mipsle" ""  "softfloat"
-build_target "linux-mips"   "mips_24kc"       "mips"   ""  "softfloat"
+build_target "linux-amd64"   "x86_64"          "amd64"   ""  ""
+build_target "linux-arm64"   "aarch64_generic" "arm64"   ""  ""
+build_target "linux-armv7"   "arm_cortex-a7"   "arm"     "7" ""
+build_target "linux-mipsle"  "mipsel_24kc"     "mipsle"  ""  "softfloat"
+build_target "linux-mips"    "mips_24kc"       "mips"    ""  "softfloat"
+build_target "linux-riscv64" "riscv64_riscv64" "riscv64" ""  ""
 
 sh openwrt/scripts/build-ipk.sh luci "$OUT_DIR" "$VERSION"
 

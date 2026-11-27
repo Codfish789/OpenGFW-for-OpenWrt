@@ -758,3 +758,73 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 		t.Fatalf("Public DoH resolver 223.5.5.5 must be exempted from Trojan: done=%v upd=%+v", d, u)
 	}
 }
+
+func TestAntiEvasionSplitTrojanAnyTLSAndBoundedWireGuard(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	vpsIP := net.ParseIP("198.51.100.77")
+
+	// 1. Trojan 2-byte split TCP ClientHello evasion must still detect TLS-in-TLS!
+	ch := buildTLS13ClientHello("trojan.vps.example", []string{"h2"}, true)
+	trSplit := (&trojan.Analyzer{}).NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 443}, Intel: hub})
+	if _, d := trSplit.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch[:2]); d {
+		t.Fatalf("Trojan gave up prematurely on 2-byte split ClientHello")
+	}
+	if _, d := trSplit.Feed(pkganalyzer.DirClientToServer, false, false, 0, ch[2:5]); d {
+		t.Fatalf("Trojan gave up prematurely on remaining ClientHello header")
+	}
+	trSplit.Feed(pkganalyzer.DirClientToServer, false, false, 0, ch[5:])
+	trSplit.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(120))
+	trSplit.Feed(pkganalyzer.DirClientToServer, false, false, 0, append([]byte{20, 3, 3, 0, 1, 1}, makeTLSAppData(53)...))
+	trSplit.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(600))
+	trSplit.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(3000))
+	trSplit.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(90))
+	if u, d := trSplit.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(320)); !d || u == nil || !u.Props.Bool("detected") {
+		t.Fatalf("Split ClientHello Trojan TLS-in-TLS was missed: done=%v upd=%+v", d, u)
+	}
+
+	// 2. AnyTLS ApplicationData records split across TCP segments must still detect padded burst!
+	hub.RecordDNS("vps-origin.example", []net.IP{vpsIP}, 300)
+	anySt := (&anytls.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: net.ParseIP("192.168.1.20"), DstIP: vpsIP, DstPort: 10443},
+		Intel: hub,
+	})
+	anySt.Feed(pkganalyzer.DirClientToServer, true, false, 0, buildTLS13ClientHello("www.real-site.example", []string{"h2"}, true))
+	sRec1 := makeTLSAppData(220)
+	sRec2 := makeTLSAppData(410)
+	anySt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sRec1[:3])
+	anySt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sRec1[3:])
+	anySt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sRec2[:100])
+	anySt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sRec2[100:])
+	cFin := makeTLSAppData(64)
+	cPad1 := makeTLSAppData(480)
+	cPad2 := makeTLSAppData(720)
+	anySt.Feed(pkganalyzer.DirClientToServer, false, false, 0, cFin)
+	anySt.Feed(pkganalyzer.DirClientToServer, false, false, 0, cPad1[:50])
+	anySt.Feed(pkganalyzer.DirClientToServer, false, false, 0, cPad1[50:])
+	anySt.Feed(pkganalyzer.DirClientToServer, false, false, 0, cPad2[:200])
+	if u, d := anySt.Feed(pkganalyzer.DirClientToServer, false, false, 0, cPad2[200:]); !d || u == nil || !u.Props.Bool("detected") {
+		t.Fatalf("Segmented AnyTLS padded burst was missed: done=%v upd=%+v", d, u)
+	}
+
+	// 3. WireGuard analyzer must have a bounded ByteLimit and return done=true on response/data.
+	wgAn := &vpn.WireGuardAnalyzer{}
+	if wgAn.ByteLimit() <= 0 || wgAn.ByteLimit() > 8192 {
+		t.Fatalf("expected bounded WireGuard ByteLimit, got %d", wgAn.ByteLimit())
+	}
+	wgSt := wgAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 51820}})
+	initPkt := make([]byte, 148)
+	initPkt[0] = 1
+	binary.LittleEndian.PutUint32(initPkt[4:8], 0x11223344)
+	uInit, doneInit := wgSt.Feed(pkganalyzer.DirClientToServer, initPkt)
+	if uInit == nil || !uInit.Props.Bool("detected") || doneInit {
+		t.Fatalf("expected WireGuard init detected with done=false (awaiting response index match), got done=%v upd=%+v", doneInit, uInit)
+	}
+	respPkt := make([]byte, 92)
+	respPkt[0] = 2
+	binary.LittleEndian.PutUint32(respPkt[4:8], 0x55667788)
+	binary.LittleEndian.PutUint32(respPkt[8:12], 0x11223344)
+	uResp, doneResp := wgSt.Feed(pkganalyzer.DirServerToClient, respPkt)
+	if uResp == nil || !uResp.Props.Bool("detected") || !uResp.Props.Bool("index_matched") || !doneResp {
+		t.Fatalf("expected WireGuard response detected + index_matched + done=true, got done=%v upd=%+v", doneResp, uResp)
+	}
+}

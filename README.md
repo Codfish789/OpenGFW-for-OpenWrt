@@ -27,19 +27,20 @@
 | **TLS-in-TLS 嵌套代理** (`trojan`) | Trojan / VMess+TLS / WS+TLS | 外层 TLS 握手后应用层双向突发包长序列（Turn Sequence）状态机识别 |
 | **传统 VPN 与明文代理** (`wireguard`, `openvpn`, `ipsec`, `socks`, `ssh`) | WireGuard、OpenVPN（TCP/UDP）、IPsec（IKEv1/v2 & NAT-T）、L2TP、PPTP、SOCKS4/4a/5、SSH | 完整双向握手状态机（SOCKS 含目标/端口/用户名、SSH 含客户端/服务端 Banner）+ 游戏加速器豁免 + 纯 Go `geoip.dat`/`geosite.dat`（`@attr`/`@!attr`） |
 
-### 2. 命中后的灵活处置：阻断 **或** 动态路由到其他 WAN 口
-每条协议规则或自定义规则均可自由选择处置动作：
-* **`block` / `drop`**：内核层阻断当前流（支持 TCP RST 快速断连）；在无 `kmod-nft-queue` 的自编译内核上自动降级为**零 kmod `AF_PACKET + nftables` 复合键 `(src . dst)` 设备级封禁**，绝不误伤白名单终端。
-* **全局白名单与黑名单（Access Lists）**：支持 IPv4/IPv6、CIDR、`src:`/`dst:` 方向限定、泛域名与 `full:` 精确域名，既可通过 LuCI 专用「白名单与黑名单」表格逐条配置，也支持批量编辑 `/etc/opengfw/whitelist.txt` & `/etc/opengfw/blacklist.txt`（校验失败自动回滚）；白名单拥有最高优先级，始终优先于黑名单、实时动态封禁与所有 DPI 护盾。
-* **全项目国际化（i18n）**：完整覆盖 LuCI 全部 5 大页面与导航菜单（内置零依赖纯 Go `po2lmo` 编译器，支持 **English / 简体中文 `zh_Hans` / 繁體中文 `zh_Hant` / 日本語 `ja`**，单测门禁确保 100% 词条覆盖）以及 `opengfwd` CLI 多语言输出（`OPENGFW_LANG`）。
-* **`route`（多 WAN 策略路由 PBR + Pre-Route DNS 预分流）**：
-  * **零重连首包预分流（Pre-Route DNS-to-PBR）**：当域名或 `geosite` / `geoip` 路由规则存在时，引擎在收到 DNS 应答瞬间即通过纯 Netlink 将解析 IP 预先写入目标 WAN 内核集合，客户端首个 TCP SYN 直接走备用 WAN，实现 **0ms 重连延迟**！
-  * **深度协议动态分流**：对 VLESS+REALITY / Hysteria 2 / WireGuard 等协议，命中后通过纯 Netlink（`<50µs`）写入内核 `nftables` set / `ipset`（带 TTL），结合位掩码隔离 `ct mark`、`ip rule` 独立路由表、`rp_filter=2` 与可选 TCP RST 重连，无缝切换出口！
-* **`modify`**：UDP 负载改写（如 DNS 响应重写为 `0.0.0.0` / 自定义 IP）。
-* **`audit` 模式（旁路观察）**：仅在内存中记录审计日志，不阻断也不分流，便于策略上线前灰度验证。
+### 2. 清晰三层架构（Layer 0/1/2/3）与灵活处置
+全链路采用**四级解耦流水线**（Layer 0 全局黑白名单 → Layer 1 协议检测 → Layer 2 可编程分类器与 GeoIP 情报 → Layer 3 路由/阻断/自动加名单）：
+* **Layer 0 — 全局白名单与黑名单（Access Lists）**：支持 IPv4/IPv6、CIDR、`src:`/`dst:` 方向限定、泛域名与 `full:` 精确域名，支持 UCI 表格、批量文本文件（`/etc/opengfw/whitelist.txt` & `/etc/opengfw/blacklist.txt`，校验失败自动回滚）以及 **Layer 3 运行时自动加入黑白名单**（内存零写闪存、可配置 TTL 并防路由器自身误拉黑）。白名单拥有最高优先级，始终优先于黑名单与所有检测层。
+* **Layer 1 — 全协议深度检测**：仅按需启用被策略或 Layer 2 分类器实际引用的分析器（零冗余 CPU 开销），原生支持 **VLESS+REALITY、Hysteria 2、TUIC v5、AnyTLS、XHTTP/NaiveProxy、Mieru、Trojan、Shadowsocks/FET、WireGuard/AmneziaWG、OpenVPN、IPsec/L2TP/PPTP、SOCKS、SSH 及游戏加速器精准豁免**。
+* **Layer 2 — 可编程流量分类器 + 自动更新 GeoIP/GeoSite**：内置 `翻墙 (circumvention)`（默认白名单国内 CN IP 且仅匹配主流翻墙协议）、`游戏加速器 (accelerator)` 与 `其他 (other)` 规则，用户可自由启停/增删规则并按协议、GeoIP 国家/地区/服务类别（Cloudflare/Google/Telegram/Public DNS 等）、GeoSite、域名与 CIDR 组合匹配；支持 HTTPS 自动更新（含 SSRF/路径穿越防护）与实时 IP 归属/类别反查（统一 O(log M) 扁平区间索引）。
+* **Layer 3 — 阻断 / 多 WAN / 旁路由 IP 分流 + 可选自动加入黑白名单**：
+  * **`block` / `drop`**：内核层阻断当前流（支持 TCP RST 快速断连）；在无 `kmod-nft-queue` 的内核上自动降级为**零 kmod `AF_PACKET + nftables` 复合键 `(src . dst)` 设备级封禁**（纯 Netlink 写入，绝不误伤白名单终端）。
+  * **`route`（多 WAN / 旁路由网关 IP 策略路由 + Pre-Route DNS 预分流）**：支持按出口 WAN 接口（`wan`）或局域网旁路由/透明代理网关 IP（`gateway_ip`，内置防回环保护 + `suppress_prefixlength 0` 保护局域网直连）动态分流，支持零重连 Pre-Route DNS-to-PBR 与 TCP 4-tuple RST 快速重连。
+  * **`auto_list`**：每条 Layer 3 规则均可独立配置命中后是否自动将源/目标 IP 加入运行时黑白名单（`none / blacklist_dst / blacklist_src / whitelist_dst / whitelist_src`）。
+  * **`modify` & `audit` 模式**：支持 DNS Sinkhole 改写；`audit` 模式下严格零阻断、零改写、零修改防火墙拦截规则，确保安全灰度观察。
+* **全项目国际化（i18n）**：完整覆盖 LuCI 全部 7 大页面（**Overview、Layer 1 Detection、Layer 2 Classifier & GeoIP、Layer 3 Routing & Policies、Fine Rules & Hardening、Whitelist & Blacklist、Live Audit**）与导航菜单，内置零依赖纯 Go `po2lmo` 编译器，支持 **English / 简体中文 `zh_Hans` / 繁體中文 `zh_Hant` / 日本語 `ja`**。
 
 ### 3. 主流路由器发行版全栈兼容
-支持官方 **OpenWrt（23.05 / 24.10 / 25.12+）** 及主流第三方发行版（**iStoreOS、ImmortalWrt、LEDE**），纯静态零 CGO 编译（`CGO_ENABLED=0`），覆盖 `amd64 / arm64 / armv7 / mipsle / mips`：
+支持官方 **OpenWrt（23.05 / 24.10 / 25.12+）** 及主流第三方发行版（**iStoreOS、ImmortalWrt、LEDE**），纯静态零 CGO 编译（`CGO_ENABLED=0`），覆盖 `amd64 / arm64 / armv7 / mipsle / mips / riscv64`：
 * **双防火墙后端自动识别**：原生适配 `firewall4 (nftables)` 与传统 `firewall3 (iptables + ipset)`，绝不篡改系统 `/usr/sbin/iptables`；启动自动安全加载 Netfilter 内核模块并提供只读 **运行环境自检（Doctor）**。
 * **双包管理器与 iStoreOS 桌面集成**：同时适配新版 `apk` 与传统 `opkg`（`.ipk`），内置 `/usr/share/istore/apps/opengfw.json` 原生应用中心入口。
 * **现代 LuCI WebUI 与企业级运维工具箱**：纯 JavaScript + `rpcd`/`ubus` 架构（零额外暴露端口、原生鉴权），提供 **纯原生零 CDN SVG 实时流量与拦截趋势图**、**GeoIP/GeoSite 情报库状态与热重载面板**、**配置备份导出 & 校验后导入自动回滚**、**LAN 在线客户端自动发现（DHCP/ARP）**、**策略规则 Dry-Run 在线模拟器**、**时段/星期调度（`time_between`/`weekday_in`）**、**1 键动态拉黑 IP**、**异步有界 Webhook（HMAC-SHA256）/ Syslog SIEM 告警推送**，以及零 `curl/jq` 依赖的 `opengfwd ctl`。

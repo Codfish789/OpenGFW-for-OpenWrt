@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -50,9 +53,10 @@ type GeoUpdateResult struct {
 // GeoUpdater downloads, cryptographically/structurally validates (protobuf decode),
 // atomically swaps on disk, and hot-reloads geoip.dat and geosite.dat on schedule or on demand.
 type GeoUpdater struct {
-	hub           *Hub
-	protectedDial DialFunc
-	logger        *slog.Logger
+	hub                *Hub
+	protectedDial      DialFunc
+	logger             *slog.Logger
+	allowInsecureLocal bool // test-only hook for httptest loopback servers
 
 	mu       sync.Mutex
 	updating bool
@@ -168,6 +172,14 @@ func (u *GeoUpdater) UpdateNow(ctx context.Context) GeoUpdateResult {
 	if geoSitePath == "" {
 		geoSitePath = "/etc/opengfw/geosite.dat"
 	}
+	if err := ValidateGeoPath(geoIPPath); err != nil {
+		res.Error = fmt.Sprintf("unsafe geoip_file path: %v", err)
+		return res
+	}
+	if err := ValidateGeoPath(geoSitePath); err != nil {
+		res.Error = fmt.Sprintf("unsafe geosite_file path: %v", err)
+		return res
+	}
 
 	geoIPURLs := buildMirrorList(cfg.GeoIPURL, DefaultGeoIPMirrors)
 	geoSiteURLs := buildMirrorList(cfg.GeoSiteURL, DefaultGeoSiteMirrors)
@@ -252,23 +264,195 @@ func buildMirrorList(custom string, defaults []string) []string {
 	return urls
 }
 
+// ValidateGeoPath ensures GeoIP/GeoSite output paths stay strictly within allowed
+// router data or temporary directories and cannot traverse or follow symlinks outside them.
+func ValidateGeoPath(rawPath string) error {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return fmt.Errorf("empty path")
+	}
+	if strings.Contains(rawPath, "\x00") {
+		return fmt.Errorf("null byte in path")
+	}
+	for _, seg := range strings.FieldsFunc(rawPath, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return fmt.Errorf("path traversal '..' is not allowed")
+		}
+	}
+	if fi, err := os.Lstat(rawPath); err == nil && (fi.Mode()&os.ModeSymlink) != 0 {
+		return fmt.Errorf("symlink target is not allowed: %q", rawPath)
+	}
+	// Handle POSIX router paths consistently across Linux and Windows test hosts.
+	if strings.HasPrefix(rawPath, "/") {
+		p := posixpath.Clean(rawPath)
+		allowedPosix := []string{"/etc/opengfw/", "/var/etc/opengfw/", "/tmp/"}
+		inAllowed := false
+		for _, prefix := range allowedPosix {
+			if strings.HasPrefix(p, prefix) && len(p) > len(prefix) {
+				inAllowed = true
+				break
+			}
+		}
+		if !inAllowed {
+			return fmt.Errorf("path %q outside allowed directories (/etc/opengfw, /var/etc/opengfw, /tmp)", rawPath)
+		}
+		if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+			resolved := filepath.ToSlash(filepath.Join(resolvedDir, filepath.Base(p)))
+			okResolved := false
+			for _, prefix := range allowedPosix {
+				root := strings.TrimSuffix(prefix, "/")
+				if rr, err := filepath.EvalSymlinks(root); err == nil {
+					root = filepath.ToSlash(rr)
+				}
+				if strings.HasPrefix(resolved, root+"/") {
+					okResolved = true
+					break
+				}
+			}
+			if !okResolved {
+				return fmt.Errorf("resolved path %q escapes allowed directories", resolved)
+			}
+		}
+		return nil
+	}
+
+	clean := filepath.Clean(rawPath)
+	if !filepath.IsAbs(clean) {
+		return fmt.Errorf("path must be absolute: %q", rawPath)
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		clean = filepath.Join(resolvedDir, filepath.Base(clean))
+	}
+	tempRoot := filepath.Clean(os.TempDir())
+	if resolvedRoot, err := filepath.EvalSymlinks(tempRoot); err == nil {
+		tempRoot = resolvedRoot
+	}
+	if pathWithinDir(clean, tempRoot) {
+		return nil
+	}
+	return fmt.Errorf("path %q outside allowed directories (/etc/opengfw, /var/etc/opengfw, /tmp)", rawPath)
+}
+
+func pathWithinDir(target, dir string) bool {
+	rel, err := filepath.Rel(dir, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true // CGNAT 100.64.0.0/10
+		}
+		if ip4[0] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *GeoUpdater) validateDownloadURL(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, err
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if !u.allowInsecureLocal {
+		if scheme != "https" {
+			return nil, fmt.Errorf("refusing non-HTTPS geo URL %q", rawURL)
+		}
+	} else if scheme != "https" && scheme != "http" {
+		return nil, fmt.Errorf("unsupported URL scheme %q", scheme)
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("empty host in URL %q", rawURL)
+	}
+	if !u.allowInsecureLocal {
+		if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+			return nil, fmt.Errorf("refusing loopback geo host %q", host)
+		}
+		if ip := net.ParseIP(host); ip != nil && isBlockedSSRFIP(ip) {
+			return nil, fmt.Errorf("refusing private/loopback geo IP %q", host)
+		}
+	}
+	return parsed, nil
+}
+
+func (u *GeoUpdater) safeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	baseDial := u.protectedDial
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	if u.allowInsecureLocal {
+		return baseDial(ctx, network, address)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedSSRFIP(ip) {
+			return nil, fmt.Errorf("blocked SSRF dial to private/loopback IP %s", ip.String())
+		}
+		return baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, ipa := range ips {
+		if isBlockedSSRFIP(ipa.IP) {
+			lastErr = fmt.Errorf("blocked SSRF dial to resolved private/loopback IP %s for %s", ipa.IP.String(), host)
+			continue
+		}
+		conn, dialErr := baseDial(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no public IP resolved for %s", host)
+	}
+	return nil, lastErr
+}
+
 func (u *GeoUpdater) downloadAndValidate(ctx context.Context, urls []string, validate func([]byte) (int, error)) ([]byte, string, error) {
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
-	}
-	if u.protectedDial != nil {
-		tr.DialContext = u.protectedDial
+		DialContext:           u.safeDialContext,
 	}
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			if _, err := u.validateDownloadURL(req.URL.String()); err != nil {
+				return fmt.Errorf("blocked redirect target: %w", err)
+			}
+			return nil
+		},
 	}
 
 	var lastErr error
 	for _, rawURL := range urls {
-		if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
+		if _, err := u.validateDownloadURL(rawURL); err != nil {
+			lastErr = err
 			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -309,11 +493,30 @@ func (u *GeoUpdater) downloadAndValidate(ctx context.Context, urls []string, val
 }
 
 func atomicWriteFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := ValidateGeoPath(path); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".opengfw-geo-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

@@ -22,6 +22,28 @@
   expr: is_private(ip.dst) && port.src != 53 && port.dst != 53
 
 # ---------------------------------------------------------------------------
+# 1a. Layer-2 Category -> Layer-3 Routing / Enforcement + Optional Auto-List
+#     Evaluates Layer-2 classifier categories (circumvention / accelerator / other / custom).
+#     Optional `auto_list` (`none|blacklist_dst|blacklist_src|whitelist_dst|whitelist_src`)
+#     dynamically feeds matched IPs into Layer-0 Access Lists in RAM (zero flash wear).
+# ---------------------------------------------------------------------------
+- name: category-circumvention
+  protocol: classify
+  action: block
+  # auto_list: blacklist_dst       # Optional: auto-add matched proxy server IP to Layer-0 blacklist
+  # auto_list_ttl: 24h             # 0 = until daemon reload/restart
+  log: true
+  expr: classify.detected == true && classify.category == "circumvention"
+
+- name: category-accelerator
+  protocol: classify
+  action: allow
+  # auto_list: whitelist_dst       # Optional: auto-whitelist verified game accelerator relay IP
+  # auto_list_ttl: 12h
+  log: true
+  expr: classify.detected == true && classify.category == "accelerator"
+
+# ---------------------------------------------------------------------------
 # 1b. Game Accelerator & Native Game Protocol Exemption (Zero False Positives)
 #     Matches UU, Leigod, Qiyou, XunYou, Biubiu, Tencent, GearUP, ExitLag, KCP, RakNet, Steam SDR.
 #     Change `action: allow` to `action: route` + `route_target: wan2` to steer games onto a gaming WAN!

@@ -258,6 +258,9 @@ func (h *Hub) AddAutoAccessIP(kind, scope string, ip net.IP, reason string, ttl 
 		return false
 	}
 	if kind == "blacklist" {
+		if scope == "src" && h.isRouterLocalIP(ip) {
+			return false
+		}
 		if scope == "dst" && h.IsPrivateOrLocal(ip) {
 			return false
 		}

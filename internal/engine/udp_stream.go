@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	"github.com/google/gopacket"
@@ -221,12 +222,44 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.Ver
 			s.worker.recordLogMatches(s.meta, res.LogMatches, s.loggedRule, s.policy.Mode())
 		}
 		if res.Action == protocol.ActionModify {
+			mode := s.policy.Mode()
+			enforced := mode != protocol.ModeAudit
+			autoTag := s.worker.applyAutoList(s.meta, res.AutoList, res.AutoListTTL, res.RuleName, enforced)
+			detail := appendDetailTag(res.Detail, autoTag)
+			if s.worker.audit != nil || s.worker.notifier != nil {
+				geoCountry, geoTags := s.worker.enrichGeo(s.meta.DstIP)
+				ev := pkgaudit.Event{
+					Timestamp:        time.Now(),
+					Transport:        s.meta.Proto.String(),
+					SrcIP:            s.meta.SrcIP.String(),
+					SrcPort:          s.meta.SrcPort,
+					DstIP:            s.meta.DstIP.String(),
+					DstPort:          s.meta.DstPort,
+					DetectedProtocol: res.DetectedProtocol,
+					Category:         res.Category,
+					GeoCountry:       geoCountry,
+					GeoTags:          geoTags,
+					RuleName:         res.RuleName,
+					Action:           protocol.ActionModify.String(),
+					Enforced:         enforced,
+					Detail:           detail,
+					Mode:             mode,
+				}
+				if s.worker.audit != nil {
+					s.worker.audit.Record(ev)
+					s.worker.audit.IncDisposition(protocol.ActionModify, res.DetectedProtocol, "", enforced)
+					s.worker.audit.IncCategory(res.Category)
+				}
+				if s.worker.notifier != nil {
+					s.worker.notifier.Emit(ev)
+				}
+			}
+			if !enforced {
+				return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+			}
 			if res.Modifier != nil {
 				rewritten, err := res.Modifier.Rewrite(payload)
 				if err == nil && len(rewritten) > 0 {
-					if s.worker.audit != nil {
-						s.worker.audit.IncDisposition(protocol.ActionModify, res.DetectedProtocol, "", true)
-					}
 					return protocol.VerdictDecision{
 						Verdict:         protocol.VerdictAcceptModify,
 						ModifiedPayload: rewritten,

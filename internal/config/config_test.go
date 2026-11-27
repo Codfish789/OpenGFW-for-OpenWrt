@@ -61,3 +61,32 @@ func TestConfigRejectsPathTraversalAndOutOfMaskMark(t *testing.T) {
 		t.Fatalf("expected validation failure on mark outside routing.mark_mask")
 	}
 }
+
+func TestConfigRejectsUnauthenticatedNonLoopbackAPIAndUnsafeGeoPath(t *testing.T) {
+	cfg := Default()
+	cfg.API.ListenAddr = "0.0.0.0:18080"
+	cfg.API.AuthToken = ""
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected non-loopback listen_addr without auth_token to be rejected")
+	}
+	cfg.API.AuthToken = "short"
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected non-loopback listen_addr with <16 char auth_token to be rejected")
+	}
+	cfg.API.AuthToken = "strong-router-token-123456"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected non-loopback listen_addr with strong auth_token to pass, got: %v", err)
+	}
+
+	cfgLoop := Default()
+	cfgLoop.API.ListenAddr = "127.0.0.1:18080"
+	if err := cfgLoop.Validate(); err != nil {
+		t.Fatalf("expected loopback listen_addr without auth_token to pass, got: %v", err)
+	}
+
+	cfgGeo := Default()
+	cfgGeo.Intel.GeoIPFile = "/etc/shadow"
+	if err := cfgGeo.Validate(); err == nil {
+		t.Fatalf("expected unsafe geoip_file /etc/shadow to be rejected")
+	}
+}

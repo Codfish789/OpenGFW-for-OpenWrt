@@ -98,3 +98,66 @@ func TestAsyncWebhookAndSyslogDispatcherWithCooldown(t *testing.T) {
 		t.Fatalf("unexpected notifier stats: %+v", st)
 	}
 }
+
+func TestNotifierHotReloadAndRedirectBlocked(t *testing.T) {
+	var hits1, hits2, secretHits atomic.Int32
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits1.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv1.Close()
+
+	secretTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		secretHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer secretTarget.Close()
+
+	srvRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, secretTarget.URL, http.StatusFound)
+	}))
+	defer srvRedirect.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits2.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv2.Close()
+
+	// Start disabled, hot-reload to srv1, then hot-reload to srvRedirect (must NOT follow 302!), then to srv2.
+	d := NewDispatcher(config.NotifyConfig{Enabled: false}, nil, nil)
+	defer d.Close()
+
+	d.Reload(config.NotifyConfig{Enabled: true, WebhookURL: srv1.URL, Actions: []string{"block"}, Cooldown: time.Minute, Timeout: 2 * time.Second})
+	ev := pkgaudit.Event{Action: "block", RuleName: "r1", SrcIP: "192.168.1.2", DstIP: "1.2.3.4"}
+	d.Emit(ev)
+	deadline := time.Now().Add(2 * time.Second)
+	for hits1.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if hits1.Load() != 1 {
+		t.Fatalf("expected srv1 to receive 1 hit after Reload, got %d", hits1.Load())
+	}
+
+	// Reload to redirect server -> must NOT follow redirect to secretTarget!
+	d.Reload(config.NotifyConfig{Enabled: true, WebhookURL: srvRedirect.URL, Actions: []string{"block"}, Cooldown: time.Minute, Timeout: 2 * time.Second})
+	d.Emit(ev)
+	deadline = time.Now().Add(2 * time.Second)
+	for d.Stats().Errors < 1 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if secretHits.Load() != 0 {
+		t.Fatalf("webhook client followed HTTP redirect (SSRF risk)!")
+	}
+
+	// Reload to srv2 -> must deliver to srv2 without restarting dispatcher.
+	d.Reload(config.NotifyConfig{Enabled: true, WebhookURL: srv2.URL, Actions: []string{"block"}, Cooldown: time.Minute, Timeout: 2 * time.Second})
+	d.Emit(ev)
+	deadline = time.Now().Add(2 * time.Second)
+	for hits2.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if hits2.Load() != 1 {
+		t.Fatalf("expected srv2 to receive 1 hit after second Reload, got %d", hits2.Load())
+	}
+}

@@ -35,6 +35,60 @@ func (a *Analyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
 	return &stream{ctx: ctx}
 }
 
+type appRecordTracker struct {
+	hdr   [5]byte
+	hLen  int
+	rem   int
+	inApp bool
+	recSz int
+	bad   bool
+}
+
+func (t *appRecordTracker) consume(data []byte) []int {
+	if t.bad || len(data) == 0 {
+		return nil
+	}
+	var out []int
+	for len(data) > 0 {
+		if t.rem > 0 {
+			n := t.rem
+			if n > len(data) {
+				n = len(data)
+			}
+			t.rem -= n
+			data = data[n:]
+			if t.rem == 0 && t.inApp {
+				out = append(out, t.recSz)
+			}
+			continue
+		}
+		need := 5 - t.hLen
+		if len(data) < need {
+			copy(t.hdr[t.hLen:], data)
+			t.hLen += len(data)
+			break
+		}
+		copy(t.hdr[t.hLen:], data[:need])
+		data = data[need:]
+		t.hLen = 0
+
+		ct := t.hdr[0]
+		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 || t.hdr[2] > 0x04 {
+			t.bad = true
+			break
+		}
+		recLen := int(binary.BigEndian.Uint16(t.hdr[3:5]))
+		if recLen == 0 || recLen > 18432 {
+			t.bad = true
+			break
+		}
+		t.inApp = (ct == tlsanalyzer.RecordAppData)
+		t.recSz = recLen
+		t.rem = recLen
+	}
+	return out
+}
+
 type stream struct {
 	ctx            pkganalyzer.Context
 	chBuf          []byte
@@ -49,6 +103,8 @@ type stream struct {
 	clientAppSizes []int
 	serverAppCount int
 	serverAppSizes []int
+	cTrack         appRecordTracker
+	sTrack         appRecordTracker
 	emitted        bool
 }
 
@@ -108,8 +164,13 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		return nil, false
 	}
 
-	// Stage 2: Observe TLS ApplicationData record-size sequence after handshake.
-	recSizes := extractAppDataRecordLengths(data)
+	// Stage 2: Observe TLS ApplicationData record-size sequence across TCP segments after handshake.
+	var recSizes []int
+	if dir == pkganalyzer.DirServerToClient {
+		recSizes = s.sTrack.consume(data)
+	} else {
+		recSizes = s.cTrack.consume(data)
+	}
 	if len(recSizes) == 0 {
 		return nil, false
 	}
@@ -226,24 +287,6 @@ func (s *stream) Close(_ bool) *protocol.PropUpdate {
 }
 
 func extractAppDataRecordLengths(data []byte) []int {
-	var out []int
-	pos := 0
-	for pos+5 <= len(data) {
-		ct := data[pos]
-		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
-			break
-		}
-		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
-		if recLen == 0 || recLen > 18432 {
-			break
-		}
-		if ct == tlsanalyzer.RecordAppData {
-			out = append(out, recLen)
-		}
-		if pos+5+recLen > len(data) {
-			break
-		}
-		pos += 5 + recLen
-	}
-	return out
+	var t appRecordTracker
+	return t.consume(data)
 }

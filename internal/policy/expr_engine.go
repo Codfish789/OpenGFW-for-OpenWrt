@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	pkgmod "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
@@ -94,11 +95,26 @@ func (e *ExprEngine) SetNowFunc(fn func() time.Time) {
 var _ pkgpolicy.Engine = (*ExprEngine)(nil)
 
 // Compile validates and compiles YAML RuleSpecs into an immutable ExprEngine.
+// For selective Layer-1 analyzer pruning based on Layer-2 classifier rules, use CompileWithClassifier.
 func Compile(
 	specs []RuleSpec,
 	availAnalyzers []pkganalyzer.Analyzer,
 	availModifiers []pkgmod.Modifier,
 	intelHub pkgintel.Hub,
+	initialMode protocol.Mode,
+	logger *slog.Logger,
+) (*ExprEngine, error) {
+	return CompileWithClassifier(specs, availAnalyzers, availModifiers, intelHub, nil, initialMode, logger)
+}
+
+// CompileWithClassifier compiles YAML RuleSpecs into an immutable ExprEngine and activates
+// only the Layer-1 analyzers actually referenced by policy rules and enabled Layer-2 classifier rules.
+func CompileWithClassifier(
+	specs []RuleSpec,
+	availAnalyzers []pkganalyzer.Analyzer,
+	availModifiers []pkgmod.Modifier,
+	intelHub pkgintel.Hub,
+	clsEng *classifier.Engine,
 	initialMode protocol.Mode,
 	logger *slog.Logger,
 ) (*ExprEngine, error) {
@@ -333,9 +349,17 @@ func Compile(
 
 		for id := range visitor.ids {
 			if id == "classify" {
-				// Layer-2 classification rules consume all Layer-1 detection analyzers.
-				for _, a := range availAnalyzers {
-					neededAnalyzers[a.Name()] = a
+				// Activate only the Layer-1 analyzers required by enabled Layer-2 classifier rules.
+				if clsEng != nil {
+					for _, reqName := range clsEng.RequiredAnalyzers() {
+						if a, ok := anMap[reqName]; ok {
+							neededAnalyzers[reqName] = a
+						}
+					}
+				} else {
+					for _, a := range availAnalyzers {
+						neededAnalyzers[a.Name()] = a
+					}
 				}
 				if cr.protocolTag == "" {
 					cr.protocolTag = "classify"

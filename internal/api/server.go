@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -100,7 +101,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.Path != "/api/v1/healthz" && s.cfg.AuthToken != "" {
 			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if got != s.cfg.AuthToken {
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.AuthToken)) != 1 {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
 			}
@@ -127,7 +128,7 @@ func (s *Server) Start() error {
 		if err != nil {
 			return err
 		}
-		_ = os.Chmod(s.cfg.UnixSocket, 0o660)
+		_ = os.Chmod(s.cfg.UnixSocket, 0o600)
 		s.sockPath = s.cfg.UnixSocket
 		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 		s.servers = append(s.servers, srv)

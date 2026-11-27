@@ -284,9 +284,15 @@ func (s *tcpStream) Close(_ bool) *protocol.PropUpdate {
 	if len(s.buf) >= 16 {
 		m := AnalyzeTCP(s.buf)
 		s.buf = nil
+		yes := m.IsFullyEncrypted
+		reason := ""
+		if yes && s.ctx.Intel != nil && s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()) {
+			yes = false
+			reason = "p2p_pcdn_fanout"
+		}
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
-			Props: protocol.Props{"yes": m.IsFullyEncrypted, "popcount": m.PopCount, "entropy": m.ShannonEntropy},
+			Props: protocol.Props{"yes": yes, "suspect": m.IsFullyEncrypted, "reason": reason, "popcount": m.PopCount, "entropy": m.ShannonEntropy},
 		}
 	}
 	s.buf = nil

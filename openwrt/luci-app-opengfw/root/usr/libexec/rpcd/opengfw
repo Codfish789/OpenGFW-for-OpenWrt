@@ -198,6 +198,11 @@ EOF
 				json_load "$input"
 				json_get_var kind kind "whitelist"
 				json_get_var content content ""
+				content_len="$(printf '%s' "$content" | wc -c)"
+				if [ "${content_len:-0}" -gt 524288 ]; then
+					echo '{"error":"content exceeds 512 KB flash safety cap"}'
+					exit 0
+				fi
 				case "$kind" in
 					whitelist|blacklist)
 						target="/etc/opengfw/${kind}.txt"
@@ -256,6 +261,11 @@ EOF
 				read -r input
 				json_load "$input"
 				json_get_var content content ""
+				content_len="$(printf '%s' "$content" | wc -c)"
+				if [ "${content_len:-0}" -gt 524288 ]; then
+					echo '{"error":"custom rules exceed 512 KB flash safety cap"}'
+					exit 0
+				fi
 				mkdir -p /var/etc/opengfw /etc/opengfw
 				[ -f /etc/opengfw/custom-rules.yaml ] && cp -f /etc/opengfw/custom-rules.yaml /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
 				printf '%s\n' "$content" > /etc/opengfw/custom-rules.yaml

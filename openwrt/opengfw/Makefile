@@ -27,16 +27,16 @@ define Package/opengfw
   SUBMENU:=Firewall
   TITLE:=OpenGFW-for-OpenWrt DPI & Multi-WAN Policy Firewall
   URL:=https://github.com/Codfish789/OpenGFW-for-OpenWrt
-  DEPENDS:=$(GO_ARCH_DEPENDS) +kmod-nfnetlink-queue +kmod-nf-conntrack-netlink +ip-full +(PACKAGE_firewall4):kmod-nft-queue +(PACKAGE_firewall):iptables-mod-nfqueue +(PACKAGE_firewall):ipset
+  DEPENDS:=$(GO_ARCH_DEPENDS) +ip-full
   CONFLICTS:=
 endef
 
 define Package/opengfw/description
-  OpenGFW-for-OpenWrt is an enterprise-grade, deeply decoupled Linux NFQUEUE DPI
+  OpenGFW-for-OpenWrt is an enterprise-grade, deeply decoupled 3-layer DPI
   and multi-WAN policy-based routing firewall for OpenWrt, iStoreOS, ImmortalWrt,
-  and LEDE. Supports enhanced detection of VLESS+REALITY, Hysteria 2, Shadowsocks,
-  VMess, Trojan, WireGuard, OpenVPN, IPsec, SOCKS, and SSH with either blocking
-  or dynamic alternate-WAN routing.
+  and LEDE. Supports inline Linux NFQUEUE (install optional kmod-nfnetlink-queue
+  and kmod-nft-queue / iptables-mod-nfqueue) as well as automatic zero-kmod
+  AF_PACKET + nftables fallback on stock or custom router kernels.
 endef
 
 define Package/opengfw/conffiles

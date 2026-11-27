@@ -116,6 +116,7 @@ func loadAndCompilePolicy(
 	cfg *config.Config,
 	rulesPath string,
 	intelHub *intel.Hub,
+	clsEng *classifier.Engine,
 	logger *slog.Logger,
 ) (*policy.ExprEngine, error) {
 	if rulesPath == "" {
@@ -143,7 +144,7 @@ func loadAndCompilePolicy(
 	}
 
 	mods := []pkgmod.Modifier{&modifiers.DNSRewriteModifier{}}
-	return policy.Compile(specs, analyzers.DefaultRegistry(), mods, intelHub, cfg.Mode, logger)
+	return policy.CompileWithClassifier(specs, analyzers.DefaultRegistry(), mods, intelHub, clsEng, cfg.Mode, logger)
 }
 
 func cmdValidate(args []string) error {
@@ -167,10 +168,11 @@ func cmdValidate(args []string) error {
 	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {
 		return fmt.Errorf("validate geoip/geosite databases: %w", err)
 	}
-	if _, err := classifier.NewEngine(cfg.Classifier); err != nil {
+	clsEng, err := classifier.NewEngine(cfg.Classifier)
+	if err != nil {
 		return fmt.Errorf("validate layer-2 classifier rules: %w", err)
 	}
-	pol, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
+	pol, err := loadAndCompilePolicy(cfg, *rulesPath, hub, clsEng, logger)
 	if err != nil {
 		return err
 	}
@@ -237,7 +239,7 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return fmt.Errorf("compile layer-2 classifier: %w", err)
 	}
-	curPolicy, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
+	curPolicy, err := loadAndCompilePolicy(cfg, *rulesPath, hub, curClassifier, logger)
 	if err != nil {
 		return fmt.Errorf("compile policy: %w", err)
 	}
@@ -284,10 +286,11 @@ func cmdRun(args []string) error {
 				return err
 			}
 		}
-		newPol, err := loadAndCompilePolicy(newCfg, *rulesPath, hub, logger)
+		newPol, err := loadAndCompilePolicy(newCfg, *rulesPath, hub, newCls, logger)
 		if err != nil {
 			return err
 		}
+		notifier.Reload(newCfg.Notify)
 		polMu.Lock()
 		curClassifier = newCls
 		curPolicy = newPol
@@ -348,6 +351,7 @@ func cmdRun(args []string) error {
 	defer stop()
 
 	geoUpdater.Start(ctx)
+	hub.StartCleanup(ctx)
 
 	// Sample 10-second telemetry deltas into in-memory ring buffer for LuCI trend graphs (zero flash wear).
 	go func() {

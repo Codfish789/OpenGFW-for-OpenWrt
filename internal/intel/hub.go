@@ -116,7 +116,8 @@ type Hub struct {
 	protectedDial DialFunc
 	resolver      *net.Resolver
 	cdnNets       []*net.IPNet
-	verifySem     chan struct{} // caps concurrent upstream lookups to prevent worker-starvation DoS
+	localIfaceIPs map[string]struct{} // router's own interface IPs (protected from blacklist_src lockout)
+	verifySem     chan struct{}       // caps concurrent upstream lookups to prevent worker-starvation DoS
 
 	dnsMu         sync.RWMutex
 	ipIndex       map[string]*ipRecord
@@ -236,6 +237,7 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		protectedDial: protectedDial,
 		resolver:      res,
 		cdnNets:       cdnNets,
+		localIfaceIPs: discoverLocalInterfaceIPs(),
 		verifySem:      make(chan struct{}, 8),
 		ipIndex:        make(map[string]*ipRecord, 256),
 		dynCDNPrefix:   make(map[string]time.Time, 64),
@@ -1732,6 +1734,182 @@ func domainsShareRegistrableOrMatch(a, b string) bool {
 	}
 	// Compare effective second-level domain (e.g., api.apple.com vs cdn.apple.com)
 	return baseZone(a) != "" && baseZone(a) == baseZone(b)
+}
+
+func discoverLocalInterfaceIPs() map[string]struct{} {
+	out := make(map[string]struct{}, 8)
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return out
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+			out[ipNet.IP.String()] = struct{}{}
+		}
+	}
+	return out
+}
+
+// isRouterLocalIP reports whether ip is loopback, link-local, multicast, unspecified,
+// or one of this router's own local interface addresses (must never be auto-blacklisted).
+func (h *Hub) isRouterLocalIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	if h != nil && len(h.localIfaceIPs) > 0 {
+		if _, ok := h.localIfaceIPs[ip.String()]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// StartCleanup periodically sweeps expired entries from all bounded runtime caches
+// so stale blocklist/auto-list/DNS/tracker entries free memory even during idle periods.
+func (h *Hub) StartCleanup(ctx context.Context) {
+	if h == nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.SweepExpired(time.Now())
+			}
+		}
+	}()
+}
+
+// SweepExpired prunes expired entries across runtime maps safely without blocking traffic.
+func (h *Hub) SweepExpired(now time.Time) {
+	if h == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	h.blockMu.Lock()
+	for k, e := range h.blocked {
+		if now.After(e.ExpiresAt) {
+			delete(h.blocked, k)
+		}
+	}
+	h.blockMu.Unlock()
+
+	h.autoListMu.Lock()
+	for k, e := range h.autoWhitelist {
+		if autoEntryExpired(e, now) {
+			delete(h.autoWhitelist, k)
+		}
+	}
+	for k, e := range h.autoBlacklist {
+		if autoEntryExpired(e, now) {
+			delete(h.autoBlacklist, k)
+		}
+	}
+	h.autoListMu.Unlock()
+
+	h.dnsMu.Lock()
+	for ipKey, rec := range h.ipIndex {
+		for dom, exp := range rec.domains {
+			if now.After(exp) {
+				delete(rec.domains, dom)
+			}
+		}
+		if len(rec.domains) == 0 {
+			delete(h.ipIndex, ipKey)
+		}
+	}
+	for p, exp := range h.dynCDNPrefix {
+		if now.After(exp) {
+			delete(h.dynCDNPrefix, p)
+		}
+	}
+	h.dnsMu.Unlock()
+
+	h.verifyMu.Lock()
+	for k, e := range h.verifyCache {
+		if now.After(e.expiresAt) {
+			delete(h.verifyCache, k)
+		}
+	}
+	h.verifyMu.Unlock()
+
+	h.ptrMu.Lock()
+	for k, e := range h.ptrCache {
+		if now.After(e.expiresAt) {
+			delete(h.ptrCache, k)
+		}
+	}
+	h.ptrMu.Unlock()
+
+	h.akamaiPoPMu.Lock()
+	for k, e := range h.akamaiPoPZones {
+		if now.After(e.expiresAt) {
+			delete(h.akamaiPoPZones, k)
+		}
+	}
+	h.akamaiPoPMu.Unlock()
+
+	h.lookupMu.Lock()
+	for k, e := range h.lookupCache {
+		if now.After(e.expiresAt) {
+			delete(h.lookupCache, k)
+		}
+	}
+	h.lookupMu.Unlock()
+
+	hopCutoff := now.Add(-h.cfg.PortHopWindow)
+	h.hopMu.Lock()
+	for k, tr := range h.hopTrackers {
+		if tr.lastTouch.Before(hopCutoff) {
+			delete(h.hopTrackers, k)
+		}
+	}
+	h.hopMu.Unlock()
+
+	splitCutoff := now.Add(-2 * time.Minute)
+	h.splitMu.Lock()
+	for k, obs := range h.splitPairs {
+		if obs.lastTouch.Before(splitCutoff) {
+			delete(h.splitPairs, k)
+		}
+	}
+	h.splitMu.Unlock()
+
+	fanCutoff := now.Add(-120 * time.Second)
+	h.fanoutMu.Lock()
+	for k, tr := range h.fanoutTrackers {
+		if tr.lastTouch.Before(fanCutoff) {
+			delete(h.fanoutTrackers, k)
+		}
+	}
+	h.fanoutMu.Unlock()
+
+	sockCutoff := now.Add(-60 * time.Second)
+	h.udpSockMu.Lock()
+	for k, tr := range h.udpSockTrackers {
+		if tr.lastTouch.Before(sockCutoff) {
+			delete(h.udpSockTrackers, k)
+		}
+	}
+	h.udpSockMu.Unlock()
+
+	h.accelSessMu.Lock()
+	for k, sess := range h.accelSessions {
+		if now.After(sess.expiresAt) {
+			delete(h.accelSessions, k)
+		}
+	}
+	h.accelSessMu.Unlock()
 }
 
 func baseZone(d string) string {

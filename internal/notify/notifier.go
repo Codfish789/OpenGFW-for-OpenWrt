@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -37,11 +38,14 @@ type Stats struct {
 // Webhook (HTTP/HTTPS JSON) and/or RFC 3164 UDP Syslog endpoints using a strictly
 // bounded non-blocking queue and per-flow cooldown deduplication.
 type Dispatcher struct {
+	mu      sync.RWMutex
 	cfg     config.NotifyConfig
 	logger  *slog.Logger
 	dial    DialFunc
 	client  *http.Client
 	actions map[string]struct{}
+	started bool
+	closed  bool
 
 	ch   chan pkgaudit.Event
 	stop chan struct{}
@@ -56,17 +60,15 @@ type Dispatcher struct {
 	errs    atomic.Uint64
 }
 
-// NewDispatcher constructs an asynchronous bounded alert dispatcher.
-func NewDispatcher(cfg config.NotifyConfig, dial DialFunc, logger *slog.Logger) *Dispatcher {
-	if logger == nil {
-		logger = slog.Default()
-	}
+func normalizeNotifyConfig(cfg config.NotifyConfig) (config.NotifyConfig, map[string]struct{}) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 3 * time.Second
 	}
 	if cfg.Cooldown <= 0 {
 		cfg.Cooldown = 60 * time.Second
 	}
+	cfg.WebhookURL = strings.TrimSpace(cfg.WebhookURL)
+	cfg.SyslogAddr = strings.TrimSpace(cfg.SyslogAddr)
 	actSet := make(map[string]struct{}, len(cfg.Actions))
 	for _, a := range cfg.Actions {
 		a = strings.ToLower(strings.TrimSpace(a))
@@ -78,42 +80,94 @@ func NewDispatcher(cfg config.NotifyConfig, dial DialFunc, logger *slog.Logger) 
 		actSet["block"] = struct{}{}
 		actSet["route"] = struct{}{}
 	}
+	return cfg, actSet
+}
 
+func newWebhookClient(timeout time.Duration, dial DialFunc) *http.Client {
 	tr := &http.Transport{
 		MaxIdleConns:        4,
 		IdleConnTimeout:     30 * time.Second,
-		TLSHandshakeTimeout: cfg.Timeout,
+		TLSHandshakeTimeout: timeout,
 	}
 	if dial != nil {
 		tr.DialContext = dial
 	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		// Do not follow HTTP redirects on POST webhooks to prevent SSRF pivots to local admin services.
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
+// NewDispatcher constructs an asynchronous bounded alert dispatcher.
+func NewDispatcher(cfg config.NotifyConfig, dial DialFunc, logger *slog.Logger) *Dispatcher {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cfg, actSet := normalizeNotifyConfig(cfg)
 	d := &Dispatcher{
 		cfg:      cfg,
 		logger:   logger,
 		dial:     dial,
-		client:   &http.Client{Timeout: cfg.Timeout, Transport: tr},
+		client:   newWebhookClient(cfg.Timeout, dial),
 		actions:  actSet,
 		ch:       make(chan pkgaudit.Event, 64),
 		stop:     make(chan struct{}),
 		cooldown: make(map[string]time.Time, 64),
 	}
 	if cfg.Enabled && (cfg.WebhookURL != "" || cfg.SyslogAddr != "") {
+		d.started = true
 		d.wg.Add(1)
 		go d.loop()
 	}
 	return d
 }
 
+// Reload atomically applies updated Webhook/Syslog settings without restarting the daemon.
+func (d *Dispatcher) Reload(cfg config.NotifyConfig) {
+	if d == nil {
+		return
+	}
+	cfg, actSet := normalizeNotifyConfig(cfg)
+	client := newWebhookClient(cfg.Timeout, d.dial)
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.cfg = cfg
+	d.actions = actSet
+	d.client = client
+	if !d.started && cfg.Enabled && (cfg.WebhookURL != "" || cfg.SyslogAddr != "") {
+		d.started = true
+		d.wg.Add(1)
+		go d.loop()
+	}
+	d.mu.Unlock()
+
+	d.cdMu.Lock()
+	d.cooldown = make(map[string]time.Time, 64)
+	d.cdMu.Unlock()
+}
+
 // Emit enqueues an audit event without ever blocking DPI workers.
 func (d *Dispatcher) Emit(ev pkgaudit.Event) {
-	if d == nil || !d.cfg.Enabled || (d.cfg.WebhookURL == "" && d.cfg.SyslogAddr == "") {
+	if d == nil {
 		return
 	}
-	if _, ok := d.actions[strings.ToLower(ev.Action)]; !ok {
+	d.mu.RLock()
+	enabled := d.cfg.Enabled && (d.cfg.WebhookURL != "" || d.cfg.SyslogAddr != "")
+	_, ok := d.actions[strings.ToLower(ev.Action)]
+	cooldownDur := d.cfg.Cooldown
+	d.mu.RUnlock()
+	if !enabled || !ok {
 		return
 	}
-	if !d.allowCooldown(ev) {
+	if !d.allowCooldown(ev, cooldownDur) {
 		return
 	}
 	select {
@@ -123,7 +177,7 @@ func (d *Dispatcher) Emit(ev pkgaudit.Event) {
 	}
 }
 
-func (d *Dispatcher) allowCooldown(ev pkgaudit.Event) bool {
+func (d *Dispatcher) allowCooldown(ev pkgaudit.Event, cooldownDur time.Duration) bool {
 	now := time.Now()
 	key := ev.RuleName + "|" + ev.SrcIP + "|" + ev.DstIP + "|" + ev.Action
 
@@ -149,7 +203,7 @@ func (d *Dispatcher) allowCooldown(ev pkgaudit.Event) bool {
 			}
 		}
 	}
-	d.cooldown[key] = now.Add(d.cfg.Cooldown)
+	d.cooldown[key] = now.Add(cooldownDur)
 	return true
 }
 
@@ -166,16 +220,24 @@ func (d *Dispatcher) loop() {
 }
 
 func (d *Dispatcher) deliver(ev pkgaudit.Event) {
-	if d.cfg.WebhookURL != "" {
-		if err := d.sendWebhook(ev); err != nil {
+	d.mu.RLock()
+	cfg := d.cfg
+	client := d.client
+	d.mu.RUnlock()
+
+	if !cfg.Enabled {
+		return
+	}
+	if cfg.WebhookURL != "" {
+		if err := d.sendWebhook(ev, cfg, client); err != nil {
 			d.errs.Add(1)
 			d.logger.Warn("webhook alert delivery failed", slog.Any("err", err))
 		} else {
 			d.sent.Add(1)
 		}
 	}
-	if d.cfg.SyslogAddr != "" {
-		if err := d.sendSyslog(ev); err != nil {
+	if cfg.SyslogAddr != "" {
+		if err := d.sendSyslog(ev, cfg); err != nil {
 			d.errs.Add(1)
 			d.logger.Warn("syslog alert delivery failed", slog.Any("err", err))
 		} else {
@@ -184,7 +246,7 @@ func (d *Dispatcher) deliver(ev pkgaudit.Event) {
 	}
 }
 
-func (d *Dispatcher) sendWebhook(ev pkgaudit.Event) error {
+func (d *Dispatcher) sendWebhook(ev pkgaudit.Event, cfg config.NotifyConfig, client *http.Client) error {
 	summary := fmt.Sprintf("[OpenGFW] %s %s %s:%d -> %s:%d (rule=%s proto=%s target=%s %s)",
 		strings.ToUpper(ev.Action), ev.Transport, ev.SrcIP, ev.SrcPort, ev.DstIP, ev.DstPort,
 		ev.RuleName, ev.DetectedProtocol, ev.RouteTarget, ev.Detail)
@@ -200,34 +262,35 @@ func (d *Dispatcher) sendWebhook(ev pkgaudit.Event) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, d.cfg.WebhookURL, bytes.NewReader(raw))
+	req, err := http.NewRequest(http.MethodPost, cfg.WebhookURL, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", "OpenGFW-for-OpenWrt-Alert")
-	if d.cfg.WebhookSecret != "" {
-		mac := hmac.New(sha256.New, []byte(d.cfg.WebhookSecret))
+	if cfg.WebhookSecret != "" {
+		mac := hmac.New(sha256.New, []byte(cfg.WebhookSecret))
 		mac.Write(raw)
 		req.Header.Set("X-OpenGFW-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
-	resp, err := d.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
 
-func (d *Dispatcher) sendSyslog(ev pkgaudit.Event) error {
-	addr := strings.TrimSpace(d.cfg.SyslogAddr)
+func (d *Dispatcher) sendSyslog(ev pkgaudit.Event, cfg config.NotifyConfig) error {
+	addr := strings.TrimSpace(cfg.SyslogAddr)
 	if !strings.Contains(addr, ":") {
 		addr = net.JoinHostPort(addr, "514")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), d.cfg.Timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
 	defer cancel()
 
 	var conn net.Conn
@@ -242,7 +305,7 @@ func (d *Dispatcher) sendSyslog(ev pkgaudit.Event) error {
 		return err
 	}
 	defer conn.Close()
-	_ = conn.SetWriteDeadline(time.Now().Add(d.cfg.Timeout))
+	_ = conn.SetWriteDeadline(time.Now().Add(cfg.Timeout))
 
 	ts := ev.Timestamp
 	if ts.IsZero() {
@@ -261,8 +324,11 @@ func (d *Dispatcher) Stats() Stats {
 	if d == nil {
 		return Stats{}
 	}
+	d.mu.RLock()
+	enabled := d.cfg.Enabled && (d.cfg.WebhookURL != "" || d.cfg.SyslogAddr != "")
+	d.mu.RUnlock()
 	return Stats{
-		Enabled: d.cfg.Enabled && (d.cfg.WebhookURL != "" || d.cfg.SyslogAddr != ""),
+		Enabled: enabled,
 		Sent:    d.sent.Load(),
 		Dropped: d.dropped.Load(),
 		Errors:  d.errs.Load(),
@@ -275,6 +341,9 @@ func (d *Dispatcher) Close() {
 		return
 	}
 	d.once.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		d.mu.Unlock()
 		close(d.stop)
 		d.wg.Wait()
 	})

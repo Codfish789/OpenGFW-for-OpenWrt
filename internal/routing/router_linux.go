@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -28,6 +29,7 @@ var safeNameRe = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 type linuxBackend struct {
 	useNFT  bool
 	logger  *slog.Logger
+	nlMu    sync.Mutex
 	nftConn *nftables.Conn
 }
 
@@ -197,7 +199,17 @@ func (b *linuxBackend) setLooseRPFilter(dev string) {
 	}
 }
 
+func (b *linuxBackend) ensureMainSuppressRule() {
+	// Ensure direct connected LAN/subnet routes in the main table (prefixlen > 0) always
+	// take precedence over PBR default routes (priority 1000+), preventing LAN isolation.
+	for _, fam := range []string{"-4", "-6"} {
+		_ = runCmd("ip", fam, "rule", "del", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
+		_ = runCmd("ip", fam, "rule", "add", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
+	}
+}
+
 func (b *linuxBackend) ensureIPRuleAndTable(t protocol.WANTarget, dev, ubusGW4, ubusGW6 string) error {
+	b.ensureMainSuppressRule()
 	fwmarkExpr := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
 	tableStr := strconv.Itoa(t.TableID)
 	prioStr := strconv.Itoa(1000 + t.TableID)
@@ -355,13 +367,28 @@ func (b *linuxBackend) ensureIPSetTarget(t protocol.WANTarget) error {
 	}
 	_ = runCmd("ipset", "create", set4, setType, "family", "inet", "maxelem", "8192", "timeout", ttlSec, "-exist")
 	markSpec := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
-	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec) != nil {
-		if err := runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec); err != nil {
+	// Anti-loop guard for LAN side-router / next-hop gateway IP targets (mirrors nftables guard).
+	baseMatch := []string{}
+	if gw4 := net.ParseIP(strings.TrimSpace(t.Gateway)); gw4 != nil && gw4.To4() != nil {
+		baseMatch = append(baseMatch, "!", "-s", gw4.To4().String())
+	}
+	baseMatch = append(baseMatch, "-m", "set", "--match-set", set4, matchDir)
+	markCheck := append([]string{"-t", "mangle", "-C", "PREROUTING"}, baseMatch...)
+	markCheck = append(markCheck, "-j", "MARK", "--set-xmark", markSpec)
+	markAdd := append([]string{"-t", "mangle", "-A", "PREROUTING"}, baseMatch...)
+	markAdd = append(markAdd, "-j", "MARK", "--set-xmark", markSpec)
+	if runCmd("iptables", markCheck...) != nil {
+		if err := runCmd("iptables", markAdd...); err != nil {
 			return err
 		}
 	}
-	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask)) != nil {
-		_ = runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask))
+	maskHex := fmt.Sprintf("0x%x", t.Mask)
+	cmCheck := append([]string{"-t", "mangle", "-C", "PREROUTING"}, baseMatch...)
+	cmCheck = append(cmCheck, "-j", "CONNMARK", "--save-mark", "--nfmask", maskHex, "--ctmask", maskHex)
+	cmAdd := append([]string{"-t", "mangle", "-A", "PREROUTING"}, baseMatch...)
+	cmAdd = append(cmAdd, "-j", "CONNMARK", "--save-mark", "--nfmask", maskHex, "--ctmask", maskHex)
+	if runCmd("iptables", cmCheck...) != nil {
+		_ = runCmd("iptables", cmAdd...)
 	}
 	return nil
 }
@@ -412,8 +439,15 @@ func formatValidatedElement(gran protocol.RouteGranularity, key string, forNFT b
 }
 
 func (b *linuxBackend) netlinkMutateSet(setName string, keyBytes []byte, ttl time.Duration, add bool) error {
+	b.nlMu.Lock()
+	defer b.nlMu.Unlock()
+
 	if b.nftConn == nil {
-		return fmt.Errorf("netlink nftables connection unavailable")
+		c, err := nftables.New()
+		if err != nil {
+			return fmt.Errorf("netlink nftables connection unavailable: %w", err)
+		}
+		b.nftConn = c
 	}
 	tbl := &nftables.Table{Family: nftables.TableFamilyINet, Name: pbrNftTable}
 	set, err := b.nftConn.GetSetByName(tbl, setName)
@@ -424,14 +458,20 @@ func (b *linuxBackend) netlinkMutateSet(setName string, keyBytes []byte, ttl tim
 	if add {
 		elem.Timeout = ttl
 		if err := b.nftConn.SetAddElements(set, []nftables.SetElement{elem}); err != nil {
+			b.nftConn = nil // Discard tainted batch on error.
 			return err
 		}
 	} else {
 		if err := b.nftConn.SetDeleteElements(set, []nftables.SetElement{elem}); err != nil {
+			b.nftConn = nil
 			return err
 		}
 	}
-	return b.nftConn.Flush()
+	if err := b.nftConn.Flush(); err != nil {
+		b.nftConn = nil // Reset connection so failed batch messages cannot poison subsequent calls.
+		return err
+	}
+	return nil
 }
 
 func (b *linuxBackend) AddDynamicEntry(t protocol.WANTarget, key string, _ bool, ttl time.Duration) error {
@@ -516,6 +556,9 @@ func (b *linuxBackend) Cleanup(targets []protocol.WANTarget) error {
 	if b.useNFT {
 		_ = runCmd("nft", "delete", "table", "inet", pbrNftTable)
 	}
+	for _, fam := range []string{"-4", "-6"} {
+		_ = runCmd("ip", fam, "rule", "del", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
+	}
 	for _, t := range targets {
 		fwmarkExpr := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
 		tableStr := strconv.Itoa(t.TableID)
@@ -525,14 +568,24 @@ func (b *linuxBackend) Cleanup(targets []protocol.WANTarget) error {
 			sfx := sanitizeSetSuffix(t.Name)
 			set4 := "ogfw_pbr4_" + sfx
 			markSpec := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
+			maskHex := fmt.Sprintf("0x%x", t.Mask)
 			matchDir := "dst"
 			if t.Granularity == protocol.GranularityDstEndpoint {
 				matchDir = "dst,dst"
 			} else if t.Granularity == protocol.GranularitySrcDstIP {
 				matchDir = "src,dst"
 			}
-			_ = runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "MARK", "--set-xmark", markSpec)
-			_ = runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-m", "set", "--match-set", set4, matchDir, "-j", "CONNMARK", "--save-mark", "--nfmask", fmt.Sprintf("0x%x", t.Mask), "--ctmask", fmt.Sprintf("0x%x", t.Mask))
+			baseMatch := []string{}
+			if gw4 := net.ParseIP(strings.TrimSpace(t.Gateway)); gw4 != nil && gw4.To4() != nil {
+				baseMatch = append(baseMatch, "!", "-s", gw4.To4().String())
+			}
+			baseMatch = append(baseMatch, "-m", "set", "--match-set", set4, matchDir)
+			markDel := append([]string{"-t", "mangle", "-D", "PREROUTING"}, baseMatch...)
+			markDel = append(markDel, "-j", "MARK", "--set-xmark", markSpec)
+			cmDel := append([]string{"-t", "mangle", "-D", "PREROUTING"}, baseMatch...)
+			cmDel = append(cmDel, "-j", "CONNMARK", "--save-mark", "--nfmask", maskHex, "--ctmask", maskHex)
+			_ = runCmd("iptables", markDel...)
+			_ = runCmd("iptables", cmDel...)
 			_ = runCmd("ipset", "destroy", set4)
 		}
 	}

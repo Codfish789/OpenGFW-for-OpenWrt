@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -177,6 +178,26 @@ func (m *Manager) ActiveRoutes() []pkgrouting.RouteEntry {
 	return out
 }
 
+func isIPv6RouteKey(gran protocol.RouteGranularity, key string) bool {
+	switch gran {
+	case protocol.GranularityDstEndpoint:
+		if host, _, err := net.SplitHostPort(key); err == nil {
+			ip := net.ParseIP(host)
+			return ip != nil && ip.To4() == nil
+		}
+	case protocol.GranularitySrcDstIP:
+		if _, dstStr, ok := strings.Cut(key, ","); ok {
+			ip := net.ParseIP(strings.TrimSpace(dstStr))
+			return ip != nil && ip.To4() == nil
+		}
+	default:
+		if ip := net.ParseIP(strings.TrimSpace(key)); ip != nil {
+			return ip.To4() == nil
+		}
+	}
+	return strings.Count(key, ":") >= 2
+}
+
 func (m *Manager) RemoveDynamicRoute(targetName, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -184,8 +205,7 @@ func (m *Manager) RemoveDynamicRoute(targetName, key string) error {
 	if !ok {
 		return fmt.Errorf("unknown WAN routing target %q", targetName)
 	}
-	ip := net.ParseIP(key)
-	isIPv6 := ip != nil && ip.To4() == nil
+	isIPv6 := isIPv6RouteKey(target.Granularity, key)
 	if err := m.backend.RemoveDynamicEntry(target, key, isIPv6); err != nil {
 		return err
 	}

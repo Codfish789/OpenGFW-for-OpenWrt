@@ -63,17 +63,46 @@ intel:
   #   vps_hosts: "/etc/opengfw/lists/vps_cidrs.txt"
   # domain_lists:
   #   route_wan2: "/etc/opengfw/lists/wan2_domains.txt"
-  # Optional V2Ray geoip.dat / geosite.dat files usable via geoip() / geosite() (pure-Go lazy loader):
-  # geoip_file: "/etc/opengfw/geoip.dat"
-  # geosite_file: "/etc/opengfw/geosite.dat"
+  # V2Ray geoip.dat / geosite.dat files usable via geoip() / geosite() and Layer-2 classifier
+  # (pure-Go unified O(log M) interval index with optional HTTPS auto-updater):
+  geoip_file: "/etc/opengfw/geoip.dat"
+  geosite_file: "/etc/opengfw/geosite.dat"
+  geo_auto_update: true
+  geo_update_interval: 168h        # 7 days
+  # geoip_url: ""                  # Optional HTTPS custom mirror URL
+  # geosite_url: ""                # Optional HTTPS custom mirror URL
+  # Layer-0 global whitelist & blacklist files (highest priority, IP/CIDR/src:/dst:/domain:):
+  whitelist_file: "/etc/opengfw/whitelist.txt"
+  blacklist_file: "/etc/opengfw/blacklist.txt"
   # Optional extra commercial game accelerator domains / CIDRs exempted from proxy heuristics:
   # accelerator_domains:
   #   - "my-custom-booster.example"
   # accelerator_cidrs:
   #   - "203.0.113.0/24"
 
-# Multi-WAN Policy-Based Routing (PBR)
-# Matched rules with `action: route` steer endpoints to these WAN/tunnel interfaces.
+# Layer-2 Programmable Traffic Classifier (ordered evaluation; omit or set configured: false for defaults)
+classifier:
+  configured: true
+  rules:
+    - name: circumvention
+      enabled: true
+      category: circumvention
+      # Mainstream circumvention protocols only; excludes legacy/cracked plaintext VPNs by default.
+      protocols: [reality, hysteria2, tuic, anytls, xhttp, mieru, trojan, fet, udp_fet, wireguard]
+      # Whitelist domestic China IPs so domestic high-entropy traffic never false-positives.
+      geoip_exclude: [cn]
+    - name: accelerator
+      enabled: true
+      category: accelerator
+      protocols: [game_accel]
+      match_accel_vendor: true
+    - name: other
+      enabled: true
+      category: other
+      protocols: [ipsec, ssh, openvpn, socks, http_connect, fet, udp_fet, wireguard]
+
+# Layer-3 Multi-WAN & Side-Router Gateway Policy-Based Routing (PBR)
+# Matched rules with `action: route` steer endpoints to a WAN interface or LAN gateway IP.
 routing:
   enabled: true
   firewall_backend: auto
@@ -82,6 +111,7 @@ routing:
   loose_rp_filter: true
   targets:
     - name: wan2
+      target_type: wan             # wan | gateway_ip
       interface: eth1              # Secondary WAN / cellular / tunnel interface (e.g. wan2, wwan0, wg0)
       gateway: ""                  # Leave empty to auto-discover via `ip route` / OpenWrt hotplug
       table_id: 201
@@ -89,6 +119,15 @@ routing:
       ttl: 30m
       reset_tcp_on_reroute: true   # Send TCP RST once so client immediately reconnects on wan2
       granularity: dst_ip          # dst_ip | dst_endpoint | src_dst_ip
+    # Optional LAN side-router / bypass-proxy next-hop IP example:
+    # - name: side_proxy
+    #   target_type: gateway_ip
+    #   gateway: "192.168.1.2"
+    #   table_id: 202
+    #   mark: 0x00040000
+    #   ttl: 30m
+    #   reset_tcp_on_reroute: true
+    #   granularity: dst_ip
 
 audit:
   ring_size: 1024                  # 100% in-memory circular buffer (zero flash wear)

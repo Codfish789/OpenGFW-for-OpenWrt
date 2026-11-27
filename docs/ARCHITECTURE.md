@@ -12,13 +12,16 @@ flowchart TD
     API --> ROUTER["internal/routing (Multi-WAN PBR Manager)"]
     API --> AUDIT["internal/audit (In-Memory Ring Buffer)"]
 
-    DP["internal/dataplane (NFQUEUE + fw4/fw3)"] --> ENGINE
+    DP["internal/dataplane (NFQUEUE / Zero-Kmod AF_PACKET + nftables)"] --> ENGINE
+    ENGINE --> CLASSIFIER["internal/classifier (Layer-2 Programmable Classifier)"]
     ENGINE --> POLICY
     ENGINE --> ROUTER
     ENGINE --> AUDIT
-    ENGINE --> INTEL["internal/intel (DNS-SNI-IP Cache & Port-Hop)"]
+    ENGINE --> INTEL["internal/intel (Layer-0 Access Lists, DNS-SNI, O(log M) GeoIP, Auto-Updater)"]
 
-    POLICY --> ANALYZERS["internal/analyzers (reality, hysteria2, quic, tls, fet, trojan, vpn, classic)"]
+    CLASSIFIER --> INTEL
+    POLICY --> CLASSIFIER
+    POLICY --> ANALYZERS["internal/analyzers (Layer-1: reality, hysteria2, tuic, anytls, game_accel, quic, tls, fet, trojan, vpn, classic)"]
     POLICY --> MODIFIERS["internal/modifiers (dns_rewrite)"]
     ANALYZERS --> INTEL
 

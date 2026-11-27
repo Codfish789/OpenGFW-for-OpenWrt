@@ -29,14 +29,56 @@ clear_ipt() {
 	done
 }
 
+collect_whitelist_src() {
+	local cfg="$1"
+	local enabled entry scope raw
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get entry "$cfg" entry ""
+	config_get scope "$cfg" scope "auto"
+	raw="$entry"
+	case "$raw" in
+		src:*) raw="${raw#src:}"; scope="src" ;;
+		dst:*|domain:*) return 0 ;;
+	esac
+	case "$scope" in
+		auto|src) ;;
+		*) return 0 ;;
+	esac
+	# Match safe IPv4/CIDR or IPv6/CIDR tokens only.
+	case "$raw" in
+		*[!0-9a-fA-F.:/]*) return 0 ;;
+		*.*)
+			if echo "$raw" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$'; then
+				WL_SRC_V4="${WL_SRC_V4} ${raw}"
+			fi
+			;;
+		*:*)
+			if echo "$raw" | grep -Eq '^[0-9a-fA-F:]+(/[0-9]{1,3})?$'; then
+				WL_SRC_V6="${WL_SRC_V6} ${raw}"
+			fi
+			;;
+	esac
+}
+
 apply_rules() {
-	local fw_backend force_dns block_dot block_quic lan_ifaces iface
+	local mode fw_backend force_dns block_dot block_quic lan_ifaces iface ip
+	WL_SRC_V4=""
+	WL_SRC_V6=""
 	config_load opengfw
+	config_get mode main mode "smart"
 	config_get fw_backend main firewall_backend "auto"
 	config_get_bool force_dns main force_local_dns 1
 	config_get_bool block_dot main block_dot_doq 1
 	config_get_bool block_quic main block_quic_fallback 0
 	config_get lan_ifaces main lan_interfaces "br-lan"
+	config_foreach collect_whitelist_src whitelist
+
+	# In audit mode, never install blocking/disruptive firewall guard rules (DoT/DoQ or QUIC drops).
+	if [ "$mode" = "audit" ]; then
+		block_dot=0
+		block_quic=0
+	fi
 
 	clear_nft
 	clear_ipt
@@ -47,6 +89,9 @@ apply_rules() {
 	fi
 
 	if [ "$use_nft" -eq 1 ]; then
+		if [ "$force_dns" -eq 0 ] && [ "$block_dot" -eq 0 ] && [ "$block_quic" -eq 0 ]; then
+			return 0
+		fi
 		{
 			echo "table inet ${TABLE_NAME} {"
 			if [ "$force_dns" -eq 1 ]; then
@@ -64,6 +109,12 @@ apply_rules() {
 			if [ "$block_dot" -eq 1 ] || [ "$block_quic" -eq 1 ]; then
 				echo "  chain forward_guard {"
 				echo "    type filter hook forward priority filter - 10; policy accept;"
+				for ip in $WL_SRC_V4; do
+					echo "    ip saddr ${ip} accept"
+				done
+				for ip in $WL_SRC_V6; do
+					echo "    ip6 saddr ${ip} accept"
+				done
 				if [ "$block_dot" -eq 1 ]; then
 					echo "    tcp dport 853 counter reject with tcp reset"
 					echo "    udp dport 853 counter drop"
@@ -91,6 +142,15 @@ apply_rules() {
 			for bin in iptables ip6tables; do
 				command -v "$bin" >/dev/null 2>&1 || continue
 				"$bin" -t filter -N "$IPT_FWD_CHAIN" 2>/dev/null || true
+				if [ "$bin" = "iptables" ]; then
+					for ip in $WL_SRC_V4; do
+						"$bin" -t filter -A "$IPT_FWD_CHAIN" -s "$ip" -j RETURN
+					done
+				else
+					for ip in $WL_SRC_V6; do
+						"$bin" -t filter -A "$IPT_FWD_CHAIN" -s "$ip" -j RETURN
+					done
+				fi
 				if [ "$block_dot" -eq 1 ]; then
 					"$bin" -t filter -A "$IPT_FWD_CHAIN" -p tcp --dport 853 -j REJECT --reject-with tcp-reset
 					"$bin" -t filter -A "$IPT_FWD_CHAIN" -p udp --dport 853 -j DROP

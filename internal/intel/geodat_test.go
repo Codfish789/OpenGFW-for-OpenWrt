@@ -169,3 +169,76 @@ func FuzzGeoDatParsers(f *testing.F) {
 		}
 	})
 }
+
+func TestGeoIPUnifiedFlatIndexOverlappingV4V6AndGeoSiteLRU(t *testing.T) {
+	// Build overlapping v4 & v6 ranges:
+	//   "CN": 1.1.0.0/16, 2400:3200::/32
+	//   "CLOUDFLARE": 1.1.1.0/24, 2400:3200:1::/48
+	//   "EDGE": 255.255.255.255/32, ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128 (upper-bound overflow test!)
+	cCN4 := append(pbBytesField(1, net.ParseIP("1.1.0.0").To4()), pbVarintField(2, 16)...)
+	cCN6 := append(pbBytesField(1, net.ParseIP("2400:3200::").To16()), pbVarintField(2, 32)...)
+	eCN := append(pbBytesField(1, []byte("CN")), pbBytesField(2, cCN4)...)
+	eCN = append(eCN, pbBytesField(2, cCN6)...)
+
+	cCF4 := append(pbBytesField(1, net.ParseIP("1.1.1.0").To4()), pbVarintField(2, 24)...)
+	cCF6 := append(pbBytesField(1, net.ParseIP("2400:3200:1::").To16()), pbVarintField(2, 48)...)
+	eCF := append(pbBytesField(1, []byte("CLOUDFLARE")), pbBytesField(2, cCF4)...)
+	eCF = append(eCF, pbBytesField(2, cCF6)...)
+
+	cMax4 := append(pbBytesField(1, net.ParseIP("255.255.255.255").To4()), pbVarintField(2, 32)...)
+	cMax6 := append(pbBytesField(1, net.ParseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff").To16()), pbVarintField(2, 128)...)
+	eEdge := append(pbBytesField(1, []byte("EDGE")), pbBytesField(2, cMax4)...)
+	eEdge = append(eEdge, pbBytesField(2, cMax6)...)
+
+	var raw []byte
+	raw = append(raw, pbBytesField(1, eCN)...)
+	raw = append(raw, pbBytesField(1, eCF)...)
+	raw = append(raw, pbBytesField(1, eEdge)...)
+
+	db, err := ParseGeoIPData(raw)
+	if err != nil {
+		t.Fatalf("ParseGeoIPData: %v", err)
+	}
+
+	// Trigger unified flat index build via LookupCodes and verify exact overlapping matches.
+	codes := db.LookupCodes(net.ParseIP("1.1.1.1"))
+	if len(codes) != 2 || codes[0] != "cloudflare" || codes[1] != "cn" {
+		t.Fatalf("expected [cloudflare cn] for 1.1.1.1, got %v", codes)
+	}
+	codesOnlyCN := db.LookupCodes(net.ParseIP("1.1.2.1"))
+	if len(codesOnlyCN) != 1 || codesOnlyCN[0] != "cn" {
+		t.Fatalf("expected [cn] for 1.1.2.1, got %v", codesOnlyCN)
+	}
+	codesV6 := db.LookupCodes(net.ParseIP("2400:3200:1::42"))
+	if len(codesV6) != 2 || codesV6[0] != "cloudflare" || codesV6[1] != "cn" {
+		t.Fatalf("expected [cloudflare cn] for 2400:3200:1::42, got %v", codesV6)
+	}
+	if maxV4 := db.LookupCodes(net.ParseIP("255.255.255.255")); len(maxV4) != 1 || maxV4[0] != "edge" {
+		t.Fatalf("expected [edge] for 255.255.255.255, got %v", maxV4)
+	}
+	if maxV6 := db.LookupCodes(net.ParseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")); len(maxV6) != 1 || maxV6[0] != "edge" {
+		t.Fatalf("expected [edge] for max IPv6, got %v", maxV6)
+	}
+	// Verify Match() and HasCode() continue working after raw+compiled maps are freed!
+	if !db.HasCode("cloudflare") || db.HasCode("missing") {
+		t.Fatalf("HasCode mismatch after flat index build")
+	}
+	if !db.Match(net.ParseIP("1.1.1.1"), "cloudflare") || !db.Match(net.ParseIP("1.1.1.1"), "cn") || db.Match(net.ParseIP("1.1.2.1"), "cloudflare") {
+		t.Fatalf("Match mismatch after flat index build")
+	}
+
+	// Verify GeoSiteDB LRU stays strictly bounded at maxGeoCacheKeys (512) without thrashing.
+	gs, err := ParseGeoSiteData(buildTestGeoSiteDat())
+	if err != nil {
+		t.Fatalf("ParseGeoSiteData: %v", err)
+	}
+	for i := 0; i < maxGeoCacheKeys+50; i++ {
+		_ = gs.Match("example.com", "tag-"+string(rune('a'+(i%26)))+string(rune('a'+((i/26)%26)))+string(rune('0'+(i%10))))
+	}
+	if gs.lru.Len() > maxGeoCacheKeys || len(gs.compiled) > maxGeoCacheKeys {
+		t.Fatalf("GeoSiteDB LRU exceeded cap %d: lru=%d map=%d", maxGeoCacheKeys, gs.lru.Len(), len(gs.compiled))
+	}
+	if !gs.Match("mail.google.com", "google") {
+		t.Fatalf("GeoSiteDB must still cache and match new queries after LRU eviction")
+	}
+}

@@ -82,6 +82,8 @@ func (t *tlsRecordTracker) consume(data []byte) int {
 type stream struct {
 	ctx        pkganalyzer.Context
 	first      bool
+	initBuf    [5]byte
+	initLen    int
 	outerDone  bool
 	counting   bool
 	emitted    bool
@@ -104,10 +106,25 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	}
 
 	if s.first {
+		if dir != pkganalyzer.DirClientToServer {
+			if s.initLen == 0 {
+				return nil, true
+			}
+			return nil, false
+		}
+		// Buffer split initial TCP ClientHello record headers (anti-evasion against 1..4B TCP splitting).
+		need := 5 - s.initLen
+		if len(data) < need {
+			copy(s.initBuf[s.initLen:], data)
+			s.initLen += len(data)
+			return nil, false
+		}
+		copy(s.initBuf[s.initLen:], data[:need])
+		s.initLen = 5
 		s.first = false
+
 		// Must start with a valid client TLS Handshake record.
-		if dir != pkganalyzer.DirClientToServer || len(data) < 5 ||
-			data[0] != tlsanalyzer.RecordHandshake || data[1] != 0x03 || data[2] > 0x04 {
+		if s.initBuf[0] != tlsanalyzer.RecordHandshake || s.initBuf[1] != 0x03 || s.initBuf[2] > 0x04 {
 			return nil, true
 		}
 		if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP) || s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP)) {

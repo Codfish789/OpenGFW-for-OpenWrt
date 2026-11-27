@@ -20,6 +20,30 @@ sanitize_val() {
 	printf '%s' "$1" | tr -d "\"'\\\\\r\n\t;"
 }
 
+sanitize_uint() {
+	local v="$1"
+	local def="$2"
+	case "$v" in
+		""|*[!0-9]*) echo "$def" ;;
+		*) echo "$v" ;;
+	esac
+}
+
+sanitize_mark() {
+	local v="$1"
+	case "$v" in
+		0x[0-9a-fA-F]*|0X[0-9a-fA-F]*)
+			local hex="${v#0[xX]}"
+			case "$hex" in
+				""|*[!0-9a-fA-F]*) echo "" ;;
+				*) echo "$v" ;;
+			esac
+			;;
+		""|*[!0-9]*) echo "" ;;
+		*) echo "$v" ;;
+	esac
+}
+
 append_target_yaml() {
 	local cfg="$1"
 	local enabled name ttype iface gw table_id mark ttl reset_tcp gran
@@ -40,8 +64,8 @@ append_target_yaml() {
 	ttype="$(sanitize_val "$ttype")"
 	iface="$(sanitize_val "$iface")"
 	gw="$(sanitize_val "$gw")"
-	table_id="$(sanitize_val "$table_id")"
-	mark="$(sanitize_val "$mark")"
+	table_id="$(sanitize_uint "$table_id" "")"
+	mark="$(sanitize_mark "$mark")"
 	ttl="$(sanitize_val "$ttl")"
 	gran="$(sanitize_val "$gran")"
 	[ -n "$iface" ] || [ -n "$gw" ] || return 0
@@ -393,6 +417,13 @@ emit_shield_rule() {
 	config_get target "$id" route_target "wan2"
 	config_get_bool strict_suspect "$id" strict_suspect 0
 
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
+	case "$action" in
+		off|audit|allow|block|drop|route) ;;
+		*) action="off" ;;
+	esac
+
 	[ "$action" = "off" ] && return 0
 
 	local yaml_action="$action"
@@ -515,6 +546,20 @@ generate_runtime_configs() {
 	config_get syslog_addr main syslog_addr ""
 	config_get custom_rules main custom_rules_file "/etc/opengfw/custom-rules.yaml"
 
+	mode="$(sanitize_val "$mode")"
+	case "$mode" in smart|audit|strict) ;; *) mode="smart" ;; esac
+	hook_mode="$(sanitize_val "$hook_mode")"
+	case "$hook_mode" in prerouting|forward|local) ;; *) hook_mode="prerouting" ;; esac
+	fw_backend="$(sanitize_val "$fw_backend")"
+	case "$fw_backend" in auto|nftables|iptables) ;; *) fw_backend="auto" ;; esac
+	log_level="$(sanitize_val "$log_level")"
+	case "$log_level" in debug|info|warn|error) ;; *) log_level="info" ;; esac
+	qnum="$(sanitize_uint "$qnum" "100")"
+	qsize="$(sanitize_uint "$qsize" "512")"
+	ring_size="$(sanitize_uint "$ring_size" "1024")"
+	hop_thresh="$(sanitize_uint "$hop_thresh" "4")"
+	upstream_dns="$(sanitize_val "$upstream_dns")"
+	custom_rules="$(sanitize_val "$custom_rules")"
 	bypass_ports="$(sanitize_val "$bypass_ports")"
 	geoip_file="$(sanitize_val "$geoip_file")"
 	geosite_file="$(sanitize_val "$geosite_file")"

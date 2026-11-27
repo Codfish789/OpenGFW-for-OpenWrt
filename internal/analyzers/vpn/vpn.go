@@ -27,7 +27,7 @@ type WireGuardAnalyzer struct{}
 var _ pkganalyzer.UDPAnalyzer = (*WireGuardAnalyzer)(nil)
 
 func (a *WireGuardAnalyzer) Name() string   { return "wireguard" }
-func (a *WireGuardAnalyzer) ByteLimit() int { return 0 }
+func (a *WireGuardAnalyzer) ByteLimit() int { return 4096 }
 
 func (a *WireGuardAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
 	return &wgStream{ctx: ctx}
@@ -152,7 +152,10 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 	}
 
 	s.invalid = 0
-	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: props}, false
+	// Keep listening briefly after handshake_initiation so handshake_response can confirm
+	// index_matched (bounded by ByteLimit=4096); stop immediately on response/cookie/data.
+	done := msgType != wgTypeInit
+	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: props}, done
 }
 
 func (s *wgStream) Close(_ bool) *protocol.PropUpdate { return nil }
@@ -390,8 +393,14 @@ func (s *pptpTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, dat
 	if len(s.buf) < 12 {
 		return nil, false
 	}
-	// PPTP Control Connection (RFC 2637): Magic Cookie 0x1A2B3C4D at bytes 4..8.
-	if binary.BigEndian.Uint32(s.buf[4:8]) == 0x1a2b3c4d {
+	// PPTP Control Connection (RFC 2637): valid length (12..1024), Magic Cookie 0x1A2B3C4D
+	// at bytes 4..8, and either standard PPTP port 1723 or strict Control Message Type == 1 & CtrlType 1..15.
+	msgLen := binary.BigEndian.Uint16(s.buf[0:2])
+	msgType := binary.BigEndian.Uint16(s.buf[2:4])
+	ctrlType := binary.BigEndian.Uint16(s.buf[8:10])
+	if binary.BigEndian.Uint32(s.buf[4:8]) == 0x1a2b3c4d &&
+		msgLen >= 12 && msgLen <= 1024 &&
+		(s.ctx.Flow.DstPort == 1723 || (msgType == 1 && ctrlType >= 1 && ctrlType <= 15)) {
 		s.buf = nil
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,

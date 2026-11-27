@@ -209,7 +209,8 @@ EOF
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 chmod 0755 /usr/libexec/rpcd/opengfw 2>/dev/null || true
-rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
+touch /lib/apk/db/installed 2>/dev/null || touch /usr/lib/opkg/status 2>/dev/null || true
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache* 2>/dev/null || true
 /etc/init.d/rpcd reload 2>/dev/null || /etc/init.d/rpcd restart 2>/dev/null || true
 exit 0
 EOF

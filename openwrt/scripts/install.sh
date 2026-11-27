@@ -142,7 +142,9 @@ if [ -d /www/luci-static/resources/view ] || [ -d /usr/share/luci/menu.d ]; then
 	for lmo in "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n/"*.lmo; do
 		[ -f "$lmo" ] && install_file 0644 "$lmo" "/usr/lib/lua/luci/i18n/$(basename "$lmo")"
 	done
-	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+	# Bump package DB mtime so OpenWrt 25.12 LuCI ?v= browser cache-buster invalidates stale JS immediately.
+	touch /lib/apk/db/installed 2>/dev/null || touch /usr/lib/opkg/status 2>/dev/null || true
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache* 2>/dev/null || true
 	/etc/init.d/rpcd restart >/dev/null 2>&1 || true
 fi
 
