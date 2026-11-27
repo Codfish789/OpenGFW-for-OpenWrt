@@ -4,7 +4,10 @@ package intel
 
 import (
 	"context"
+	"errors"
 	"net"
+	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,16 +149,23 @@ type Hub struct {
 	udpSockMu       sync.Mutex
 	udpSockTrackers map[string]*fanoutTracker
 
-	listMu      sync.RWMutex
-	ipLists     map[string]*IPSet
-	domainLists map[string]*DomainTrie
-	whitelist   *accessList
-	blacklist   *accessList
-	geoIP       *GeoIPDB
-	geoIPPath   string
-	geoSite     *GeoSiteDB
-	geoSitePath string
-	accel       *gameAccelClassifier
+	listMu          sync.RWMutex
+	ipLists         map[string]*IPSet
+	domainLists     map[string]*DomainTrie
+	whitelist       *accessList
+	blacklist       *accessList
+	geoIP           *GeoIPDB
+	geoIPPath       string
+	geoIPSize       int64
+	geoIPModTime    time.Time
+	geoSite         *GeoSiteDB
+	geoSitePath     string
+	geoSiteSize     int64
+	geoSiteModTime  time.Time
+	geoLastErr      string
+	geoLookupMu     sync.RWMutex
+	geoLookupCache  map[string]pkgintel.IPGeoInfo
+	accel           *gameAccelClassifier
 
 	blockMu sync.RWMutex
 	blocked map[string]pkgintel.BlockedEntry
@@ -235,9 +245,10 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		splitPairs:      make(map[string]splitPairObs, 64),
 		fanoutTrackers:  make(map[string]*fanoutTracker, 64),
 		udpSockTrackers: make(map[string]*fanoutTracker, 64),
-		ipLists:       make(map[string]*IPSet),
-		domainLists:   make(map[string]*DomainTrie),
-		whitelist:     newEmptyAccessList(),
+		ipLists:        make(map[string]*IPSet),
+		domainLists:    make(map[string]*DomainTrie),
+		geoLookupCache: make(map[string]pkgintel.IPGeoInfo, 256),
+		whitelist:      newEmptyAccessList(),
 		blacklist:     newEmptyAccessList(),
 		accel:         newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
 		blocked:       make(map[string]pkgintel.BlockedEntry),
@@ -248,30 +259,110 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 	return h
 }
 
+// GeoUpdateSettings exposes live GeoIP/GeoSite auto-update configuration.
+type GeoUpdateSettings struct {
+	AutoUpdate  bool
+	Interval    time.Duration
+	GeoIPPath   string
+	GeoSitePath string
+	GeoIPURL    string
+	GeoSiteURL  string
+}
+
+// GeoUpdateConfig returns the current GeoIP/GeoSite auto-update settings.
+func (h *Hub) GeoUpdateConfig() GeoUpdateSettings {
+	h.listMu.RLock()
+	defer h.listMu.RUnlock()
+	interval := h.cfg.GeoUpdateInterval
+	if interval <= 0 {
+		interval = 7 * 24 * time.Hour
+	}
+	return GeoUpdateSettings{
+		AutoUpdate:  h.cfg.GeoAutoUpdate,
+		Interval:    interval,
+		GeoIPPath:   strings.TrimSpace(h.cfg.GeoIPFile),
+		GeoSitePath: strings.TrimSpace(h.cfg.GeoSiteFile),
+		GeoIPURL:    strings.TrimSpace(h.cfg.GeoIPURL),
+		GeoSiteURL:  strings.TrimSpace(h.cfg.GeoSiteURL),
+	}
+}
+
+// UpdateGeoConfig updates GeoIP/GeoSite auto-update settings on hot-reload.
+func (h *Hub) UpdateGeoConfig(autoUpdate bool, interval time.Duration, geoIPPath, geoSitePath, geoIPURL, geoSiteURL string) {
+	h.listMu.Lock()
+	h.cfg.GeoAutoUpdate = autoUpdate
+	if interval > 0 {
+		h.cfg.GeoUpdateInterval = interval
+	}
+	h.cfg.GeoIPFile = strings.TrimSpace(geoIPPath)
+	h.cfg.GeoSiteFile = strings.TrimSpace(geoSitePath)
+	h.cfg.GeoIPURL = strings.TrimSpace(geoIPURL)
+	h.cfg.GeoSiteURL = strings.TrimSpace(geoSiteURL)
+	h.listMu.Unlock()
+}
+
+// SetGeoLastUpdateError records the most recent GeoIP/GeoSite updater status string.
+func (h *Hub) SetGeoLastUpdateError(errStr string) {
+	h.listMu.Lock()
+	h.geoLastErr = errStr
+	h.listMu.Unlock()
+}
+
 // ReloadGeoData loads V2Ray geoip.dat and/or geosite.dat files atomically.
+// Missing files (os.ErrNotExist) are tolerated gracefully so first-boot auto-update
+// can download them into the configured path without blocking daemon startup.
 func (h *Hub) ReloadGeoData(geoIPPath, geoSitePath string) error {
 	var nextGeoIP *GeoIPDB
+	var nextGeoIPSize int64
+	var nextGeoIPMod time.Time
 	var nextGeoSite *GeoSiteDB
+	var nextGeoSiteSize int64
+	var nextGeoSiteMod time.Time
 	if p := strings.TrimSpace(geoIPPath); p != "" {
 		db, err := LoadGeoIPFile(p)
 		if err != nil {
-			return err
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		} else {
+			nextGeoIP = db
+			if st, stErr := os.Stat(p); stErr == nil {
+				nextGeoIPSize = st.Size()
+				nextGeoIPMod = st.ModTime()
+			}
 		}
-		nextGeoIP = db
 	}
 	if p := strings.TrimSpace(geoSitePath); p != "" {
 		db, err := LoadGeoSiteFile(p)
 		if err != nil {
-			return err
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		} else {
+			nextGeoSite = db
+			if st, stErr := os.Stat(p); stErr == nil {
+				nextGeoSiteSize = st.Size()
+				nextGeoSiteMod = st.ModTime()
+			}
 		}
-		nextGeoSite = db
 	}
 	h.listMu.Lock()
 	h.geoIP = nextGeoIP
 	h.geoIPPath = strings.TrimSpace(geoIPPath)
+	h.geoIPSize = nextGeoIPSize
+	h.geoIPModTime = nextGeoIPMod
 	h.geoSite = nextGeoSite
 	h.geoSitePath = strings.TrimSpace(geoSitePath)
+	h.geoSiteSize = nextGeoSiteSize
+	h.geoSiteModTime = nextGeoSiteMod
 	h.listMu.Unlock()
+
+	h.geoLookupMu.Lock()
+	clear(h.geoLookupCache)
+	h.geoLookupMu.Unlock()
+	if nextGeoIP != nil || nextGeoSite != nil {
+		debug.FreeOSMemory()
+	}
 	return nil
 }
 
@@ -293,13 +384,24 @@ func (h *Hub) GeoStats() pkgintel.GeoStats {
 		GeoIPLoaded:        h.geoIP != nil,
 		GeoIPFile:          h.geoIPPath,
 		GeoIPCodes:         h.geoIP.CodesCount(),
+		GeoIPSizeBytes:     h.geoIPSize,
 		GeoSiteLoaded:      h.geoSite != nil,
 		GeoSiteFile:        h.geoSitePath,
 		GeoSiteTags:        h.geoSite.TagsCount(),
+		GeoSiteSizeBytes:   h.geoSiteSize,
+		GeoAutoUpdate:      h.cfg.GeoAutoUpdate,
+		GeoUpdateInterval:  h.cfg.GeoUpdateInterval.String(),
+		GeoLastUpdateError: h.geoLastErr,
 		IPListsCount:       len(h.ipLists),
 		DomainListsCount:   len(h.domainLists),
 		AccelCustomDomains: len(h.cfg.AcceleratorDomains),
 		AccelCustomCIDRs:   len(h.cfg.AcceleratorCIDRs),
+	}
+	if !h.geoIPModTime.IsZero() {
+		st.GeoIPUpdatedAt = h.geoIPModTime.UTC().Format(time.RFC3339)
+	}
+	if !h.geoSiteModTime.IsZero() {
+		st.GeoSiteUpdatedAt = h.geoSiteModTime.UTC().Format(time.RFC3339)
 	}
 	if h.accel != nil {
 		st.AccelVendorsCount = len(h.accel.vendors)
@@ -334,6 +436,91 @@ func (h *Hub) MatchGeoIP(ip net.IP, code string) bool {
 	db := h.geoIP
 	h.listMu.RUnlock()
 	return db.Match(ip, code)
+}
+
+// LookupGeoIP returns structured region/country/category classification for ip using
+// loaded geoip.dat (ISO country codes + service categories like cloudflare/google/telegram),
+// built-in cloud/CDN ranges, domestic China detection, and accelerator vendor databases.
+func (h *Hub) LookupGeoIP(ip net.IP) pkgintel.IPGeoInfo {
+	if ip == nil {
+		return pkgintel.IPGeoInfo{}
+	}
+	key := ip.String()
+	h.geoLookupMu.RLock()
+	if cached, ok := h.geoLookupCache[key]; ok {
+		h.geoLookupMu.RUnlock()
+		return cached
+	}
+	h.geoLookupMu.RUnlock()
+
+	info := pkgintel.IPGeoInfo{
+		IP:      key,
+		Private: h.IsPrivateOrLocal(ip),
+	}
+	if info.Private {
+		info.Country = "LAN"
+		info.RegionGroup = "private"
+	} else {
+		h.listMu.RLock()
+		db := h.geoIP
+		h.listMu.RUnlock()
+		if db != nil {
+			codes := db.LookupCodes(ip)
+			if len(codes) > 0 {
+				info.AllCodes = make([]string, 0, len(codes))
+				for _, c := range codes {
+					up := strings.ToUpper(c)
+					info.AllCodes = append(info.AllCodes, up)
+					if len(c) == 2 && info.Country == "" && c != "ap" && c != "eu" {
+						info.Country = up
+					} else if len(c) > 2 {
+						info.Categories = append(info.Categories, up)
+					}
+				}
+				if info.Country == "" {
+					for _, c := range codes {
+						if len(c) == 2 {
+							info.Country = strings.ToUpper(c)
+							break
+						}
+					}
+				}
+			}
+		}
+		info.DomesticCN = h.IsDomesticCN(ip)
+		if info.DomesticCN {
+			info.RegionGroup = "domestic_cn"
+			if info.Country == "" {
+				info.Country = "CN"
+			}
+		} else {
+			info.RegionGroup = "overseas"
+		}
+		if prov := ipCloudProvider(ip); prov != "" && prov != "china_domestic" {
+			info.CloudCDN = prov
+		}
+		if h.IsPublicDNSResolver(ip) {
+			info.Categories = append(info.Categories, "PUBLIC_DNS")
+		}
+		if matched, vendor := h.ClassifyGameAccelerator(ip, ""); matched {
+			info.Accelerator = vendor
+		}
+	}
+
+	h.geoLookupMu.Lock()
+	if len(h.geoLookupCache) >= 4096 {
+		dropped := 0
+		for k := range h.geoLookupCache {
+			delete(h.geoLookupCache, k)
+			dropped++
+			if dropped >= 512 {
+				break
+			}
+		}
+	}
+	h.geoLookupCache[key] = info
+	h.geoLookupMu.Unlock()
+	return info
 }
 
 func (h *Hub) MatchGeoSite(domain, tag string) bool {
@@ -934,7 +1121,24 @@ func (h *Hub) recordAkamaiPoPZone(dstIP net.IP, dom string, now time.Time) bool 
 	}
 	ent.zones[zone] = struct{}{}
 	ent.expiresAt = exp
-	return len(ent.zones) >= 2
+	if len(ent.zones) >= 2 {
+		return true
+	}
+	// Also detect ISP-embedded Akamai /24 edge clusters (e.g. 211.239.236.11 & .25 serving
+	// catalog.gamepass.com under a Korea game accelerator route): if >= 2 sibling IPs in the
+	// exact same /24 have served Akamai-backed domains, recognize the /24 edge cluster.
+	if p24 := peerPrefix24(dstIP); p24 != "" {
+		cKey := "cluster:" + p24
+		cent, cok := h.akamaiPoPZones[cKey]
+		if !cok || now.After(cent.expiresAt) {
+			cent = &akamaiPoPEntry{zones: make(map[string]struct{}, 4)}
+			h.akamaiPoPZones[cKey] = cent
+		}
+		cent.zones[key] = struct{}{}
+		cent.expiresAt = exp
+		return len(cent.zones) >= 2
+	}
+	return false
 }
 
 func (h *Hub) lookupPTRProvider(dstIP net.IP, now time.Time) string {
@@ -1373,9 +1577,13 @@ func init() {
 		{"microsoft", []string{
 			"4.144.0.0/12", "4.192.0.0/10",
 			"13.64.0.0/11", "13.96.0.0/13", "13.104.0.0/14", "20.0.0.0/8",
-			"40.64.0.0/10", "52.96.0.0/11", "52.120.0.0/14", "52.160.0.0/11",
-			"131.253.0.0/16", "150.171.0.0/16", "172.160.0.0/11", "172.192.0.0/12",
-			"172.208.0.0/13", "204.79.197.0/24", "216.220.208.0/20",
+			"40.64.0.0/10", "48.192.0.0/10",
+			"51.104.0.0/13", "51.120.0.0/13", "51.136.0.0/13", "51.144.0.0/14",
+			"52.96.0.0/11", "52.120.0.0/14", "52.160.0.0/11",
+			"68.216.0.0/13", "74.224.0.0/11",
+			"131.253.0.0/16", "135.224.0.0/12", "150.171.0.0/16",
+			"172.160.0.0/11", "172.192.0.0/12", "172.208.0.0/13",
+			"204.79.197.0/24", "216.220.208.0/20",
 			"2603:1000::/24", "2620:1ec::/32",
 		}},
 		{"google", []string{
@@ -1464,16 +1672,23 @@ func (h *Hub) IsPrivateOrLocal(ip net.IP) bool {
 	return false
 }
 
-// IsDomesticCN reports whether ip belongs to a Mainland China domestic ISP/IDC range
-// or matches loaded GeoIP "cn" records.
+// IsDomesticCN reports whether ip belongs to Mainland China.
+// When an authoritative geoip.dat with a "cn" code is loaded, it is used directly so
+// HK/TW/JP/SG endpoints inside shared APNIC /8 allocations are never misclassified as CN;
+// otherwise it falls back to the built-in Mainland China ISP/IDC range table.
 func (h *Hub) IsDomesticCN(ip net.IP) bool {
 	if ip == nil || h.IsPrivateOrLocal(ip) {
 		return false
 	}
-	if isDomesticChinaRelayIP(ip) {
-		return true
+	if h != nil {
+		h.listMu.RLock()
+		db := h.geoIP
+		h.listMu.RUnlock()
+		if db != nil && db.HasCode("cn") {
+			return db.Match(ip, "cn")
+		}
 	}
-	return h != nil && h.MatchGeoIP(ip, "cn")
+	return isDomesticChinaRelayIP(ip)
 }
 
 var publicDNSResolvers = map[string]struct{}{

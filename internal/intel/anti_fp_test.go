@@ -33,9 +33,12 @@ func TestAntiFPCrossProviderAndIPFamilyGuards(t *testing.T) {
 		t.Fatalf("CloudFront GeoDNS rotation must be SNIConsistent, got %s (%s)", cons, detail)
 	}
 
-	// 2. Microsoft expanded ranges (4.144.0.0/12, 150.171.0.0/16 & 216.220.208.0/20 — e.g. WNS & Xbox Live).
+	// 2. Microsoft expanded ranges (4.144.0.0/12, 48.192.0.0/10, 150.171.0.0/16 & 216.220.208.0/20 — e.g. WNS, Telemetry & Xbox Live).
 	if p := ipCloudProvider(net.ParseIP("4.145.79.81")); p != "microsoft" {
 		t.Fatalf("expected 4.145.79.81 (Azure/WNS) to classify as microsoft, got %q", p)
+	}
+	if p := ipCloudProvider(net.ParseIP("48.211.4.16")); p != "microsoft" {
+		t.Fatalf("expected 48.211.4.16 (Azure telemetry) to classify as microsoft, got %q", p)
 	}
 	hub.storeVerifyEntry("device.auth.xboxlive.com", &verifyEntry{
 		ips:       map[string]struct{}{"150.171.22.16": {}},
@@ -44,7 +47,7 @@ func TestAntiFPCrossProviderAndIPFamilyGuards(t *testing.T) {
 		hasV4:     true,
 		expiresAt: now.Add(5 * time.Minute),
 	}, now)
-	for _, msIP := range []string{"20.201.10.10", "216.220.211.10", "4.145.79.81"} {
+	for _, msIP := range []string{"20.201.10.10", "48.211.4.16", "216.220.211.10", "4.145.79.81"} {
 		if cons, detail := hub.VerifySNIConsistency("device.auth.xboxlive.com", net.ParseIP(msIP)); cons != pkgintel.SNIConsistent {
 			t.Fatalf("Microsoft edge %s must be SNIConsistent, got %s (%s)", msIP, cons, detail)
 		}
@@ -85,6 +88,10 @@ func TestAntiFPCrossProviderAndIPFamilyGuards(t *testing.T) {
 	}, now)
 	if cons, detail := hub.VerifySNIConsistency("dsadata.intel.com", akamaiEmbeddedIP); cons != pkgintel.SNIConsistent {
 		t.Fatalf("Multi-zone Akamai embedded PoP should become SNIConsistent on 2nd Akamai zone, got %s (%s)", cons, detail)
+	}
+	// Sibling IP in the SAME /24 embedded ISP cache cluster (e.g. .55 & .66) must also resolve as SNIConsistent!
+	if cons, detail := hub.VerifySNIConsistency("dsadata.intel.com", net.ParseIP("203.0.113.66")); cons != pkgintel.SNIConsistent {
+		t.Fatalf("Sibling IP in confirmed Akamai embedded /24 cache must be SNIConsistent, got %s (%s)", cons, detail)
 	}
 
 	// 5. Security invariant: REALITY VPS borrowing CloudFront SNI (e.g. fastcdn.hoyoverse.com)

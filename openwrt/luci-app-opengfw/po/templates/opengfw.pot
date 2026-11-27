@@ -878,3 +878,192 @@ msgstr ""
 
 msgid "Other"
 msgstr ""
+
+msgid "3-Layer DPI Detection, Programmable Traffic Classification & Policy-Based Routing firewall."
+msgstr ""
+
+msgid "3-Layer Pipeline Architecture"
+msgstr ""
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, and manage WAN/side-router routing targets with automatic anti-loop protection."
+msgstr ""
+
+msgid "Automatically downloads and hot-reloads the latest geoip.dat and geosite.dat in the background on schedule."
+msgstr ""
+
+msgid "Auto-Update Interval"
+msgstr ""
+
+msgid "By default, \"circumvention\" matches ONLY mainstream circumvention protocols (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Mieru, Trojan, FET, UDP-FET, WireGuard) and whitelists domestic CN IPs via GeoIP Exclude = cn. Legacy/GFW-cracked protocols (SOCKS, HTTP CONNECT, OpenVPN, IPsec, SSH) are excluded from circumvention and placed in \"other\"."
+msgstr ""
+
+msgid "Circumvention (circumvention)"
+msgstr ""
+
+msgid "Configure how each classified traffic category is handled: Block, Route to a WAN interface or Next-Hop Gateway IP, Allow, Audit, or Off."
+msgstr ""
+
+msgid "Custom Destination CIDRs (CSV)"
+msgstr ""
+
+msgid "Custom Domains / Wildcards (CSV)"
+msgstr ""
+
+msgid "Custom GeoIP Download URL (Optional)"
+msgstr ""
+
+msgid "Custom GeoSite Download URL (Optional)"
+msgstr ""
+
+msgid "Daily (24h)"
+msgstr ""
+
+msgid "Delegate to Layer 2 (Recommended)"
+msgstr ""
+
+msgid "Direct Override Action"
+msgstr ""
+
+msgid "Disabled (Off)"
+msgstr ""
+
+msgid "Domestic China (CN)"
+msgstr ""
+
+msgid "Downloading & Verifying..."
+msgstr ""
+
+msgid "Downloads latest V2Ray geoip.dat & geosite.dat (ISO countries + service categories like Cloudflare/Google/Telegram) via China-accessible mirrors with integrity verification."
+msgstr ""
+
+msgid "Enable Automatic GeoIP / GeoSite Updates"
+msgstr ""
+
+msgid "Every 3 Days (72h)"
+msgstr ""
+
+msgid "Fine Rules & Hardening"
+msgstr ""
+
+msgid "GeoIP & GeoSite Auto-Update Configuration"
+msgstr ""
+
+msgid "GeoIP & GeoSite updated: %d GeoIP codes, %d GeoSite tags."
+msgstr ""
+
+msgid "GeoIP / GeoSite Intelligence & Auto-Update"
+msgstr ""
+
+msgid "GeoIP Database (geoip.dat)"
+msgstr ""
+
+msgid "GeoIP Database File Path"
+msgstr ""
+
+msgid "GeoIP DB"
+msgstr ""
+
+msgid "GeoIP Exclude (Whitelist)"
+msgstr ""
+
+msgid "GeoIP Include (Region/Cat)"
+msgstr ""
+
+msgid "GeoIP update failed."
+msgstr ""
+
+msgid "GeoSite Database (geosite.dat)"
+msgstr ""
+
+msgid "GeoSite Database File Path"
+msgstr ""
+
+msgid "GeoSite Exclude Tags (CSV)"
+msgstr ""
+
+msgid "GeoSite Include Tags (CSV)"
+msgstr ""
+
+msgid "Inspect how OpenGFW classifies any IPv4/IPv6 address by country, domestic/overseas region, GeoIP service categories, Cloud/CDN, and game accelerator database."
+msgstr ""
+
+msgid "IP Region & Category Lookup"
+msgstr ""
+
+msgid "Layer 0 (Whitelist / Blacklist) -> Layer 1 (Protocol Detection below) -> Layer 2 (Classifier & GeoIP tab) -> Layer 3 (Routing & Policies tab). Leave Layer-1 direct shields set to \"Delegate to Layer 2\" so Layer 2 classification governs cleanly."
+msgstr ""
+
+msgid "Layer 1"
+msgstr ""
+
+msgid "Layer 1 Protocols (CSV)"
+msgstr ""
+
+msgid "Layer 2 Category"
+msgstr ""
+
+msgid "Layer 2 Classification Rules (Evaluated in Order)"
+msgstr ""
+
+msgid "Layer 2 Classifier & GeoIP"
+msgstr ""
+
+msgid "Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, other). Enable, disable, edit, reorder, or add custom categories freely."
+msgstr ""
+
+msgid "Layer 2 Rules"
+msgstr ""
+
+msgid "Layer 2: Programmable Traffic Classifier & GeoIP"
+msgstr ""
+
+msgid "Layer 3 Category Dispositions (From Layer 2 Classifier)"
+msgstr ""
+
+msgid "Layer 3 Routing & Policies"
+msgstr ""
+
+msgid "Layer 3: Category Policies & Multi-WAN / Gateway IP Routing"
+msgstr ""
+
+msgid "Leave blank to use built-in jsDelivr + GitHub fallback mirrors automatically."
+msgstr ""
+
+msgid "Lookup failed."
+msgstr ""
+
+msgid "Lookup IP"
+msgstr ""
+
+msgid "Match Game Accelerator DB"
+msgstr ""
+
+msgid "Monthly (720h)"
+msgstr ""
+
+msgid "Overseas"
+msgstr ""
+
+msgid "Overview & Layer 1"
+msgstr ""
+
+msgid "Private / LAN"
+msgstr ""
+
+msgid "Region / GeoIP"
+msgstr ""
+
+msgid "Rule Name"
+msgstr ""
+
+msgid "Scheduled Auto-Update"
+msgstr ""
+
+msgid "Update GeoIP & GeoSite Now"
+msgstr ""
+
+msgid "Updated"
+msgstr ""
+
+msgid "Weekly (168h - Recommended)"
+msgstr ""

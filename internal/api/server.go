@@ -18,6 +18,7 @@ import (
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/sysinfo"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
@@ -29,16 +30,18 @@ import (
 
 // Controller exposes runtime lifecycle operations invoked by the local API.
 type Controller struct {
-	Version     string
-	Backend     string
-	Policy      func() pkgpolicy.Engine
-	Audit       pkgaudit.Recorder
-	Intel       pkgintel.Hub
-	Router      pkgrouting.PolicyRouter
-	Notifier    *notify.Dispatcher
-	ReloadFunc  func() error
-	OnBlockIP   func(net.IP, time.Duration)
-	OnUnblockIP func(net.IP) bool
+	Version       string
+	Backend       string
+	Policy        func() pkgpolicy.Engine
+	Classifier    func() *classifier.Engine
+	Audit         pkgaudit.Recorder
+	Intel         pkgintel.Hub
+	Router        pkgrouting.PolicyRouter
+	Notifier      *notify.Dispatcher
+	ReloadFunc    func() error
+	GeoUpdateFunc func(context.Context) intel.GeoUpdateResult
+	OnBlockIP     func(net.IP, time.Duration)
+	OnUnblockIP   func(net.IP) bool
 }
 
 // Server serves a lightweight JSON control API over Unix domain socket and/or loopback TCP
@@ -82,6 +85,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/v1/test", s.handlePolicyTest)
 	mux.HandleFunc("/api/v1/timeseries", s.handleTimeSeries)
 	mux.HandleFunc("/api/v1/geo", s.handleGeoStats)
+	mux.HandleFunc("/api/v1/geo/update", s.handleGeoUpdate)
+	mux.HandleFunc("/api/v1/geo/lookup", s.handleGeoLookup)
+	mux.HandleFunc("/api/v1/classifier", s.handleClassifier)
 
 	return s.authMiddleware(mux)
 }
@@ -184,25 +190,38 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		blockedCount = len(s.ctrl.Intel.ListBlockedIPs())
 		geoStats = s.ctrl.Intel.GeoStats()
 	}
+	var clsRulesCount, clsEnabledCount int
+	clsEng := s.activeClassifier()
+	if clsEng != nil {
+		rules := clsEng.Rules()
+		clsRulesCount = len(rules)
+		for _, r := range rules {
+			if r.Enabled {
+				clsEnabledCount++
+			}
+		}
+	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"running":             true,
-		"pid":                 os.Getpid(),
-		"version":             s.ctrl.Version,
-		"backend":             s.ctrl.Backend,
-		"mode":                mode,
-		"stats":               stats,
-		"wan_targets":         targets,
-		"active_routes_count": activeCount,
-		"dns_cache_entries":   dnsCacheSize,
-		"blocked_ips_count":   blockedCount,
-		"geo":                 geoStats,
-		"notify":              s.ctrl.Notifier.Stats(),
-		"in_warmup":           inWarmup,
-		"heap_alloc_bytes":    ms.HeapAlloc,
-		"sys_bytes":           ms.Sys,
-		"goroutines":          runtime.NumGoroutine(),
+		"running":                  true,
+		"pid":                      os.Getpid(),
+		"version":                  s.ctrl.Version,
+		"backend":                  s.ctrl.Backend,
+		"mode":                     mode,
+		"stats":                    stats,
+		"wan_targets":              targets,
+		"active_routes_count":      activeCount,
+		"dns_cache_entries":        dnsCacheSize,
+		"blocked_ips_count":        blockedCount,
+		"geo":                      geoStats,
+		"classifier_rules_count":   clsRulesCount,
+		"classifier_enabled_count": clsEnabledCount,
+		"notify":                   s.ctrl.Notifier.Stats(),
+		"in_warmup":                inWarmup,
+		"heap_alloc_bytes":         ms.HeapAlloc,
+		"sys_bytes":                ms.Sys,
+		"goroutines":               runtime.NumGoroutine(),
 	})
 }
 
@@ -565,12 +584,77 @@ func (s *Server) handleTimeSeries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"points": pts})
 }
 
+func (s *Server) activeClassifier() *classifier.Engine {
+	if s.ctrl.Classifier != nil {
+		if c := s.ctrl.Classifier(); c != nil {
+			return c
+		}
+	}
+	return classifier.DefaultEngine()
+}
+
 func (s *Server) handleGeoStats(w http.ResponseWriter, _ *http.Request) {
 	var st pkgintel.GeoStats
 	if s.ctrl.Intel != nil {
 		st = s.ctrl.Intel.GeoStats()
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleGeoUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	if s.ctrl.GeoUpdateFunc == nil {
+		writeJSON(w, http.StatusOK, intel.GeoUpdateResult{Updated: false, Error: "geo updater unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	res := s.ctrl.GeoUpdateFunc(ctx)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGeoLookup(w http.ResponseWriter, r *http.Request) {
+	ipStr := strings.TrimSpace(r.URL.Query().Get("ip"))
+	if ipStr == "" && r.Method == http.MethodPost {
+		var req struct {
+			IP string `json:"ip"`
+		}
+		if err := decodeBoundedJSON(w, r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		ipStr = strings.TrimSpace(req.IP)
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ip"})
+		return
+	}
+	if s.ctrl.Intel == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "intel hub unavailable"})
+		return
+	}
+	info := s.ctrl.Intel.LookupGeoIP(ip)
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleClassifier(w http.ResponseWriter, _ *http.Request) {
+	cls := s.activeClassifier()
+	rules := cls.Rules()
+	if rules == nil {
+		rules = []config.ClassifierRuleConfig{}
+	}
+	analyzers := cls.RequiredAnalyzers()
+	if analyzers == nil {
+		analyzers = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rules":              rules,
+		"required_analyzers": analyzers,
+	})
 }
 
 // handlePolicyTest performs a zero-side-effect dry-run evaluation against the active
@@ -634,6 +718,7 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.ctrl.Intel != nil {
+		resp["geo"] = s.ctrl.Intel.LookupGeoIP(dstIP)
 		if s.ctrl.Intel.IsWhitelistedIP(srcIP, dstIP) {
 			resp["matched"] = true
 			resp["action"] = "allow"
@@ -700,9 +785,10 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if cls := classifier.Classify(meta, bag, s.ctrl.Intel); cls.Detected {
+	if cls := s.activeClassifier().Evaluate(meta, bag, s.ctrl.Intel); cls.Detected {
 		bag["classify"] = cls.ToProps()
 		resp["category"] = string(cls.Category)
+		resp["classifier_rule"] = cls.RuleName
 		resp["classification_reason"] = cls.Reason
 	}
 

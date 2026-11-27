@@ -78,7 +78,7 @@ return view.extend({
 
 		function renderCategoryBadge(cat) {
 			if (!cat) return '-';
-			var col = '#666', lbl = cat;
+			var col = '#1976d2', lbl = cat;
 			if (cat === 'accelerator') { col = '#2e7d32'; lbl = _('Accelerator'); }
 			else if (cat === 'circumvention') { col = '#c62828'; lbl = _('Circumvention'); }
 			else if (cat === 'other') { col = '#ed6c02'; lbl = _('Other'); }
@@ -87,12 +87,31 @@ return view.extend({
 			}, lbl);
 		}
 
+		function renderGeoBadge(ev) {
+			var items = [];
+			if (ev.geo_country) {
+				var bg = ev.geo_country === 'CN' ? '#2e7d32' : (ev.geo_country === 'LAN' ? '#616161' : '#1976d2');
+				items.push(E('span', {
+					'style': 'display:inline-block;padding:1px 6px;margin-right:4px;border-radius:4px;color:#fff;font-size:11px;font-weight:700;background:' + bg + ';'
+				}, ev.geo_country));
+			}
+			if (Array.isArray(ev.geo_tags)) {
+				ev.geo_tags.slice(0, 2).forEach(function(tag) {
+					items.push(E('span', {
+						'style': 'display:inline-block;padding:1px 5px;margin-right:3px;border-radius:4px;background:rgba(128,128,128,0.18);border:1px solid rgba(128,128,128,0.35);font-size:10px;font-weight:600;'
+					}, tag));
+				});
+			}
+			return items.length > 0 ? E('div', { 'style': 'white-space:nowrap;' }, items) : '-';
+		}
+
 		function renderTable(events) {
 			var rows = [
 				E('tr', { 'class': 'tr table-titles' }, [
 					E('th', { 'class': 'th' }, _('Time')),
 					E('th', { 'class': 'th' }, _('Source')),
 					E('th', { 'class': 'th' }, _('Destination')),
+					E('th', { 'class': 'th' }, _('Region / GeoIP')),
 					E('th', { 'class': 'th' }, _('Protocol')),
 					E('th', { 'class': 'th' }, _('Category')),
 					E('th', { 'class': 'th' }, _('Rule')),
@@ -103,7 +122,7 @@ return view.extend({
 			];
 			if (!events || events.length === 0) {
 				rows.push(E('tr', { 'class': 'tr placeholder' }, [
-					E('td', { 'class': 'td', 'colspan': '9' }, _('No audited events in memory ring buffer.'))
+					E('td', { 'class': 'td', 'colspan': '10' }, _('No audited events in memory ring buffer.'))
 				]));
 			} else {
 				events.forEach(function(ev) {
@@ -112,6 +131,7 @@ return view.extend({
 						E('td', { 'class': 'td' }, ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '-'),
 						E('td', { 'class': 'td' }, ev.src_ip + (ev.src_port ? ':' + ev.src_port : '')),
 						E('td', { 'class': 'td' }, ev.dst_ip + (ev.dst_port ? ':' + ev.dst_port : '')),
+						E('td', { 'class': 'td' }, renderGeoBadge(ev)),
 						E('td', { 'class': 'td' }, (ev.detected_protocol || ev.transport || '-')),
 						E('td', { 'class': 'td' }, renderCategoryBadge(ev.category)),
 						E('td', { 'class': 'td' }, ev.rule_name || '-'),
@@ -256,12 +276,23 @@ return view.extend({
 				E('select', {
 					'class': 'cbi-input-select',
 					'change': function(ev) { state.category = ev.target.value; refresh(); }
-				}, [
-					E('option', { 'value': '' }, _('All Categories')),
-					E('option', { 'value': 'accelerator' }, _('Accelerator')),
-					E('option', { 'value': 'circumvention' }, _('Circumvention')),
-					E('option', { 'value': 'other' }, _('Other'))
-				]),
+				}, (function() {
+					var opts = [
+						E('option', { 'value': '' }, _('All Categories')),
+						E('option', { 'value': 'circumvention' }, _('Circumvention')),
+						E('option', { 'value': 'accelerator' }, _('Accelerator')),
+						E('option', { 'value': 'other' }, _('Other'))
+					];
+					var seen = { circumvention: true, accelerator: true, other: true };
+					uci.sections('opengfw', 'classifier_rule', function(s) {
+						var c = (s.category || '').trim();
+						if (c && !seen[c]) {
+							seen[c] = true;
+							opts.push(E('option', { 'value': c }, c));
+						}
+					});
+					return opts;
+				})()),
 				E('select', {
 					'class': 'cbi-input-select',
 					'change': function(ev) { state.action = ev.target.value; refresh(); }

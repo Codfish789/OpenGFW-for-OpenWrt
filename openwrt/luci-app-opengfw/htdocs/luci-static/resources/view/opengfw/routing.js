@@ -3,6 +3,7 @@
 'require form';
 'require rpc';
 'require poll';
+'require uci';
 'require ui';
 
 var callRoutes = rpc.declare({
@@ -66,12 +67,41 @@ function buildRoutesTable(routes) {
 
 return view.extend({
 	load: function() {
-		return callRoutes();
+		return Promise.all([
+			uci.load('opengfw'),
+			callRoutes().catch(function() { return []; })
+		]);
 	},
 
-	render: function(initialRoutes) {
-		var m = new form.Map('opengfw', _('Multi-WAN Policy-Based Routing'),
-			_('Define Layer-3 routing targets using either an alternate WAN/tunnel interface OR a next-hop Gateway IP (e.g. a LAN side-router / transparent proxy IP). Loop prevention and ICMP redirect suppression are applied automatically.'));
+	render: function(data) {
+		var initialRoutes = data[1] || [];
+
+		var wanTargets = [];
+		uci.sections('opengfw', 'wan_target', function(s) {
+			var nm = s.name || s['.name'];
+			var lbl = nm;
+			if (s.gateway) lbl += ' (IP: ' + s.gateway + ')';
+			else if (s.interface) lbl += ' (WAN: ' + s.interface + ')';
+			wanTargets.push([nm, lbl]);
+		});
+		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
+
+		var categories = [
+			['circumvention', _('Circumvention (circumvention)')],
+			['accelerator', _('Game Accelerator (accelerator)')],
+			['other', _('Other Tunnel (other)')]
+		];
+		var seenCats = { circumvention: true, accelerator: true, other: true };
+		uci.sections('opengfw', 'classifier_rule', function(s) {
+			var c = (s.category || '').trim();
+			if (c && !seenCats[c]) {
+				seenCats[c] = true;
+				categories.push([c, c]);
+			}
+		});
+
+		var m = new form.Map('opengfw', _('Layer 3: Category Policies & Multi-WAN / Gateway IP Routing'),
+			_('Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, and manage WAN/side-router routing targets with automatic anti-loop protection.'));
 
 		var g = m.section(form.NamedSection, 'main', 'global', _('Global Routing Options'));
 		g.anonymous = true;
@@ -83,6 +113,30 @@ return view.extend({
 			_('Required by Linux for multi-WAN return packets to be accepted without asymmetric drop.'));
 		o.default = '1';
 
+		// Layer 3 Category Policies (supports default + user-defined Layer 2 categories)
+		var cp = m.section(form.GridSection, 'category_policy', _('Layer 3 Category Dispositions (From Layer 2 Classifier)'),
+			_('Configure how each classified traffic category is handled: Block, Route to a WAN interface or Next-Hop Gateway IP, Allow, Audit, or Off.'));
+		cp.addremove = true;
+		cp.anonymous = false;
+
+		o = cp.option(form.Value, 'category', _('Layer 2 Category'));
+		categories.forEach(function(c) { o.value(c[0], c[1]); });
+		o.rmempty = false;
+		o.placeholder = 'circumvention / accelerator / other';
+
+		o = cp.option(form.ListValue, 'action', _('Disposition'));
+		o.value('block', _('Block Connection'));
+		o.value('route', _('Route to WAN / Gateway IP'));
+		o.value('allow', _('Allow / Bypass'));
+		o.value('audit', _('Audit & Allow (Log Only)'));
+		o.value('off', _('Disabled (Off)'));
+		o.default = 'block';
+
+		o = cp.option(form.ListValue, 'route_target', _('Target Route (WAN / Next-Hop IP)'));
+		o.depends('action', 'route');
+		wanTargets.forEach(function(t) { o.value(t[0], t[1]); });
+
+		// Route Targets (WAN Interface OR Next-Hop Gateway IP)
 		var s = m.section(form.GridSection, 'wan_target', _('Route Targets (WAN Interface / Next-Hop Gateway IP)'));
 		s.addremove = true;
 		s.anonymous = false;

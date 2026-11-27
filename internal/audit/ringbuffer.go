@@ -163,13 +163,22 @@ func (r *RingRecorder) Recent(limit int, filter pkgaudit.Filter) []pkgaudit.Even
 }
 
 func matchesQuery(ev pkgaudit.Event, q string) bool {
-	return strings.Contains(strings.ToLower(ev.SrcIP), q) ||
+	if strings.Contains(strings.ToLower(ev.SrcIP), q) ||
 		strings.Contains(strings.ToLower(ev.DstIP), q) ||
 		strings.Contains(strings.ToLower(ev.RuleName), q) ||
 		strings.Contains(strings.ToLower(ev.DetectedProtocol), q) ||
 		strings.Contains(strings.ToLower(ev.Category), q) ||
+		strings.Contains(strings.ToLower(ev.GeoCountry), q) ||
 		strings.Contains(strings.ToLower(ev.RouteTarget), q) ||
-		strings.Contains(strings.ToLower(ev.Detail), q)
+		strings.Contains(strings.ToLower(ev.Detail), q) {
+		return true
+	}
+	for _, t := range ev.GeoTags {
+		if strings.Contains(strings.ToLower(t), q) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RingRecorder) Stats() pkgaudit.Stats {

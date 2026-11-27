@@ -11,35 +11,43 @@
     }
   },
   "admin/services/opengfw/overview": {
-    "title": "Overview & Shields",
+    "title": "Overview & Layer 1",
     "order": 10,
     "action": {
       "type": "view",
       "path": "opengfw/overview"
     }
   },
+  "admin/services/opengfw/classifier": {
+    "title": "Layer 2 Classifier & GeoIP",
+    "order": 15,
+    "action": {
+      "type": "view",
+      "path": "opengfw/classifier"
+    }
+  },
   "admin/services/opengfw/routing": {
-    "title": "Multi-WAN Routing",
+    "title": "Layer 3 Routing & Policies",
     "order": 20,
     "action": {
       "type": "view",
       "path": "opengfw/routing"
     }
   },
-  "admin/services/opengfw/lists": {
-    "title": "Whitelist & Blacklist",
+  "admin/services/opengfw/rules": {
+    "title": "Fine Rules & Hardening",
     "order": 25,
     "action": {
       "type": "view",
-      "path": "opengfw/lists"
+      "path": "opengfw/rules"
     }
   },
-  "admin/services/opengfw/rules": {
-    "title": "Rules & Hardening",
+  "admin/services/opengfw/lists": {
+    "title": "Whitelist & Blacklist",
     "order": 30,
     "action": {
       "type": "view",
-      "path": "opengfw/rules"
+      "path": "opengfw/lists"
     }
   },
   "admin/services/opengfw/audit": {

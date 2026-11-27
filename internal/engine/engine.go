@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/dataplane"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
@@ -31,6 +32,7 @@ type Options struct {
 	WorkersCfg config.WorkersConfig
 	IO         dataplane.PacketIO
 	Policy     pkgpolicy.Engine
+	Classifier *classifier.Engine
 	Intel      pkgintel.Hub
 	Router     pkgrouting.PolicyRouter
 	Audit      pkgaudit.Recorder
@@ -81,6 +83,7 @@ func New(opts Options) (*Engine, error) {
 			id:         i,
 			cfg:        opts.WorkersCfg,
 			policy:     opts.Policy,
+			classifier: opts.Classifier,
 			intel:      opts.Intel,
 			router:     opts.Router,
 			audit:      opts.Audit,
@@ -96,6 +99,16 @@ func New(opts Options) (*Engine, error) {
 func (e *Engine) UpdatePolicy(p pkgpolicy.Engine) {
 	for _, w := range e.workers {
 		w.setPolicy(p)
+	}
+}
+
+// UpdateClassifier hot-swaps the active Layer-2 traffic classifier across all workers lock-free.
+func (e *Engine) UpdateClassifier(c *classifier.Engine) {
+	if c == nil {
+		c = classifier.DefaultEngine()
+	}
+	for _, w := range e.workers {
+		w.setClassifier(c)
 	}
 }
 

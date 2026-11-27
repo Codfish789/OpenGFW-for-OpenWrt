@@ -878,3 +878,192 @@ msgstr "回避プロキシ"
 
 msgid "Other"
 msgstr "その他"
+
+msgid "3-Layer DPI Detection, Programmable Traffic Classification & Policy-Based Routing firewall."
+msgstr "3層 DPI 検出・プログラマブル分類・ポリシールーティングファイアウォール。"
+
+msgid "3-Layer Pipeline Architecture"
+msgstr "3層パイプライン構造"
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, and manage WAN/side-router routing targets with automatic anti-loop protection."
+msgstr "第2層の各トラフィックカテゴリにデフォルト動作（遮断・WAN/次ホップGW IP 振分・許可・監査）を割り当て、ループ防止付きのルーティング先を管理します。"
+
+msgid "Automatically downloads and hot-reloads the latest geoip.dat and geosite.dat in the background on schedule."
+msgstr "最新の geoip.dat と geosite.dat をスケジュールに従いバックグラウンドで自動取得・検証しホットリロードします。"
+
+msgid "Auto-Update Interval"
+msgstr "自動更新間隔"
+
+msgid "By default, \"circumvention\" matches ONLY mainstream circumvention protocols (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Mieru, Trojan, FET, UDP-FET, WireGuard) and whitelists domestic CN IPs via GeoIP Exclude = cn. Legacy/GFW-cracked protocols (SOCKS, HTTP CONNECT, OpenVPN, IPsec, SSH) are excluded from circumvention and placed in \"other\"."
+msgstr "既定では \"circumvention\" は主流の現代回避プロトコル（VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Mieru, Trojan, FET, UDP-FET, WireGuard）のみを対象とし、GeoIP 除外 = cn により中国国内 IP をホワイトリスト化します。従来のプロトコル（SOCKS, HTTP CONNECT, OpenVPN, IPsec, SSH）は \"other\" に分類されます。"
+
+msgid "Circumvention (circumvention)"
+msgstr "回避プロキシ (circumvention)"
+
+msgid "Configure how each classified traffic category is handled: Block, Route to a WAN interface or Next-Hop Gateway IP, Allow, Audit, or Off."
+msgstr "第2層で分類された各カテゴリの処置（遮断・WAN/ゲートウェイ IP 振分・許可・監査・無効）を設定します。"
+
+msgid "Custom Destination CIDRs (CSV)"
+msgstr "カスタム宛先 CIDR（カンマ区切り）"
+
+msgid "Custom Domains / Wildcards (CSV)"
+msgstr "カスタムドメイン / ワイルドカード（カンマ区切り）"
+
+msgid "Custom GeoIP Download URL (Optional)"
+msgstr "カスタム GeoIP ダウンロード URL（任意）"
+
+msgid "Custom GeoSite Download URL (Optional)"
+msgstr "カスタム GeoSite ダウンロード URL（任意）"
+
+msgid "Daily (24h)"
+msgstr "毎日（24時間）"
+
+msgid "Delegate to Layer 2 (Recommended)"
+msgstr "第2層分類器へ委任（推奨）"
+
+msgid "Direct Override Action"
+msgstr "第1層直接上書きアクション"
+
+msgid "Disabled (Off)"
+msgstr "無効（オフ）"
+
+msgid "Domestic China (CN)"
+msgstr "中国国内（CN）"
+
+msgid "Downloading & Verifying..."
+msgstr "ダウンロードと整合性検証中..."
+
+msgid "Downloads latest V2Ray geoip.dat & geosite.dat (ISO countries + service categories like Cloudflare/Google/Telegram) via China-accessible mirrors with integrity verification."
+msgstr "ミラー経由で最新の V2Ray geoip.dat / geosite.dat（国コードおよび Cloudflare/Google/Telegram 等のカテゴリ）を整合性検証付きで取得します。"
+
+msgid "Enable Automatic GeoIP / GeoSite Updates"
+msgstr "GeoIP / GeoSite の自動更新を有効化"
+
+msgid "Every 3 Days (72h)"
+msgstr "3日ごと（72時間）"
+
+msgid "Fine Rules & Hardening"
+msgstr "詳細ルールと強化"
+
+msgid "GeoIP & GeoSite Auto-Update Configuration"
+msgstr "GeoIP / GeoSite 自動更新設定"
+
+msgid "GeoIP & GeoSite updated: %d GeoIP codes, %d GeoSite tags."
+msgstr "GeoIP / GeoSite を更新しました: GeoIP %d コード、GeoSite %d タグ。"
+
+msgid "GeoIP / GeoSite Intelligence & Auto-Update"
+msgstr "GeoIP / GeoSite 地域・カテゴリ DB と自動更新"
+
+msgid "GeoIP Database (geoip.dat)"
+msgstr "GeoIP データベース（geoip.dat）"
+
+msgid "GeoIP Database File Path"
+msgstr "GeoIP データベースファイルパス"
+
+msgid "GeoIP DB"
+msgstr "GeoIP DB"
+
+msgid "GeoIP Exclude (Whitelist)"
+msgstr "GeoIP 除外（ホワイトリスト）"
+
+msgid "GeoIP Include (Region/Cat)"
+msgstr "GeoIP 対象（地域/カテゴリ）"
+
+msgid "GeoIP update failed."
+msgstr "GeoIP の更新に失敗しました。"
+
+msgid "GeoSite Database (geosite.dat)"
+msgstr "GeoSite データベース（geosite.dat）"
+
+msgid "GeoSite Database File Path"
+msgstr "GeoSite データベースファイルパス"
+
+msgid "GeoSite Exclude Tags (CSV)"
+msgstr "GeoSite 除外タグ（カンマ区切り）"
+
+msgid "GeoSite Include Tags (CSV)"
+msgstr "GeoSite 対象タグ（カンマ区切り）"
+
+msgid "Inspect how OpenGFW classifies any IPv4/IPv6 address by country, domestic/overseas region, GeoIP service categories, Cloud/CDN, and game accelerator database."
+msgstr "任意の IPv4/IPv6 について、国・国内/海外区分・GeoIP サービスカテゴリ・クラウド CDN・ゲームアクセラレータ DB の分類結果を即時照会します。"
+
+msgid "IP Region & Category Lookup"
+msgstr "IP 地域・カテゴリ照会"
+
+msgid "Layer 0 (Whitelist / Blacklist) -> Layer 1 (Protocol Detection below) -> Layer 2 (Classifier & GeoIP tab) -> Layer 3 (Routing & Policies tab). Leave Layer-1 direct shields set to \"Delegate to Layer 2\" so Layer 2 classification governs cleanly."
+msgstr "第0層（白黒リスト）→ 第1層（下記のプロトコル検出）→ 第2層（分類器 & GeoIP タブ）→ 第3層（ルーティング & ポリシー タブ）。通常は第1層シールドを「第2層分類器へ委任」のまま運用することを推奨します。"
+
+msgid "Layer 1"
+msgstr "第1層検出"
+
+msgid "Layer 1 Protocols (CSV)"
+msgstr "第1層プロトコル（カンマ区切り）"
+
+msgid "Layer 2 Category"
+msgstr "第2層カテゴリ"
+
+msgid "Layer 2 Classification Rules (Evaluated in Order)"
+msgstr "第2層カスタム分類ルール（上から順に評価）"
+
+msgid "Layer 2 Classifier & GeoIP"
+msgstr "第2層：分類器 & GeoIP"
+
+msgid "Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, other). Enable, disable, edit, reorder, or add custom categories freely."
+msgstr "第2層は第1層の検出結果と GeoIP 地域/カテゴリ・GeoSite・ドメイン・CIDR を組み合わせてトラフィックを分類します（既定: circumvention, accelerator, other）。自由に有効化・編集・並替・追加が可能です。"
+
+msgid "Layer 2 Rules"
+msgstr "第2層ルール"
+
+msgid "Layer 2: Programmable Traffic Classifier & GeoIP"
+msgstr "第2層：プログラマブルトラフィック分類器 & GeoIP"
+
+msgid "Layer 3 Category Dispositions (From Layer 2 Classifier)"
+msgstr "第3層カテゴリ別処置（第2層分類結果に基づく）"
+
+msgid "Layer 3 Routing & Policies"
+msgstr "第3層：ルーティング & ポリシー"
+
+msgid "Layer 3: Category Policies & Multi-WAN / Gateway IP Routing"
+msgstr "第3層：カテゴリ別ポリシーとマルチ WAN / ゲートウェイ IP 経路制御"
+
+msgid "Leave blank to use built-in jsDelivr + GitHub fallback mirrors automatically."
+msgstr "空欄のままにすると内蔵の jsDelivr + GitHub フォールバックミラーを自動使用します。"
+
+msgid "Lookup failed."
+msgstr "照会に失敗しました。"
+
+msgid "Lookup IP"
+msgstr "IP を照会"
+
+msgid "Match Game Accelerator DB"
+msgstr "ゲームアクセラレータ DB と照合"
+
+msgid "Monthly (720h)"
+msgstr "毎月（720時間）"
+
+msgid "Overseas"
+msgstr "海外"
+
+msgid "Overview & Layer 1"
+msgstr "概要と第1層検出"
+
+msgid "Private / LAN"
+msgstr "プライベート / LAN"
+
+msgid "Region / GeoIP"
+msgstr "地域 / GeoIP"
+
+msgid "Rule Name"
+msgstr "ルール名"
+
+msgid "Scheduled Auto-Update"
+msgstr "定期自動更新"
+
+msgid "Update GeoIP & GeoSite Now"
+msgstr "GeoIP / GeoSite を今すぐ更新"
+
+msgid "Updated"
+msgstr "更新日時"
+
+msgid "Weekly (168h - Recommended)"
+msgstr "毎週（168時間・推奨）"

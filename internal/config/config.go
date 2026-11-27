@@ -25,15 +25,38 @@ func ValidInterfaceName(name string) bool {
 
 // Config is the root runtime configuration for opengfwd.
 type Config struct {
-	Mode      protocol.Mode `yaml:"mode" json:"mode"`
-	RulesFile string        `yaml:"rules_file" json:"rules_file"`
-	IO        IOConfig      `yaml:"io" json:"io"`
-	Workers   WorkersConfig `yaml:"workers" json:"workers"`
-	Intel     IntelConfig   `yaml:"intel" json:"intel"`
-	Routing   RoutingConfig `yaml:"routing" json:"routing"`
-	Audit     AuditConfig   `yaml:"audit" json:"audit"`
-	Notify    NotifyConfig  `yaml:"notify" json:"notify"`
-	API       APIConfig     `yaml:"api" json:"api"`
+	Mode       protocol.Mode    `yaml:"mode" json:"mode"`
+	RulesFile  string           `yaml:"rules_file" json:"rules_file"`
+	IO         IOConfig         `yaml:"io" json:"io"`
+	Workers    WorkersConfig    `yaml:"workers" json:"workers"`
+	Intel      IntelConfig      `yaml:"intel" json:"intel"`
+	Classifier ClassifierConfig `yaml:"classifier" json:"classifier"`
+	Routing    RoutingConfig    `yaml:"routing" json:"routing"`
+	Audit      AuditConfig      `yaml:"audit" json:"audit"`
+	Notify     NotifyConfig     `yaml:"notify" json:"notify"`
+	API        APIConfig        `yaml:"api" json:"api"`
+}
+
+// ClassifierConfig defines user-configurable Layer-2 traffic classification rules.
+// If Rules is empty (and Configured is false), built-in defaults (circumvention / accelerator / other) apply.
+type ClassifierConfig struct {
+	Configured bool                   `yaml:"configured,omitempty" json:"configured,omitempty"`
+	Rules      []ClassifierRuleConfig `yaml:"rules,omitempty" json:"rules,omitempty"`
+}
+
+// ClassifierRuleConfig defines a single ordered Layer-2 traffic classification rule.
+type ClassifierRuleConfig struct {
+	Name             string   `yaml:"name" json:"name"`
+	Enabled          bool     `yaml:"enabled" json:"enabled"`
+	Category         string   `yaml:"category" json:"category"`
+	Protocols        []string `yaml:"protocols,omitempty" json:"protocols,omitempty"`
+	GeoIPExclude     []string `yaml:"geoip_exclude,omitempty" json:"geoip_exclude,omitempty"`
+	GeoIPInclude     []string `yaml:"geoip_include,omitempty" json:"geoip_include,omitempty"`
+	GeoSiteInclude   []string `yaml:"geosite_include,omitempty" json:"geosite_include,omitempty"`
+	GeoSiteExclude   []string `yaml:"geosite_exclude,omitempty" json:"geosite_exclude,omitempty"`
+	Domains          []string `yaml:"domains,omitempty" json:"domains,omitempty"`
+	CIDRs            []string `yaml:"cidrs,omitempty" json:"cidrs,omitempty"`
+	MatchAccelVendor bool     `yaml:"match_accel_vendor,omitempty" json:"match_accel_vendor,omitempty"`
 }
 
 // NotifyConfig configures asynchronous bounded Webhook and Syslog SIEM alerting.
@@ -94,6 +117,10 @@ type IntelConfig struct {
 	DomainLists          map[string]string `yaml:"domain_lists,omitempty" json:"domain_lists,omitempty"`
 	GeoIPFile            string            `yaml:"geoip_file,omitempty" json:"geoip_file,omitempty"`
 	GeoSiteFile          string            `yaml:"geosite_file,omitempty" json:"geosite_file,omitempty"`
+	GeoAutoUpdate        bool              `yaml:"geo_auto_update" json:"geo_auto_update"`
+	GeoUpdateInterval    time.Duration     `yaml:"geo_update_interval,omitempty" json:"geo_update_interval,omitempty"`
+	GeoIPURL             string            `yaml:"geoip_url,omitempty" json:"geoip_url,omitempty"`
+	GeoSiteURL           string            `yaml:"geosite_url,omitempty" json:"geosite_url,omitempty"`
 	AcceleratorDomains   []string          `yaml:"accelerator_domains,omitempty" json:"accelerator_domains,omitempty"`
 	AcceleratorCIDRs     []string          `yaml:"accelerator_cidrs,omitempty" json:"accelerator_cidrs,omitempty"`
 	WhitelistFile        string            `yaml:"whitelist_file,omitempty" json:"whitelist_file,omitempty"`
@@ -165,6 +192,8 @@ func Default() *Config {
 			PortHopWindow:        60 * time.Second,
 			PortHopThreshold:     4,
 			PortHopMaxTracked:    4096,
+			GeoAutoUpdate:        false,
+			GeoUpdateInterval:    7 * 24 * time.Hour,
 		},
 		Routing: RoutingConfig{
 			Enabled:         true,

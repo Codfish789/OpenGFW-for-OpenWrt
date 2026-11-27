@@ -19,6 +19,8 @@ type Event struct {
 	DstPort          uint16        `json:"dst_port"`
 	DetectedProtocol string        `json:"detected_protocol"`
 	Category         string        `json:"category,omitempty"`
+	GeoCountry       string        `json:"geo_country,omitempty"`
+	GeoTags          []string      `json:"geo_tags,omitempty"`
 	RuleName         string        `json:"rule_name"`
 	Action           string        `json:"action"`
 	Enforced         bool          `json:"enforced"`

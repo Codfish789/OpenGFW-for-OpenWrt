@@ -76,11 +76,14 @@ function formatBytesMB(b) {
 function renderStatusCard(st) {
 	var running = !!st.running;
 	var stats = st.stats || {};
+	var geo = st.geo || {};
 	var badgeColor = running ? '#2e7d32' : '#c62828';
 	var badgeText = running ? _('RUNNING') : _('STOPPED');
 	var procMeta = running && st.pid
 		? ('PID ' + st.pid + ' · ' + formatBytesMB(st.heap_alloc_bytes) + ' (' + (st.goroutines || 0) + ' gr)')
 		: '';
+	var clsSummary = (st.classifier_enabled_count || 0) + ' / ' + (st.classifier_rules_count || 0);
+	var geoSummary = geo.geoip_loaded ? (geo.geoip_codes + ' ' + _('codes')) : _('Not loaded');
 
 	return E('div', { 'class': 'cbi-section', 'style': 'padding: 12px 16px;' }, [
 		E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;' }, [
@@ -145,10 +148,11 @@ function renderStatusCard(st) {
 			statBox(_('WAN Routed'), stats.routed_total || 0),
 			statBox(_('Audit Only'), stats.audit_only_total || 0),
 			statBox(_('Active PBR'), st.active_routes_count || 0),
+			statBox(_('Layer 2 Rules'), clsSummary),
+			statBox(_('GeoIP DB'), geoSummary),
 			statBox(_('DNS Cache'), st.dns_cache_entries || 0),
-			statBox(_('Dyn Blocklist'), st.blocked_ips_count || 0),
-			statBox(_('Whitelist'), ((st.geo && ((st.geo.whitelist_ips || 0) + (st.geo.whitelist_domains || 0))) || 0)),
-			statBox(_('Blacklist'), ((st.geo && ((st.geo.blacklist_ips || 0) + (st.geo.blacklist_domains || 0))) || 0))
+			statBox(_('Whitelist'), ((geo.whitelist_ips || 0) + (geo.whitelist_domains || 0))),
+			statBox(_('Blacklist'), ((geo.blacklist_ips || 0) + (geo.blacklist_domains || 0)))
 		]),
 		renderCategoryHits(stats.category_hits || {}),
 		renderProtocolHits(stats.protocol_hits || {})
@@ -159,20 +163,19 @@ function categoryBadgeMeta(cat) {
 	if (cat === 'accelerator') return { label: _('Accelerator'), bg: 'rgba(46,125,50,0.18)', border: '#2e7d32', color: '#2e7d32' };
 	if (cat === 'circumvention') return { label: _('Circumvention / Proxy'), bg: 'rgba(198,40,40,0.18)', border: '#c62828', color: '#c62828' };
 	if (cat === 'other') return { label: _('Other Tunnel'), bg: 'rgba(237,108,2,0.18)', border: '#ed6c02', color: '#ed6c02' };
-	return { label: cat, bg: 'rgba(128,128,128,0.18)', border: 'rgba(128,128,128,0.35)', color: 'inherit' };
+	return { label: cat, bg: 'rgba(25,118,210,0.16)', border: '#1976d2', color: '#1976d2' };
 }
 
 function renderCategoryHits(hits) {
-	var order = ['accelerator', 'circumvention', 'other'];
-	var chips = [];
-	order.forEach(function(k) {
-		if (!hits[k]) return;
+	var keys = Object.keys(hits).filter(function(k) { return hits[k] > 0; })
+		.sort(function(a, b) { return hits[b] - hits[a]; });
+	if (keys.length === 0) return '';
+	var chips = keys.map(function(k) {
 		var m = categoryBadgeMeta(k);
-		chips.push(E('span', {
+		return E('span', {
 			'style': 'display:inline-block;padding:2px 9px;margin:2px 6px 2px 0;border-radius:12px;background:' + m.bg + ';border:1px solid ' + m.border + ';color:' + m.color + ';font-size:12px;font-weight:700;'
-		}, m.label + ': ' + hits[k]));
+		}, m.label + ': ' + hits[k]);
 	});
-	if (chips.length === 0) return '';
 	return E('div', { 'style': 'margin-top:10px; font-size:12px;' }, [
 		E('strong', { 'style': 'margin-right:8px; opacity:0.85;' }, _('Category Hit Breakdown') + ':')
 	].concat(chips));
@@ -194,7 +197,7 @@ function renderProtocolHits(hits) {
 function statBox(label, val) {
 	return E('div', { 'style': 'border:1px solid rgba(128,128,128,0.35); border-radius:6px; padding:8px 10px; background:rgba(128,128,128,0.06);' }, [
 		E('div', { 'style': 'font-size:12px; opacity:0.75;' }, label),
-		E('div', { 'style': 'font-size:18px; font-weight:700; margin-top:2px;' }, String(val))
+		E('div', { 'style': 'font-size:17px; font-weight:700; margin-top:2px;' }, String(val))
 	]);
 }
 
@@ -298,8 +301,16 @@ return view.extend({
 		});
 		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
 
+		var archBanner = E('div', {
+			'class': 'cbi-section',
+			'style': 'padding:10px 16px; border-left:4px solid #1976d2; background:rgba(25,118,210,0.06); font-size:13px;'
+		}, [
+			E('strong', {}, _('3-Layer Pipeline Architecture') + ': '),
+			E('span', {}, _('Layer 0 (Whitelist / Blacklist) -> Layer 1 (Protocol Detection below) -> Layer 2 (Classifier & GeoIP tab) -> Layer 3 (Routing & Policies tab). Leave Layer-1 direct shields set to "Delegate to Layer 2" so Layer 2 classification governs cleanly.'))
+		]);
+
 		var m = new form.Map('opengfw', _('OpenGFW-for-OpenWrt'),
-			_('Enterprise DPI & Multi-WAN Policy-Based Routing firewall. Detected protocols can be audited, blocked, or dynamically steered to an alternate WAN interface.'));
+			_('3-Layer DPI Detection, Programmable Traffic Classification & Policy-Based Routing firewall.'));
 
 		var s = m.section(form.NamedSection, 'main', 'global', _('Core Service Settings'));
 		s.anonymous = true;
@@ -332,43 +343,19 @@ return view.extend({
 			_('Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation.'));
 		o.default = '1';
 
-		// Layer 2 Classification -> Layer 3 Default Routing / Disposition
-		var catDefs = [
-			['accelerator',   _('Game Accelerators (Category: accelerator)'),            _('Commercial boosters (UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag) & native KCP / RakNet gaming tunnels.'), 'allow'],
-			['circumvention', _('Circumvention / Proxy (Category: circumvention)'),      _('Overseas circumvention proxies & VPN tunnels (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Trojan, Mieru, overseas SS/VMess/WireGuard/OpenVPN).'), 'block'],
-			['other',         _('Other Tunnels & Domestic Encrypted (Category: other)'), _('Enterprise VPNs (IPsec / L2TP / PPTP), outbound SSH tunnels, and domestic non-accelerator encrypted traffic.'), 'audit']
-		];
-		catDefs.forEach(function(item) {
-			var cid = item[0], ctitle = item[1], cdesc = item[2], cdef = item[3];
-			var cs = m.section(form.NamedSection, cid, 'category_policy', ctitle, cdesc);
-			cs.anonymous = false;
-
-			var cact = cs.option(form.ListValue, 'action', _('Disposition'));
-			cact.value('allow', _('Allow / Bypass'));
-			cact.value('audit', _('Audit & Allow (Log Only)'));
-			cact.value('block', _('Block Connection'));
-			cact.value('route', _('Route to WAN / Gateway IP'));
-			cact.value('off', _('Delegate to Per-Protocol Shields'));
-			cact.default = cdef;
-
-			var ctgt = cs.option(form.ListValue, 'route_target', _('Target Route (WAN / Next-Hop IP)'));
-			ctgt.depends('action', 'route');
-			wanTargets.forEach(function(t) { ctgt.value(t[0], t[1]); });
-		});
-
-		// Layer 1 Protocol Shield Matrix (fine-grained overrides & Strict-mode toggles)
+		// Layer 1 Protocol Detection Direct Overrides
 		getShields().forEach(function(item) {
 			var id = item[0], title = item[1], desc = item[2], hasStrict = item[3], allowOption = item[4];
-			var ps = m.section(form.NamedSection, id, 'shield', title, desc);
+			var ps = m.section(form.NamedSection, id, 'shield', _('Layer 1') + ': ' + title, desc);
 			ps.anonymous = false;
 
-			var act = ps.option(form.ListValue, 'action', _('Disposition'));
-			act.value('off', _('Disabled'));
+			var act = ps.option(form.ListValue, 'action', _('Direct Override Action'));
+			act.value('off', _('Delegate to Layer 2 (Recommended)'));
 			act.value('audit', _('Audit Only'));
 			act.value('allow', allowOption ? _('Exempt / Allow (Anti-FP)') : _('Allow / Bypass'));
 			act.value('block', _('Block Connection'));
 			act.value('route', _('Route to WAN / Gateway IP'));
-			act.default = allowOption ? 'allow' : 'block';
+			act.default = 'off';
 
 			var tgt = ps.option(form.ListValue, 'route_target', _('Target Route (WAN / Next-Hop IP)'));
 			tgt.depends('action', 'route');
@@ -382,7 +369,7 @@ return view.extend({
 
 		return m.render().then(function(mapEl) {
 			var doctorBox = E('div', { 'id': 'opengfw-doctor-box', 'style': 'display:none;' });
-			return E('div', {}, [statusBox, doctorBox, mapEl]);
+			return E('div', {}, [statusBox, doctorBox, archBanner, mapEl]);
 		});
 	}
 });

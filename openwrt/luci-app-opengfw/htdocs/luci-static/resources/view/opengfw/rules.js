@@ -162,11 +162,19 @@ return view.extend({
 			o.value(c.ip, lbl);
 		});
 
-		o = dev.option(form.ListValue, 'category', _('Traffic Category (Layer 2)'));
+		o = dev.option(form.Value, 'category', _('Traffic Category (Layer 2)'));
 		o.value('all', _('All Categories'));
-		o.value('accelerator', _('Game Accelerator (accelerator)'));
 		o.value('circumvention', _('Circumvention / Proxy (circumvention)'));
+		o.value('accelerator', _('Game Accelerator (accelerator)'));
 		o.value('other', _('Other Tunnel (other)'));
+		var seenCats = { all: true, circumvention: true, accelerator: true, other: true };
+		uci.sections('opengfw', 'classifier_rule', function(s) {
+			var c = (s.category || '').trim();
+			if (c && !seenCats[c]) {
+				seenCats[c] = true;
+				o.value(c, c);
+			}
+		});
 		o.default = 'all';
 
 		o = dev.option(form.ListValue, 'detected_protocol', _('Detected Protocol'));

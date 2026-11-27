@@ -878,3 +878,192 @@ msgstr "翻牆"
 
 msgid "Other"
 msgstr "其他"
+
+msgid "3-Layer DPI Detection, Programmable Traffic Classification & Policy-Based Routing firewall."
+msgstr "三層架構 DPI 深度偵測、可程式化流量分類與策略路由防火牆。"
+
+msgid "3-Layer Pipeline Architecture"
+msgstr "三層管線架構"
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, and manage WAN/side-router routing targets with automatic anti-loop protection."
+msgstr "為第二層的每個流量分類設定預設處置動作（阻斷、分流至指定 WAN 口或下一跳閘道 IP、放行或稽核），並管理多 WAN / 旁路由出口目標（自動防迴圈）。"
+
+msgid "Automatically downloads and hot-reloads the latest geoip.dat and geosite.dat in the background on schedule."
+msgstr "按設定週期於背景自動下載最新 geoip.dat 與 geosite.dat，驗證通過後無感熱重載。"
+
+msgid "Auto-Update Interval"
+msgstr "自動更新週期"
+
+msgid "By default, \"circumvention\" matches ONLY mainstream circumvention protocols (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Mieru, Trojan, FET, UDP-FET, WireGuard) and whitelists domestic CN IPs via GeoIP Exclude = cn. Legacy/GFW-cracked protocols (SOCKS, HTTP CONNECT, OpenVPN, IPsec, SSH) are excluded from circumvention and placed in \"other\"."
+msgstr "預設「翻牆（circumvention）」規則僅偵測主流現代翻牆協定（VLESS+REALITY、Hysteria 2、TUIC、AnyTLS、XHTTP、Mieru、Trojan、FET、UDP-FET、WireGuard），並透過 GeoIP 排除 = cn 自動將中國大陸 IP 加入白名單；已被完整破解的傳統協定（SOCKS、HTTP CONNECT、OpenVPN、IPsec、SSH）已移出翻牆規則並歸入「其他（other）」。"
+
+msgid "Circumvention (circumvention)"
+msgstr "翻牆 / 代理 (circumvention)"
+
+msgid "Configure how each classified traffic category is handled: Block, Route to a WAN interface or Next-Hop Gateway IP, Allow, Audit, or Off."
+msgstr "設定第二層各流量分類的預設處置方式：阻斷、分流至指定 WAN 口或下一跳閘道 IP、放行、僅稽核或關閉。"
+
+msgid "Custom Destination CIDRs (CSV)"
+msgstr "自訂目標網段 CIDRs（逗號分隔）"
+
+msgid "Custom Domains / Wildcards (CSV)"
+msgstr "自訂網域 / 萬用字元（逗號分隔）"
+
+msgid "Custom GeoIP Download URL (Optional)"
+msgstr "自訂 GeoIP 下載網址（選填）"
+
+msgid "Custom GeoSite Download URL (Optional)"
+msgstr "自訂 GeoSite 下載網址（選填）"
+
+msgid "Daily (24h)"
+msgstr "每天（24 小時）"
+
+msgid "Delegate to Layer 2 (Recommended)"
+msgstr "交由第二層分類器處理（建議）"
+
+msgid "Direct Override Action"
+msgstr "第一層直接覆寫動作"
+
+msgid "Disabled (Off)"
+msgstr "已停用（關閉）"
+
+msgid "Domestic China (CN)"
+msgstr "中國大陸（國內）"
+
+msgid "Downloading & Verifying..."
+msgstr "正在下載並驗證資料庫..."
+
+msgid "Downloads latest V2Ray geoip.dat & geosite.dat (ISO countries + service categories like Cloudflare/Google/Telegram) via China-accessible mirrors with integrity verification."
+msgstr "透過高可用鏡像自動下載最新 V2Ray geoip.dat 與 geosite.dat（含全球國家/地區代碼及 Cloudflare/Google/Telegram 等服務類別），經完整性驗證後原子替換。"
+
+msgid "Enable Automatic GeoIP / GeoSite Updates"
+msgstr "啟用 GeoIP / GeoSite 排程自動更新"
+
+msgid "Every 3 Days (72h)"
+msgstr "每 3 天（72 小時）"
+
+msgid "Fine Rules & Hardening"
+msgstr "精細規則與加固"
+
+msgid "GeoIP & GeoSite Auto-Update Configuration"
+msgstr "GeoIP 與 GeoSite 自動更新設定"
+
+msgid "GeoIP & GeoSite updated: %d GeoIP codes, %d GeoSite tags."
+msgstr "GeoIP 與 GeoSite 更新成功：已載入 %d 個地區/類別碼、%d 個網域標籤。"
+
+msgid "GeoIP / GeoSite Intelligence & Auto-Update"
+msgstr "GeoIP / GeoSite 地區與類別資料庫及自動更新"
+
+msgid "GeoIP Database (geoip.dat)"
+msgstr "GeoIP 資料庫（geoip.dat）"
+
+msgid "GeoIP Database File Path"
+msgstr "GeoIP 資料庫檔案路徑"
+
+msgid "GeoIP DB"
+msgstr "GeoIP 地區庫"
+
+msgid "GeoIP Exclude (Whitelist)"
+msgstr "GeoIP 排除（地區白名單）"
+
+msgid "GeoIP Include (Region/Cat)"
+msgstr "GeoIP 包含（限定地區/類別）"
+
+msgid "GeoIP update failed."
+msgstr "GeoIP 更新失敗。"
+
+msgid "GeoSite Database (geosite.dat)"
+msgstr "GeoSite 資料庫（geosite.dat）"
+
+msgid "GeoSite Database File Path"
+msgstr "GeoSite 資料庫檔案路徑"
+
+msgid "GeoSite Exclude Tags (CSV)"
+msgstr "GeoSite 排除標籤（逗號分隔）"
+
+msgid "GeoSite Include Tags (CSV)"
+msgstr "GeoSite 包含標籤（逗號分隔）"
+
+msgid "Inspect how OpenGFW classifies any IPv4/IPv6 address by country, domestic/overseas region, GeoIP service categories, Cloud/CDN, and game accelerator database."
+msgstr "即時查詢任意 IPv4/IPv6 的國家/地區、國內外歸屬、GeoIP 服務類別（Cloudflare/Google/Telegram 等）、雲端 CDN 與遊戲加速器庫分類結果。"
+
+msgid "IP Region & Category Lookup"
+msgstr "IP 地區與類別即時查詢"
+
+msgid "Layer 0 (Whitelist / Blacklist) -> Layer 1 (Protocol Detection below) -> Layer 2 (Classifier & GeoIP tab) -> Layer 3 (Routing & Policies tab). Leave Layer-1 direct shields set to \"Delegate to Layer 2\" so Layer 2 classification governs cleanly."
+msgstr "第 0 層（黑白名單）-> 第 1 層（下方協定偵測）-> 第 2 層（分類器與 GeoIP 頁籤）-> 第 3 層（路由與分類處置頁籤）。建議保持第一層直接覆寫為「交由第二層分類器處理」，由第二層規則統一精準分類。"
+
+msgid "Layer 1"
+msgstr "第一層偵測"
+
+msgid "Layer 1 Protocols (CSV)"
+msgstr "第一層協定清單（逗號分隔）"
+
+msgid "Layer 2 Category"
+msgstr "第二層流量分類"
+
+msgid "Layer 2 Classification Rules (Evaluated in Order)"
+msgstr "第二層自訂分類規則（依序比對）"
+
+msgid "Layer 2 Classifier & GeoIP"
+msgstr "第二層：分類器與 GeoIP"
+
+msgid "Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, other). Enable, disable, edit, reorder, or add custom categories freely."
+msgstr "第二層將第一層偵測出的協定結合 GeoIP 地區/類別、GeoSite、網域與 CIDR 網段劃分為流量類別（預設內建：翻牆、遊戲加速器、其他），支援自由開關、編輯、排序與新增自訂分類。"
+
+msgid "Layer 2 Rules"
+msgstr "第二層規則"
+
+msgid "Layer 2: Programmable Traffic Classifier & GeoIP"
+msgstr "第二層：可程式化流量分類器與 GeoIP"
+
+msgid "Layer 3 Category Dispositions (From Layer 2 Classifier)"
+msgstr "第三層分類處置策略（承接第二層分類結果）"
+
+msgid "Layer 3 Routing & Policies"
+msgstr "第三層：路由與分類處置"
+
+msgid "Layer 3: Category Policies & Multi-WAN / Gateway IP Routing"
+msgstr "第三層：分類處置與多 WAN / 閘道 IP 路由"
+
+msgid "Leave blank to use built-in jsDelivr + GitHub fallback mirrors automatically."
+msgstr "留空將自動使用內建 jsDelivr + GitHub 備援鏡像。"
+
+msgid "Lookup failed."
+msgstr "查詢失敗。"
+
+msgid "Lookup IP"
+msgstr "查詢 IP 歸屬與類別"
+
+msgid "Match Game Accelerator DB"
+msgstr "聯動遊戲加速器特徵庫"
+
+msgid "Monthly (720h)"
+msgstr "每月（720 小時）"
+
+msgid "Overseas"
+msgstr "海外地區"
+
+msgid "Overview & Layer 1"
+msgstr "總覽與第一層偵測"
+
+msgid "Private / LAN"
+msgstr "區域網路 / 內網"
+
+msgid "Region / GeoIP"
+msgstr "地區 / GeoIP 類別"
+
+msgid "Rule Name"
+msgstr "規則名稱"
+
+msgid "Scheduled Auto-Update"
+msgstr "排程自動更新"
+
+msgid "Update GeoIP & GeoSite Now"
+msgstr "立即更新 GeoIP / GeoSite"
+
+msgid "Updated"
+msgstr "更新時間"
+
+msgid "Weekly (168h - Recommended)"
+msgstr "每週（168 小時，建議）"

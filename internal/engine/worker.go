@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
@@ -30,6 +31,7 @@ type workerOptions struct {
 	id         int
 	cfg        config.WorkersConfig
 	policy     pkgpolicy.Engine
+	classifier *classifier.Engine
 	intel      pkgintel.Hub
 	router     pkgrouting.PolicyRouter
 	audit      pkgaudit.Recorder
@@ -47,8 +49,9 @@ type worker struct {
 	ch     chan *workerPacket
 	logger *slog.Logger
 
-	policy   atomic.Pointer[policyHolder]
-	intel    pkgintel.Hub
+	policy     atomic.Pointer[policyHolder]
+	classifier atomic.Pointer[classifier.Engine]
+	intel      pkgintel.Hub
 	router   pkgrouting.PolicyRouter
 	audit    pkgaudit.Recorder
 	notifier EventSink
@@ -88,6 +91,11 @@ func newWorker(opts workerOptions) *worker {
 		serBuf:   gopacket.NewSerializeBuffer(),
 	}
 	w.policy.Store(&policyHolder{engine: opts.policy})
+	if opts.classifier != nil {
+		w.classifier.Store(opts.classifier)
+	} else {
+		w.classifier.Store(classifier.DefaultEngine())
+	}
 
 	w.tcpFactory = &tcpStreamFactory{
 		worker:     w,
@@ -109,6 +117,28 @@ func (w *worker) getPolicy() pkgpolicy.Engine {
 
 func (w *worker) setPolicy(p pkgpolicy.Engine) {
 	w.policy.Store(&policyHolder{engine: p})
+}
+
+func (w *worker) getClassifier() *classifier.Engine {
+	if c := w.classifier.Load(); c != nil {
+		return c
+	}
+	return classifier.DefaultEngine()
+}
+
+func (w *worker) setClassifier(c *classifier.Engine) {
+	if c == nil {
+		c = classifier.DefaultEngine()
+	}
+	w.classifier.Store(c)
+}
+
+func (w *worker) enrichGeo(dstIP net.IP) (country string, tags []string) {
+	if w.intel == nil || dstIP == nil {
+		return "", nil
+	}
+	gi := w.intel.LookupGeoIP(dstIP)
+	return gi.Country, gi.Categories
 }
 
 func (w *worker) run(ctx context.Context) {
@@ -313,6 +343,7 @@ func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.Lo
 			}
 			logged[m.RuleName] = struct{}{}
 		}
+		geoCountry, geoTags := w.enrichGeo(meta.DstIP)
 		w.audit.Record(pkgaudit.Event{
 			Timestamp:        time.Now(),
 			Transport:        meta.Proto.String(),
@@ -322,6 +353,8 @@ func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.Lo
 			DstPort:          meta.DstPort,
 			DetectedProtocol: m.DetectedProtocol,
 			Category:         m.Category,
+			GeoCountry:       geoCountry,
+			GeoTags:          geoTags,
 			RuleName:         m.RuleName,
 			Action:           "audit",
 			Enforced:         false,
@@ -339,6 +372,7 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 
 	if dec.Log || dec.Action != protocol.ActionAllow {
 		if dec.Log || dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute || dec.Action == protocol.ActionModify {
+			geoCountry, geoTags := w.enrichGeo(meta.DstIP)
 			ev := pkgaudit.Event{
 				Timestamp:        time.Now(),
 				Transport:        meta.Proto.String(),
@@ -348,6 +382,8 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 				DstPort:          meta.DstPort,
 				DetectedProtocol: dec.DetectedProtocol,
 				Category:         dec.Category,
+				GeoCountry:       geoCountry,
+				GeoTags:          geoTags,
 				RuleName:         dec.RuleName,
 				Action:           dec.Action.String(),
 				Enforced:         enforced,

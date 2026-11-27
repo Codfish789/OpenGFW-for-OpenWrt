@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -35,10 +37,13 @@ var errMalformedProtobuf = errors.New("malformed protobuf wire stream")
 // geoip.dat binary files using a pure zero-dependency wire decoder.
 // Only country codes actually queried by active rules are decoded into O(log N) IPSets.
 type GeoIPDB struct {
-	raw map[string][][]byte // lower(country_code) -> raw GeoIP message payloads
+	codesCount int
+	raw        map[string][][]byte // lower(country_code) -> raw GeoIP message payloads (freed once allLoaded)
 
-	mu       sync.RWMutex
-	compiled map[string]*IPSet // nil entry caches negative/empty lookups
+	mu         sync.RWMutex
+	compiled   map[string]*IPSet // nil entry caches negative/empty lookups
+	allLoaded  bool
+	sortedKeys []string
 }
 
 // LoadGeoIPFile reads and indexes a V2Ray geoip.dat file from disk.
@@ -77,8 +82,9 @@ func ParseGeoIPData(data []byte) (*GeoIPDB, error) {
 		}
 	}
 	return &GeoIPDB{
-		raw:      raw,
-		compiled: make(map[string]*IPSet, 8),
+		codesCount: len(raw),
+		raw:        raw,
+		compiled:   make(map[string]*IPSet, 8),
 	}, nil
 }
 
@@ -87,7 +93,25 @@ func (db *GeoIPDB) CodesCount() int {
 	if db == nil {
 		return 0
 	}
-	return len(db.raw)
+	return db.codesCount
+}
+
+// HasCode reports whether the specified country/category code exists in this GeoIP database.
+func (db *GeoIPDB) HasCode(code string) bool {
+	if db == nil {
+		return false
+	}
+	key := strings.ToLower(strings.TrimSpace(code))
+	if key == "" {
+		return false
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.allLoaded {
+		set, ok := db.compiled[key]
+		return ok && set != nil
+	}
+	return len(db.raw[key]) > 0
 }
 
 // Match reports whether ip belongs to the specified country/category code (case-insensitive).
@@ -126,6 +150,51 @@ func (db *GeoIPDB) Match(ip net.IP, code string) bool {
 	}
 	db.mu.Unlock()
 	return built.Contains(ip)
+}
+
+// LookupCodes returns all matching country & service category codes from geoip.dat for ip
+// (e.g. ["us", "cloudflare"] or ["cn"]). All sets are lazily compiled once on first
+// reverse lookup and searched via O(log N) binary search, then raw protobuf bytes are freed.
+func (db *GeoIPDB) LookupCodes(ip net.IP) []string {
+	if db == nil || ip == nil || db.codesCount == 0 {
+		return nil
+	}
+	db.mu.RLock()
+	loaded := db.allLoaded
+	keys := db.sortedKeys
+	db.mu.RUnlock()
+
+	if !loaded {
+		db.mu.Lock()
+		if !db.allLoaded {
+			keys = make([]string, 0, len(db.raw))
+			for code, payloads := range db.raw {
+				keys = append(keys, code)
+				if _, ok := db.compiled[code]; !ok {
+					db.compiled[code] = decodeGeoIPSet(payloads)
+				}
+			}
+			sort.Strings(keys)
+			db.sortedKeys = keys
+			db.raw = nil // free raw 16+ MB protobuf slice once all IPSets are compiled
+			db.allLoaded = true
+			db.mu.Unlock()
+			debug.FreeOSMemory()
+		} else {
+			keys = db.sortedKeys
+			db.mu.Unlock()
+		}
+	}
+
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var matched []string
+	for _, code := range keys {
+		if set := db.compiled[code]; set != nil && set.Contains(ip) {
+			matched = append(matched, code)
+		}
+	}
+	return matched
 }
 
 func decodeGeoIPSet(entries [][]byte) *IPSet {

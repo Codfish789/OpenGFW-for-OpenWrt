@@ -33,6 +33,9 @@ case "$1" in
   "doctor": {},
   "timeseries": { "limit": 30 },
   "geo_status": {},
+  "geo_update": {},
+  "geo_lookup": { "ip": "" },
+  "classifier": {},
   "export_bundle": {},
   "import_custom_rules": { "content": "" },
   "rollback_custom_rules": {},
@@ -125,6 +128,30 @@ EOF
 					"$PROG" ctl -s "$SOCK" geo 2>/dev/null || echo '{"geoip_loaded":false,"geosite_loaded":false}'
 				else
 					echo '{"geoip_loaded":false,"geosite_loaded":false}'
+				fi
+				;;
+			geo_update)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" geo-update 2>/dev/null || echo '{"updated":false,"error":"geo update request failed"}'
+				else
+					echo '{"updated":false,"error":"service not running"}'
+				fi
+				;;
+			geo_lookup)
+				read -r input
+				json_load "$input"
+				json_get_var ip ip ""
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" -dst "$ip" geo-lookup 2>/dev/null || echo '{"error":"lookup failed"}'
+				else
+					echo '{"error":"invalid ip or service stopped"}'
+				fi
+				;;
+			classifier)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" classifier 2>/dev/null || echo '{"rules":[],"required_analyzers":[]}'
+				else
+					echo '{"rules":[],"required_analyzers":[]}'
 				fi
 				;;
 			export_bundle)

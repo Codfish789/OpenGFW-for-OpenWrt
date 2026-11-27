@@ -24,6 +24,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/api"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/audit"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/dataplane"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/engine"
@@ -85,7 +86,7 @@ func usage() {
 %s
   opengfwd run      -c <config.yaml> [-r <rules.yaml>]
   opengfwd validate -c <config.yaml> [-r <rules.yaml>]
-  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
+  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|geo-update|geo-lookup <ip>|classifier|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
   opengfwd version
 
 %s
@@ -166,6 +167,9 @@ func cmdValidate(args []string) error {
 	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {
 		return fmt.Errorf("validate geoip/geosite databases: %w", err)
 	}
+	if _, err := classifier.NewEngine(cfg.Classifier); err != nil {
+		return fmt.Errorf("validate layer-2 classifier rules: %w", err)
+	}
 	pol, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
 	if err != nil {
 		return err
@@ -229,15 +233,22 @@ func cmdRun(args []string) error {
 	}
 
 	var polMu sync.RWMutex
+	curClassifier, err := classifier.NewEngine(cfg.Classifier)
+	if err != nil {
+		return fmt.Errorf("compile layer-2 classifier: %w", err)
+	}
 	curPolicy, err := loadAndCompilePolicy(cfg, *rulesPath, hub, logger)
 	if err != nil {
 		return fmt.Errorf("compile policy: %w", err)
 	}
 
+	geoUpdater := intel.NewGeoUpdater(hub, pktIO.ProtectedDialContext, logger)
+
 	eng, err := engine.New(engine.Options{
 		WorkersCfg: cfg.Workers,
 		IO:         pktIO,
 		Policy:     curPolicy,
+		Classifier: curClassifier,
 		Intel:      hub,
 		Router:     pbr,
 		Audit:      auditRec,
@@ -259,10 +270,15 @@ func cmdRun(args []string) error {
 		if err := hub.ReloadAccessLists(newCfg.Intel.WhitelistEntries, newCfg.Intel.BlacklistEntries, newCfg.Intel.WhitelistFile, newCfg.Intel.BlacklistFile); err != nil {
 			return fmt.Errorf("reload global whitelist/blacklist: %w", err)
 		}
+		hub.UpdateGeoConfig(newCfg.Intel.GeoAutoUpdate, newCfg.Intel.GeoUpdateInterval, newCfg.Intel.GeoIPFile, newCfg.Intel.GeoSiteFile, newCfg.Intel.GeoIPURL, newCfg.Intel.GeoSiteURL)
 		if err := hub.ReloadGeoData(newCfg.Intel.GeoIPFile, newCfg.Intel.GeoSiteFile); err != nil {
 			return fmt.Errorf("reload geoip/geosite databases: %w", err)
 		}
 		hub.ReloadAccelerators(newCfg.Intel.AcceleratorDomains, newCfg.Intel.AcceleratorCIDRs)
+		newCls, err := classifier.NewEngine(newCfg.Classifier)
+		if err != nil {
+			return fmt.Errorf("reload layer-2 classifier: %w", err)
+		}
 		if newCfg.Routing.Enabled {
 			if err := pbr.ApplyTargets(newCfg.Routing.Targets); err != nil {
 				return err
@@ -273,8 +289,10 @@ func cmdRun(args []string) error {
 			return err
 		}
 		polMu.Lock()
+		curClassifier = newCls
 		curPolicy = newPol
 		polMu.Unlock()
+		eng.UpdateClassifier(newCls)
 		eng.UpdatePolicy(newPol)
 		logger.Info("configuration and ruleset hot-reloaded", slog.String("mode", string(newPol.Mode())))
 		return nil
@@ -303,13 +321,19 @@ func cmdRun(args []string) error {
 			defer polMu.RUnlock()
 			return curPolicy
 		},
-		Audit:       auditRec,
-		Intel:       hub,
-		Router:      pbr,
-		Notifier:    notifier,
-		ReloadFunc:  reloadFn,
-		OnBlockIP:   onBlockIP,
-		OnUnblockIP: onUnblockIP,
+		Classifier: func() *classifier.Engine {
+			polMu.RLock()
+			defer polMu.RUnlock()
+			return curClassifier
+		},
+		Audit:         auditRec,
+		Intel:         hub,
+		Router:        pbr,
+		Notifier:      notifier,
+		ReloadFunc:    reloadFn,
+		GeoUpdateFunc: geoUpdater.UpdateNow,
+		OnBlockIP:     onBlockIP,
+		OnUnblockIP:   onUnblockIP,
 	}, logger)
 	if err := apiSrv.Start(); err != nil {
 		return fmt.Errorf("start control API: %w", err)
@@ -322,6 +346,8 @@ func cmdRun(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	geoUpdater.Start(ctx)
 
 	// Sample 10-second telemetry deltas into in-memory ring buffer for LuCI trend graphs (zero flash wear).
 	go func() {
@@ -397,6 +423,21 @@ func cmdCtl(args []string) error {
 		endpoint = fmt.Sprintf("/api/v1/timeseries?limit=%d", *limit)
 	case "geo":
 		endpoint = "/api/v1/geo"
+	case "geo-update":
+		method = http.MethodPost
+		endpoint = "/api/v1/geo/update"
+		client.Timeout = 130 * time.Second
+	case "geo-lookup":
+		ipArg := strings.TrimSpace(*dstF)
+		if ipArg == "" && len(rem) >= 2 {
+			ipArg = strings.TrimSpace(rem[1])
+		}
+		if ipArg == "" {
+			return fmt.Errorf("geo-lookup requires -dst <ip> or <ip>")
+		}
+		endpoint = "/api/v1/geo/lookup?ip=" + url.QueryEscape(ipArg)
+	case "classifier":
+		endpoint = "/api/v1/classifier"
 	case "doctor":
 		endpoint = "/api/v1/doctor"
 	case "clients":

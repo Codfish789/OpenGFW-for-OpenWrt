@@ -195,4 +195,21 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"accel_vendors_count"`)) {
 		t.Fatalf("expected 200 geo stats, got code=%d body=%s", w.Code, w.Body.String())
 	}
+
+	// 11. GeoIP IP lookup & Layer-2 Classifier inspection endpoints.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/geo/lookup?ip=104.16.1.1", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"cloud_cdn":"cloudflare"`)) {
+		t.Fatalf("expected 200 geo lookup cloudflare, got code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/classifier", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"circumvention"`)) {
+		t.Fatalf("expected 200 classifier rules, got code=%d body=%s", w.Code, w.Body.String())
+	}
 }

@@ -50,7 +50,7 @@ func TestLayer2ClassificationTaxonomy(t *testing.T) {
 		t.Fatalf("expected circumvention for overseas WireGuard, got %+v", res)
 	}
 
-	// 4. Domestic China non-accelerator encrypted TCP (FET) -> other
+	// 4. Domestic China non-accelerator encrypted TCP (FET) -> whitelisted out of circumvention, falls to other
 	otherClient := net.ParseIP("192.168.1.99")
 	res = classifier.Classify(
 		protocol.FlowMeta{SrcIP: otherClient, DstIP: cnDomesticIP, DstPort: 80},
@@ -71,21 +71,103 @@ func TestLayer2ClassificationTaxonomy(t *testing.T) {
 		t.Fatalf("expected circumvention for overseas FET, got %+v", res)
 	}
 
-	// 6. IPsec / SSH -> other
-	res = classifier.Classify(
-		protocol.FlowMeta{SrcIP: otherClient, DstIP: overseasVPS, DstPort: 500},
-		protocol.PropertyBag{"ipsec": protocol.Props{"detected": true, "subtype": "ikev2"}},
-		hub,
-	)
-	if !res.Detected || res.Category != protocol.CategoryOther || res.Protocol != "ipsec" {
-		t.Fatalf("expected other for IPsec, got %+v", res)
+	// 6. Legacy / GFW-cracked protocols (OpenVPN, SOCKS, HTTP CONNECT, IPsec, SSH) MUST NOT match circumvention -> other
+	for _, tc := range []struct {
+		name string
+		bag  protocol.PropertyBag
+	}{
+		{"openvpn", protocol.PropertyBag{"openvpn": protocol.Props{"detected": true}}},
+		{"socks", protocol.PropertyBag{"socks": protocol.Props{"detected": true}}},
+		{"http_connect", protocol.PropertyBag{"http": protocol.Props{"is_connect": true}}},
+		{"ipsec", protocol.PropertyBag{"ipsec": protocol.Props{"detected": true, "subtype": "ikev2"}}},
+		{"ssh", protocol.PropertyBag{"ssh": protocol.Props{"detected": true}}},
+	} {
+		res = classifier.Classify(
+			protocol.FlowMeta{SrcIP: otherClient, DstIP: overseasVPS, DstPort: 1194},
+			tc.bag,
+			hub,
+		)
+		if !res.Detected || res.Category != protocol.CategoryOther {
+			t.Fatalf("expected %s to classify as other (not circumvention), got %+v", tc.name, res)
+		}
 	}
-	res = classifier.Classify(
-		protocol.FlowMeta{SrcIP: otherClient, DstIP: overseasVPS, DstPort: 22},
-		protocol.PropertyBag{"ssh": protocol.Props{"detected": true}},
+}
+
+func TestLayer2CircumventionOnlyAndCustomRules(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	src := net.ParseIP("192.168.1.50")
+	overseasVPS := net.ParseIP("198.51.100.77")
+	cnDomesticIP := net.ParseIP("113.252.32.203")
+
+	// Router config with ONLY circumvention enabled (accelerator & other disabled).
+	rules := classifier.DefaultRules()
+	rules[1].Enabled = false // accelerator off
+	rules[2].Enabled = false // other off
+
+	eng, err := classifier.NewEngine(config.ClassifierConfig{
+		Configured: true,
+		Rules:      rules,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	// Domestic CN VLESS/FET MUST be whitelisted (Detected == false).
+	res := eng.Evaluate(
+		protocol.FlowMeta{SrcIP: src, DstIP: cnDomesticIP, DstPort: 443},
+		protocol.PropertyBag{"reality": protocol.Props{"detected": true}},
 		hub,
 	)
-	if !res.Detected || res.Category != protocol.CategoryOther || res.Protocol != "ssh" {
-		t.Fatalf("expected other for SSH, got %+v", res)
+	if res.Detected {
+		t.Fatalf("domestic CN IP must be whitelisted by circumvention geoip_exclude=cn, got %+v", res)
+	}
+
+	// Legacy OpenVPN / SOCKS / IPsec / SSH MUST NOT match when only circumvention is enabled.
+	for _, bag := range []protocol.PropertyBag{
+		{"openvpn": protocol.Props{"detected": true}},
+		{"socks": protocol.Props{"detected": true}},
+		{"http": protocol.Props{"is_connect": true}},
+		{"ipsec": protocol.Props{"detected": true}},
+		{"ssh": protocol.Props{"detected": true}},
+		{"game_accel": protocol.Props{"detected": true, "vendor": "leigod"}},
+	} {
+		if r := eng.Evaluate(protocol.FlowMeta{SrcIP: src, DstIP: overseasVPS, DstPort: 443}, bag, hub); r.Detected {
+			t.Fatalf("expected non-circumvention flow to remain undetected, got %+v", r)
+		}
+	}
+
+	// Overseas mainstream circumvention protocol (Hysteria 2) MUST match circumvention!
+	res = eng.Evaluate(
+		protocol.FlowMeta{SrcIP: src, DstIP: overseasVPS, DstPort: 8443},
+		protocol.PropertyBag{"hysteria2": protocol.Props{"detected": true, "reason": "hysteria2_quic_sni"}},
+		hub,
+	)
+	if !res.Detected || res.Category != protocol.CategoryCircumvention || res.Protocol != "hysteria2" || res.RuleName != "circumvention" {
+		t.Fatalf("expected circumvention hit for overseas Hysteria 2, got %+v", res)
+	}
+
+	// Custom user-defined Layer-2 category using CIDR + Domain matching!
+	customEng, err := classifier.NewEngine(config.ClassifierConfig{
+		Configured: true,
+		Rules: []config.ClassifierRuleConfig{
+			{
+				Name:     "streaming_custom",
+				Enabled:  true,
+				Category: "streaming",
+				Domains:  []string{"*.netflix.com"},
+				CIDRs:    []string{"198.51.100.0/24"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("custom NewEngine failed: %v", err)
+	}
+	res = customEng.Evaluate(
+		protocol.FlowMeta{SrcIP: src, DstIP: overseasVPS, DstPort: 443},
+		protocol.PropertyBag{"tls": protocol.Props{"sni": "video.netflix.com"}},
+		hub,
+	)
+	if !res.Detected || string(res.Category) != "streaming" || res.RuleName != "streaming_custom" {
+		t.Fatalf("expected custom streaming category hit, got %+v", res)
 	}
 }

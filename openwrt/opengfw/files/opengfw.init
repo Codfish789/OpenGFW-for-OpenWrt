@@ -158,12 +158,10 @@ append_device_rule() {
 	fi
 
 	local rule_proto="device"
-	case "$cat_filter" in
-		accelerator|circumvention|other)
-			expr_str="$(append_expr_clause "$expr_str" "classify.detected == true && classify.category == \"${cat_filter}\"")"
-			rule_proto="classify"
-			;;
-	esac
+	if [ -n "$cat_filter" ] && [ "$cat_filter" != "all" ]; then
+		expr_str="$(append_expr_clause "$expr_str" "classify.detected == true && classify.category == \"${cat_filter}\"")"
+		rule_proto="classify"
+	fi
 
 	local proto_expr=""
 	if [ -n "$det_proto" ] && [ "$det_proto" != "all" ]; then
@@ -265,12 +263,12 @@ EOF
 
 emit_category_rule() {
 	local cat="$1"
-	local def_action="$2"
-	local action target
-	config_get action "$cat" action "$def_action"
-	config_get target "$cat" route_target "wan2"
+	local action="$2"
+	local target="$3"
+	cat="$(sanitize_val "$cat")"
 	action="$(sanitize_val "$action")"
 	target="$(sanitize_val "$target")"
+	[ -n "$cat" ] || return 0
 	[ "$action" = "off" ] && return 0
 
 	local yaml_action="$action"
@@ -293,6 +291,70 @@ EOF
   log: ${cat_log}
   expr: 'classify.detected == true && classify.category == "${cat}"'
 EOF
+}
+
+append_category_policy() {
+	local cfg="$1"
+	local cat action target
+	config_get cat "$cfg" category "$cfg"
+	config_get action "$cfg" action "off"
+	config_get target "$cfg" route_target "wan2"
+	CAT_POLICY_COUNT=$((CAT_POLICY_COUNT + 1))
+	emit_category_rule "$cat" "$action" "$target"
+}
+
+emit_indented_csv_list() {
+	local indent="$1"
+	local key="$2"
+	local raw="$3"
+	[ -n "$raw" ] || return 0
+	printf '%s%s:\n' "$indent" "$key" >> "$CFG_FILE"
+	local old_ifs="$IFS"
+	IFS=", "
+	for item in $raw; do
+		item="$(sanitize_val "$item")"
+		[ -n "$item" ] && printf '%s  - "%s"\n' "$indent" "$item" >> "$CFG_FILE"
+	done
+	IFS="$old_ifs"
+}
+
+count_classifier_rule() {
+	CLASSIFIER_COUNT=$((CLASSIFIER_COUNT + 1))
+}
+
+append_classifier_rule_yaml() {
+	local cfg="$1"
+	local enabled name category protocols geoip_ex geoip_in geosite_in geosite_ex domains cidrs match_accel
+	config_get_bool enabled "$cfg" enabled 1
+	config_get name "$cfg" name "$cfg"
+	config_get category "$cfg" category "$cfg"
+	config_get protocols "$cfg" protocols ""
+	config_get geoip_ex "$cfg" geoip_exclude ""
+	config_get geoip_in "$cfg" geoip_include ""
+	config_get geosite_in "$cfg" geosite_include ""
+	config_get geosite_ex "$cfg" geosite_exclude ""
+	config_get domains "$cfg" domains ""
+	config_get cidrs "$cfg" cidrs ""
+	config_get_bool match_accel "$cfg" match_accel_vendor 0
+
+	name="$(sanitize_val "$name")"
+	category="$(sanitize_val "$category")"
+	[ -n "$category" ] || return 0
+	[ -n "$name" ] || name="$category"
+
+	cat >> "$CFG_FILE" <<EOF
+    - name: "${name}"
+      enabled: $(bool_yaml "$enabled")
+      category: "${category}"
+      match_accel_vendor: $(bool_yaml "$match_accel")
+EOF
+	emit_indented_csv_list "      " "protocols" "$protocols"
+	emit_indented_csv_list "      " "geoip_exclude" "$geoip_ex"
+	emit_indented_csv_list "      " "geoip_include" "$geoip_in"
+	emit_indented_csv_list "      " "geosite_include" "$geosite_in"
+	emit_indented_csv_list "      " "geosite_exclude" "$geosite_ex"
+	emit_indented_csv_list "      " "domains" "$domains"
+	emit_indented_csv_list "      " "cidrs" "$cidrs"
 }
 
 emit_shield_rule() {
@@ -388,6 +450,7 @@ append_access_entry_yaml() {
 generate_runtime_configs() {
 	local mode hook_mode fw_backend dns_snoop rst qnum qsize ring_size log_level
 	local upstream_verify upstream_dns hop_thresh bypass_ports geoip_file geosite_file
+	local geo_auto_update geo_update_interval geoip_url geosite_url
 	local whitelist_file blacklist_file
 	local accel_domains accel_cidrs routing_enabled loose_rp custom_rules
 	local notify_enabled webhook_url webhook_secret syslog_addr
@@ -408,8 +471,12 @@ generate_runtime_configs() {
 	config_get upstream_dns main upstream_dns "127.0.0.1:53"
 	config_get hop_thresh main port_hop_threshold "4"
 	config_get bypass_ports main bypass_ports ""
-	config_get geoip_file main geoip_file ""
-	config_get geosite_file main geosite_file ""
+	config_get geoip_file main geoip_file "/etc/opengfw/geoip.dat"
+	config_get geosite_file main geosite_file "/etc/opengfw/geosite.dat"
+	config_get_bool geo_auto_update main geo_auto_update 1
+	config_get geo_update_interval main geo_update_interval "168h"
+	config_get geoip_url main geoip_url ""
+	config_get geosite_url main geosite_url ""
 	config_get whitelist_file main whitelist_file "/etc/opengfw/whitelist.txt"
 	config_get blacklist_file main blacklist_file "/etc/opengfw/blacklist.txt"
 	config_get accel_domains main accelerator_domains ""
@@ -425,6 +492,9 @@ generate_runtime_configs() {
 	bypass_ports="$(sanitize_val "$bypass_ports")"
 	geoip_file="$(sanitize_val "$geoip_file")"
 	geosite_file="$(sanitize_val "$geosite_file")"
+	geo_update_interval="$(sanitize_val "$geo_update_interval")"
+	geoip_url="$(sanitize_val "$geoip_url")"
+	geosite_url="$(sanitize_val "$geosite_url")"
 	whitelist_file="$(sanitize_val "$whitelist_file")"
 	blacklist_file="$(sanitize_val "$blacklist_file")"
 	webhook_url="$(sanitize_val "$webhook_url")"
@@ -467,6 +537,10 @@ intel:
   port_hop_max_tracked: 4096
   geoip_file: "${geoip_file}"
   geosite_file: "${geosite_file}"
+  geo_auto_update: $(bool_yaml "$geo_auto_update")
+  geo_update_interval: "${geo_update_interval}"
+  geoip_url: "${geoip_url}"
+  geosite_url: "${geosite_url}"
   whitelist_file: "${whitelist_file}"
   blacklist_file: "${blacklist_file}"
 EOF
@@ -478,6 +552,22 @@ EOF
 	ACCESS_YAML_KEY="blacklist_entries"
 	ACCESS_HEADER_WRITTEN=0
 	config_foreach append_access_entry_yaml blacklist
+
+	CLASSIFIER_COUNT=0
+	config_foreach count_classifier_rule classifier_rule
+	if [ "$CLASSIFIER_COUNT" -gt 0 ]; then
+		cat >> "$CFG_FILE" <<EOF
+classifier:
+  configured: true
+  rules:
+EOF
+		config_foreach append_classifier_rule_yaml classifier_rule
+	else
+		cat >> "$CFG_FILE" <<EOF
+classifier:
+  configured: false
+EOF
+	fi
 	cat >> "$CFG_FILE" <<EOF
 routing:
   enabled: $(bool_yaml "$routing_enabled")
@@ -534,10 +624,14 @@ EOF
 	config_foreach append_device_rule device_policy
 	config_foreach append_domain_rule domain_rule
 
-	# Layer 2 Classification -> Layer 3 Default Routing / Enforcement (accelerator / circumvention / other)
-	emit_category_rule "accelerator" "allow"
-	emit_category_rule "circumvention" "block"
-	emit_category_rule "other" "audit"
+	# Layer 2 Classification -> Layer 3 Default Routing / Enforcement (supports default + user-defined categories)
+	CAT_POLICY_COUNT=0
+	config_foreach append_category_policy category_policy
+	if [ "$CAT_POLICY_COUNT" -eq 0 ]; then
+		emit_category_rule "circumvention" "block" "wan2"
+		emit_category_rule "accelerator" "allow" "wan2"
+		emit_category_rule "other" "audit" "wan2"
+	fi
 
 	# Layer 1 Per-Protocol Shield Rules (granular overrides & Strict-mode suspect heuristics)
 	emit_shield_rule "game_accel" "game_accel.detected == true" ""

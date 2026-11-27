@@ -3,18 +3,64 @@
 package classifier
 
 import (
+	"fmt"
+	"strings"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 )
 
+// MainstreamCircumventionProtocols lists modern, actively used circumvention proxy/VPN
+// protocols. Legacy or GFW-cracked plaintext/enterprise protocols (socks, http_connect,
+// openvpn, ipsec, ssh) are intentionally excluded by default from the "circumvention" rule.
+var MainstreamCircumventionProtocols = []string{
+	"reality", "hysteria2", "tuic", "anytls", "xhttp",
+	"mieru", "trojan", "fet", "udp_fet", "wireguard",
+}
+
+// DefaultRules returns the canonical built-in Layer-2 classification ruleset:
+//  1. circumvention (翻墙): Mainstream modern proxy protocols ONLY, with domestic CN IPs whitelisted!
+//  2. accelerator   (游戏加速器): Commercial game boosters, domestic accelerator relays & KCP/RakNet.
+//  3. other         (其他): Enterprise/legacy VPNs (IPsec/L2TP/PPTP, OpenVPN, SSH, SOCKS, HTTP CONNECT)
+//     and domestic non-accelerator encrypted flows.
+func DefaultRules() []config.ClassifierRuleConfig {
+	return []config.ClassifierRuleConfig{
+		{
+			Name:         "circumvention",
+			Enabled:      true,
+			Category:     string(protocol.CategoryCircumvention),
+			Protocols:    append([]string(nil), MainstreamCircumventionProtocols...),
+			GeoIPExclude: []string{"cn"},
+		},
+		{
+			Name:             "accelerator",
+			Enabled:          true,
+			Category:         string(protocol.CategoryAccelerator),
+			Protocols:        []string{"game_accel"},
+			MatchAccelVendor: true,
+		},
+		{
+			Name:      "other",
+			Enabled:   true,
+			Category:  string(protocol.CategoryOther),
+			Protocols: []string{"ipsec", "ssh", "openvpn", "socks", "http_connect", "fet", "udp_fet", "wireguard"},
+		},
+	}
+}
+
 // Result captures the Layer-2 traffic classification produced from Layer-1 protocol
-// detection results plus cross-layer intelligence (accelerator sessions, domestic CN
-// vs overseas geography, and protocol semantics).
+// detection results plus cross-layer intelligence (GeoIP region/category, GeoSite,
+// commercial accelerator sessions, and custom domain/CIDR matchers).
 type Result struct {
 	Detected   bool
 	Category   protocol.TrafficCategory
+	RuleName   string
 	Protocol   string
 	Vendor     string
+	GeoCountry string
+	GeoTags    []string
 	Confidence string
 	Reason     string
 }
@@ -23,196 +69,426 @@ type Result struct {
 // `classify.*` in Layer-3 policy expressions (e.g. `classify.category == "circumvention"`).
 func (r Result) ToProps() protocol.Props {
 	return protocol.Props{
-		"detected":   r.Detected,
-		"category":   string(r.Category),
-		"protocol":   r.Protocol,
-		"vendor":     r.Vendor,
-		"confidence": r.Confidence,
-		"reason":     r.Reason,
+		"detected":    r.Detected,
+		"category":    string(r.Category),
+		"rule":        r.RuleName,
+		"protocol":    r.Protocol,
+		"vendor":      r.Vendor,
+		"geo_country": r.GeoCountry,
+		"geo_tags":    r.GeoTags,
+		"confidence":  r.Confidence,
+		"reason":      r.Reason,
 	}
 }
 
-// Classify executes Layer-2 classification on top of Layer-1 analyzer outputs.
-//
-// Canonical 3-category taxonomy:
-//   - accelerator:   Commercial game accelerators (UU/Leigod/Qiyou/XunYou/Biubiu/Tencent/
-//                    GearUP/ExitLag/Mudfish + active domestic relay tunnels) & game protocols.
-//   - circumvention: Overseas circumvention proxies and VPN tunnels (VLESS+REALITY,
-//                    Hysteria 2, TUIC, AnyTLS/ShadowTLS, XHTTP/NaiveProxy, Trojan, Mieru,
-//                    plus overseas Shadowsocks/VMess/FET, WireGuard/AmneziaWG, OpenVPN,
-//                    SOCKS, and HTTP CONNECT).
-//   - other:         Standard/enterprise tunnels (IPsec/L2TP/PPTP, outbound SSH) and
-//                    domestic Mainland China non-accelerator VPN/encrypted binary flows.
+type compiledRule struct {
+	name             string
+	category         string
+	protocols        map[string]struct{}
+	protoOrder       []string
+	geoIPExclude     []string
+	geoIPInclude     []string
+	geoSiteInclude   []string
+	geoSiteExclude   []string
+	domains          *intel.DomainTrie
+	cidrs            *intel.IPSet
+	matchAccelVendor bool
+}
+
+// Engine evaluates ordered, user-configurable Layer-2 classification rules against
+// Layer-1 protocol detections and GeoIP/GeoSite intelligence.
+type Engine struct {
+	rules []compiledRule
+	raw   []config.ClassifierRuleConfig
+}
+
+var defaultEngine = mustBuildDefaultEngine()
+
+func mustBuildDefaultEngine() *Engine {
+	eng, err := NewEngine(config.ClassifierConfig{Configured: false})
+	if err != nil {
+		panic(err)
+	}
+	return eng
+}
+
+// DefaultEngine returns the default 3-category Layer-2 classifier engine.
+func DefaultEngine() *Engine {
+	return defaultEngine
+}
+
+// NewEngine compiles a user-configured Layer-2 ClassifierConfig into an immutable Engine.
+// When cfg.Configured is false and cfg.Rules is empty, DefaultRules() are used.
+func NewEngine(cfg config.ClassifierConfig) (*Engine, error) {
+	specs := cfg.Rules
+	if !cfg.Configured && len(specs) == 0 {
+		specs = DefaultRules()
+	}
+	compiled := make([]compiledRule, 0, len(specs))
+	for i, sp := range specs {
+		if !sp.Enabled {
+			continue
+		}
+		cat := strings.ToLower(strings.TrimSpace(sp.Category))
+		if cat == "" {
+			return nil, fmt.Errorf("classifier.rules[%d]: category must not be empty", i)
+		}
+		name := strings.TrimSpace(sp.Name)
+		if name == "" {
+			name = cat
+		}
+		cr := compiledRule{
+			name:             name,
+			category:         cat,
+			protocols:        make(map[string]struct{}, len(sp.Protocols)),
+			matchAccelVendor: sp.MatchAccelVendor,
+		}
+		for _, p := range sp.Protocols {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if p == "" || p == "all" {
+				continue
+			}
+			if _, dup := cr.protocols[p]; !dup {
+				cr.protocols[p] = struct{}{}
+				cr.protoOrder = append(cr.protoOrder, p)
+			}
+		}
+		for _, c := range sp.GeoIPExclude {
+			if c = strings.ToLower(strings.TrimSpace(c)); c != "" {
+				cr.geoIPExclude = append(cr.geoIPExclude, c)
+			}
+		}
+		for _, c := range sp.GeoIPInclude {
+			if c = strings.ToLower(strings.TrimSpace(c)); c != "" {
+				cr.geoIPInclude = append(cr.geoIPInclude, c)
+			}
+		}
+		for _, t := range sp.GeoSiteInclude {
+			if t = strings.ToLower(strings.TrimSpace(t)); t != "" {
+				cr.geoSiteInclude = append(cr.geoSiteInclude, t)
+			}
+		}
+		for _, t := range sp.GeoSiteExclude {
+			if t = strings.ToLower(strings.TrimSpace(t)); t != "" {
+				cr.geoSiteExclude = append(cr.geoSiteExclude, t)
+			}
+		}
+		if len(sp.Domains) > 0 {
+			cr.domains = intel.NewDomainTrie(sp.Domains)
+		}
+		if len(sp.CIDRs) > 0 {
+			set, err := intel.NewIPSet(sp.CIDRs)
+			if err != nil {
+				return nil, fmt.Errorf("classifier rule %q: invalid cidrs: %w", name, err)
+			}
+			cr.cidrs = set
+		}
+		compiled = append(compiled, cr)
+	}
+	return &Engine{
+		rules: compiled,
+		raw:   append([]config.ClassifierRuleConfig(nil), specs...),
+	}, nil
+}
+
+// Rules returns a copy of the configured Layer-2 classifier rules (for status/API inspection).
+func (e *Engine) Rules() []config.ClassifierRuleConfig {
+	if e == nil {
+		return nil
+	}
+	return append([]config.ClassifierRuleConfig(nil), e.raw...)
+}
+
+// RequiredAnalyzers returns the set of Layer-1 analyzer names needed by enabled Layer-2 rules.
+func (e *Engine) RequiredAnalyzers() []string {
+	if e == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 16)
+	var out []string
+	add := func(name string) {
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
+	for _, r := range e.rules {
+		if r.matchAccelVendor {
+			add("game_accel")
+			add("dns")
+		}
+		if len(r.geoSiteInclude) > 0 || len(r.geoSiteExclude) > 0 || r.domains != nil {
+			add("tls")
+			add("quic")
+			add("http")
+			add("dns")
+		}
+		for p := range r.protocols {
+			switch p {
+			case "xhttp", "http_connect":
+				add("http")
+			default:
+				add(p)
+			}
+		}
+	}
+	// Always keep DNS + game_accel active when any Layer-2 rule runs for anti-FP correlation.
+	if len(e.rules) > 0 {
+		add("dns")
+		add("game_accel")
+	}
+	return out
+}
+
+// Classify executes Layer-2 classification using the default 3-category ruleset.
 func Classify(meta protocol.FlowMeta, bag protocol.PropertyBag, hub pkgintel.Hub) Result {
-	if bag == nil {
-		return Result{}
-	}
-
-	// 1. Layer-2 Accelerator priority: explicit game_accel detection or verified active
-	//    commercial game accelerator relay always classifies cleanly as "accelerator".
-	if ga := bag["game_accel"]; ga != nil && ga.Bool("detected") {
-		vendor := ga.String("vendor")
-		reason := ga.String("reason")
-		if reason == "" {
-			reason = "game_accelerator_detected"
-		}
-		return Result{
-			Detected:   true,
-			Category:   protocol.CategoryAccelerator,
-			Protocol:   "game_accel",
-			Vendor:     vendor,
-			Confidence: "high",
-			Reason:     reason,
-		}
-	}
-
-	// 2. Identify the highest-confidence Layer-1 detected proxy/VPN protocol.
-	proto, protoReason, alwaysCircumvention, isEnterpriseOther := detectPrimaryProtocol(bag)
-	if proto == "" {
-		return Result{}
-	}
-
-	// Cross-check commercial game accelerator correlation in case game_accel analyzer
-	// didn't emit yet for this flow (never overrides explicit SNI-spoofed REALITY).
-	if hub != nil && proto != "reality" {
-		sni := extractSNI(bag)
-		if ok, vendor := hub.ClassifyGameAccelerator(meta.DstIP, sni); ok {
-			return Result{
-				Detected:   true,
-				Category:   protocol.CategoryAccelerator,
-				Protocol:   proto,
-				Vendor:     vendor,
-				Confidence: "high",
-				Reason:     "accel_vendor_" + vendor,
-			}
-		}
-		if ok, vendor := hub.ClassifyClientAcceleratorRelay(meta.SrcIP, meta.DstIP, meta.DstPort); ok {
-			return Result{
-				Detected:   true,
-				Category:   protocol.CategoryAccelerator,
-				Protocol:   proto,
-				Vendor:     vendor,
-				Confidence: "high",
-				Reason:     "accel_relay_" + vendor,
-			}
-		}
-	}
-
-	// 3. Dedicated circumvention / obfuscation protocols always classify as "circumvention".
-	if alwaysCircumvention {
-		reason := protoReason
-		if reason == "" {
-			reason = "circumvention_protocol_" + proto
-		}
-		return Result{
-			Detected:   true,
-			Category:   protocol.CategoryCircumvention,
-			Protocol:   proto,
-			Confidence: "high",
-			Reason:     reason,
-		}
-	}
-
-	// 4. Enterprise / remote-access tunnels (IPsec/L2TP/PPTP, SSH) classify as "other".
-	if isEnterpriseOther {
-		reason := protoReason
-		if reason == "" {
-			reason = "enterprise_tunnel_" + proto
-		}
-		return Result{
-			Detected:   true,
-			Category:   protocol.CategoryOther,
-			Protocol:   proto,
-			Confidence: "high",
-			Reason:     reason,
-		}
-	}
-
-	// 5. Context-aware tunnels (WireGuard/AmneziaWG, OpenVPN, TCP/UDP FET, SOCKS, HTTP CONNECT):
-	//    - Overseas destination -> "circumvention" (cross-border proxy/VPN).
-	//    - Domestic Mainland China destination -> "other" (domestic corporate VPN / PCDN / custom encrypted app).
-	if hub != nil && meta.DstIP != nil && hub.IsDomesticCN(meta.DstIP) {
-		return Result{
-			Detected:   true,
-			Category:   protocol.CategoryOther,
-			Protocol:   proto,
-			Confidence: "medium",
-			Reason:     "domestic_tunnel_" + proto,
-		}
-	}
-
-	reason := protoReason
-	if reason == "" {
-		reason = "overseas_tunnel_" + proto
-	}
-	return Result{
-		Detected:   true,
-		Category:   protocol.CategoryCircumvention,
-		Protocol:   proto,
-		Confidence: "high",
-		Reason:     reason,
-	}
+	return defaultEngine.Evaluate(meta, bag, hub)
 }
 
-func detectPrimaryProtocol(bag protocol.PropertyBag) (proto, reason string, alwaysCircumvention, isEnterpriseOther bool) {
-	// Highest-specificity dedicated circumvention / obfuscation protocols first.
+// Evaluate runs all enabled Layer-2 classification rules in priority order.
+func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub pkgintel.Hub) Result {
+	if e == nil || len(e.rules) == 0 || bag == nil {
+		return Result{}
+	}
+
+	detected := collectDetectedProtocols(bag)
+	sni := extractSNI(bag)
+
+	var geoInfo pkgintel.IPGeoInfo
+	geoLoaded := false
+	getGeo := func() pkgintel.IPGeoInfo {
+		if !geoLoaded && hub != nil && meta.DstIP != nil {
+			geoInfo = hub.LookupGeoIP(meta.DstIP)
+			geoLoaded = true
+		}
+		return geoInfo
+	}
+
+	// Never let circumvention steal a verified commercial game accelerator flow
+	// (e.g. KCP / active domestic relay), while still preserving SNI-spoofed REALITY detection!
+	isGameAccelFlow := false
+	gameAccelVendor := ""
+	if ga := bag["game_accel"]; ga != nil && ga.Bool("detected") {
+		isGameAccelFlow = true
+		gameAccelVendor = ga.String("vendor")
+	}
+
+	for _, r := range e.rules {
+		matchedProto := ""
+		matchedReason := ""
+		matchedVendor := ""
+
+		// 1. Check Layer-1 protocol / accelerator vendor match.
+		hasProtoFilter := len(r.protocols) > 0
+		if hasProtoFilter || r.matchAccelVendor {
+			if r.matchAccelVendor && isGameAccelFlow {
+				matchedProto = "game_accel"
+				matchedVendor = gameAccelVendor
+				matchedReason = bag["game_accel"].String("reason")
+			}
+			if matchedProto == "" && hasProtoFilter {
+				for _, p := range r.protoOrder {
+					if reason, ok := detected[p]; ok {
+						matchedProto = p
+						matchedReason = reason
+						break
+					}
+				}
+			}
+			if matchedProto == "" && r.matchAccelVendor && hub != nil {
+				if ok, v := hub.ClassifyGameAccelerator(meta.DstIP, sni); ok {
+					matchedProto = "game_accel"
+					matchedVendor = v
+					matchedReason = "accel_vendor_" + v
+				} else if ok, v := hub.ClassifyClientAcceleratorRelay(meta.SrcIP, meta.DstIP, meta.DstPort); ok {
+					matchedProto = "game_accel"
+					matchedVendor = v
+					matchedReason = "accel_relay_" + v
+				}
+			}
+			if matchedProto == "" {
+				continue
+			}
+		} else {
+			// Rule matches purely by GeoIP / GeoSite / Domain / CIDR; attach any detected protocol if present.
+			for p, reason := range detected {
+				matchedProto = p
+				matchedReason = reason
+				break
+			}
+		}
+
+		// Prevent circumvention rule from matching verified game_accel flows (unless REALITY SNI spoof).
+		if r.category == string(protocol.CategoryCircumvention) && isGameAccelFlow && matchedProto != "reality" {
+			continue
+		}
+
+		// 2. Check GeoIP Exclusions (e.g. geoip_exclude: ["cn"] whitelists all domestic China IPs!).
+		if len(r.geoIPExclude) > 0 && hub != nil && meta.DstIP != nil {
+			excluded := false
+			for _, code := range r.geoIPExclude {
+				if matchGeoCode(hub, meta.DstIP, code) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				continue
+			}
+		}
+
+		// 3. Check GeoIP Inclusions (if configured, dstIP must match at least one code/category).
+		if len(r.geoIPInclude) > 0 {
+			if hub == nil || meta.DstIP == nil {
+				continue
+			}
+			ok := false
+			for _, code := range r.geoIPInclude {
+				if matchGeoCode(hub, meta.DstIP, code) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+
+		// 4. Check GeoSite Exclusions / Inclusions.
+		if len(r.geoSiteExclude) > 0 && hub != nil && sni != "" {
+			excluded := false
+			for _, tag := range r.geoSiteExclude {
+				if hub.MatchGeoSite(sni, tag) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				continue
+			}
+		}
+		if len(r.geoSiteInclude) > 0 {
+			if hub == nil || sni == "" {
+				continue
+			}
+			ok := false
+			for _, tag := range r.geoSiteInclude {
+				if hub.MatchGeoSite(sni, tag) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+
+		// 5. Check custom Domain & CIDR matchers.
+		if r.domains != nil {
+			if sni == "" || !r.domains.Matches(sni) {
+				continue
+			}
+		}
+		if r.cidrs != nil {
+			if meta.DstIP == nil || !r.cidrs.Contains(meta.DstIP) {
+				continue
+			}
+		}
+
+		gi := getGeo()
+		if matchedReason == "" {
+			matchedReason = "rule_" + r.name
+		}
+		if matchedProto == "" {
+			matchedProto = r.category
+		}
+		return Result{
+			Detected:   true,
+			Category:   protocol.TrafficCategory(r.category),
+			RuleName:   r.name,
+			Protocol:   matchedProto,
+			Vendor:     matchedVendor,
+			GeoCountry: gi.Country,
+			GeoTags:    gi.Categories,
+			Confidence: "high",
+			Reason:     matchedReason,
+		}
+	}
+
+	return Result{}
+}
+
+func matchGeoCode(hub pkgintel.Hub, ip []byte, code string) bool {
+	if code == "cn" {
+		return hub.IsDomesticCN(ip)
+	}
+	if code == "private" {
+		return hub.IsPrivateOrLocal(ip)
+	}
+	return hub.MatchGeoIP(ip, code)
+}
+
+func collectDetectedProtocols(bag protocol.PropertyBag) map[string]string {
+	out := make(map[string]string, 4)
+	if p := bag["game_accel"]; p != nil && p.Bool("detected") {
+		out["game_accel"] = p.String("reason")
+	}
 	if p := bag["reality"]; p != nil && p.Bool("detected") {
-		return "reality", p.String("reason"), true, false
+		out["reality"] = p.String("reason")
 	}
 	if p := bag["hysteria2"]; p != nil && p.Bool("detected") {
-		return "hysteria2", p.String("reason"), true, false
+		out["hysteria2"] = p.String("reason")
 	}
 	if p := bag["tuic"]; p != nil && p.Bool("detected") {
-		return "tuic", p.String("reason"), true, false
+		out["tuic"] = p.String("reason")
 	}
 	if p := bag["anytls"]; p != nil && p.Bool("detected") {
-		return "anytls", p.String("reason"), true, false
+		out["anytls"] = p.String("reason")
 	}
-	if p := bag["http"]; p != nil && (p.Bool("is_xhttp") || p.Bool("is_naive_proxy")) {
-		if p.Bool("is_naive_proxy") {
-			return "xhttp", "naive_proxy_padding", true, false
+	if p := bag["http"]; p != nil {
+		if p.Bool("is_xhttp") || p.Bool("is_naive_proxy") {
+			if p.Bool("is_naive_proxy") {
+				out["xhttp"] = "naive_proxy_padding"
+			} else {
+				out["xhttp"] = "xhttp_split_stream"
+			}
 		}
-		return "xhttp", "xhttp_split_stream", true, false
+		if p.Bool("is_connect") {
+			out["http_connect"] = "http_connect_tunnel"
+		}
 	}
 	if p := bag["trojan"]; p != nil && p.Bool("detected") {
-		return "trojan", p.String("reason"), true, false
+		out["trojan"] = p.String("reason")
 	}
 	if p := bag["mieru"]; p != nil && p.Bool("detected") {
-		return "mieru", p.String("reason"), true, false
+		out["mieru"] = p.String("reason")
 	}
-
-	// General VPN / Proxy / Encrypted tunnel protocols (geo-aware: overseas -> circumvention, domestic CN -> other).
 	if p := bag["wireguard"]; p != nil && p.Bool("detected") {
-		if p.String("variant") == "amneziawg" {
-			return "wireguard", "amneziawg_obfuscated", true, false
+		if v := p.String("variant"); v != "" {
+			out["wireguard"] = v
+		} else {
+			out["wireguard"] = "wireguard_handshake"
 		}
-		return "wireguard", "wireguard_handshake", false, false
 	}
 	if p := bag["openvpn"]; p != nil && p.Bool("detected") {
-		return "openvpn", "openvpn_handshake", false, false
+		out["openvpn"] = "openvpn_handshake"
 	}
 	if p := bag["socks"]; p != nil && p.Bool("detected") {
-		return "socks", "socks_proxy", false, false
-	}
-	if p := bag["http"]; p != nil && p.Bool("is_connect") {
-		return "http_connect", "http_connect_tunnel", false, false
+		out["socks"] = "socks_proxy"
 	}
 	if p := bag["fet"]; p != nil && p.Bool("yes") {
-		return "fet", p.String("reason"), false, false
+		out["fet"] = p.String("reason")
 	}
 	if p := bag["udp_fet"]; p != nil && p.Bool("yes") {
-		return "udp_fet", p.String("reason"), false, false
+		out["udp_fet"] = p.String("reason")
 	}
-
-	// Standard enterprise / remote-access tunnels -> "other".
 	if p := bag["ipsec"]; p != nil && p.Bool("detected") {
-		return "ipsec", p.String("subtype"), false, true
+		out["ipsec"] = p.String("subtype")
 	}
 	if p := bag["ssh"]; p != nil && p.Bool("detected") {
-		return "ssh", "ssh_banner", false, true
+		out["ssh"] = "ssh_banner"
 	}
-
-	return "", "", false, false
+	return out
 }
 
 func extractSNI(bag protocol.PropertyBag) string {

@@ -25,14 +25,34 @@ type BlockedEntry struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// IPGeoInfo summarizes geographic region and service category classification for an IP.
+type IPGeoInfo struct {
+	IP          string   `json:"ip"`
+	Country     string   `json:"country,omitempty"`      // 2-letter ISO country/region code (e.g. "CN", "US", "JP", "HK")
+	RegionGroup string   `json:"region_group,omitempty"` // "domestic_cn" | "overseas" | "private"
+	Categories  []string `json:"categories,omitempty"`   // Service/category codes from geoip.dat (e.g. "cloudflare", "google", "telegram")
+	AllCodes    []string `json:"all_codes,omitempty"`    // All matched codes from geoip.dat
+	CloudCDN    string   `json:"cloud_cdn,omitempty"`    // Built-in major cloud/CDN provider if matched
+	DomesticCN  bool     `json:"domestic_cn"`
+	Private     bool     `json:"private"`
+	Accelerator string   `json:"accelerator,omitempty"` // Commercial game accelerator vendor if matched
+}
+
 // GeoStats exposes loaded GeoIP/GeoSite and intelligence database telemetry.
 type GeoStats struct {
 	GeoIPLoaded        bool   `json:"geoip_loaded"`
 	GeoIPFile          string `json:"geoip_file,omitempty"`
 	GeoIPCodes         int    `json:"geoip_codes"`
+	GeoIPSizeBytes     int64  `json:"geoip_size_bytes,omitempty"`
+	GeoIPUpdatedAt     string `json:"geoip_updated_at,omitempty"`
 	GeoSiteLoaded      bool   `json:"geosite_loaded"`
 	GeoSiteFile        string `json:"geosite_file,omitempty"`
 	GeoSiteTags        int    `json:"geosite_tags"`
+	GeoSiteSizeBytes   int64  `json:"geosite_size_bytes,omitempty"`
+	GeoSiteUpdatedAt   string `json:"geosite_updated_at,omitempty"`
+	GeoAutoUpdate      bool   `json:"geo_auto_update"`
+	GeoUpdateInterval  string `json:"geo_update_interval,omitempty"`
+	GeoLastUpdateError string `json:"geo_last_update_error,omitempty"`
 	IPListsCount       int    `json:"ip_lists_count"`
 	DomainListsCount   int    `json:"domain_lists_count"`
 	AccelVendorsCount  int    `json:"accel_vendors_count"`
@@ -96,6 +116,10 @@ type Hub interface {
 
 	// MatchGeoIP reports whether ip belongs to a V2Ray geoip.dat country/category code.
 	MatchGeoIP(ip net.IP, code string) bool
+
+	// LookupGeoIP classifies an IP into its country/region code, service categories,
+	// cloud/CDN provider, and domestic-CN / private / accelerator attributes.
+	LookupGeoIP(ip net.IP) IPGeoInfo
 
 	// MatchGeoSite reports whether domain matches a V2Ray geosite.dat tag (supports tag@attr and tag@!attr).
 	MatchGeoSite(domain, tag string) bool
