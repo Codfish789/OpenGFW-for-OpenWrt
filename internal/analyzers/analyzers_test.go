@@ -729,4 +729,32 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 	if m := fet.AnalyzeUDP(dht); m.IsFullyEncrypted {
 		t.Fatalf("BitTorrent DHT KRPC falsely flagged as UDP FET: %+v", m)
 	}
+
+	// 14. Anti-FP: Standard RFC 9000 QUIC Handshake + 1-RTT mixed on UDP:443 (Fixed Bit 0x40 set)
+	//     must NEVER trigger Hysteria 2 Salamander!
+	hyQuic443 := (&hysteria2.Analyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: gamerIP, DstIP: net.ParseIP("218.60.57.200"), DstPort: 443},
+		Intel: hub,
+	})
+	qHs, q1rttA, q1rttB := make([]byte, 1250), make([]byte, 1250), make([]byte, 1250)
+	_, _ = rand.Read(qHs)
+	_, _ = rand.Read(q1rttA)
+	_, _ = rand.Read(q1rttB)
+	qHs[0] = 0xE0 | (qHs[0] & 0x0F)    // QUIC Long Header Handshake (Fixed Bit 0x40 set)
+	q1rttA[0] = 0x40 | (q1rttA[0] & 0x3F) // QUIC 1-RTT Short Header (Fixed Bit 0x40 set)
+	q1rttB[0] = 0x40 | (q1rttB[0] & 0x3F)
+	_, _ = hyQuic443.Feed(pkganalyzer.DirServerToClient, qHs)
+	_, _ = hyQuic443.Feed(pkganalyzer.DirClientToServer, q1rttA)
+	if u, d := hyQuic443.Feed(pkganalyzer.DirServerToClient, q1rttB); !d || u == nil || u.Props.Bool("detected") {
+		t.Fatalf("RFC 9000 QUIC Handshake+1RTT on UDP:443 falsely triggered Hysteria2 Salamander: done=%v upd=%+v", d, u)
+	}
+
+	// 15. Anti-FP: Public DoH resolver (223.5.5.5:443) must NOT trigger Trojan TLS-in-TLS.
+	trDoH := (&trojan.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: gamerIP, DstIP: net.ParseIP("223.5.5.5"), DstPort: 443},
+		Intel: hub,
+	})
+	if u, d := trDoH.Feed(pkganalyzer.DirClientToServer, true, false, 0, buildTLS13ClientHello("dns.alidns.com", []string{"h2"}, true)); !d || u != nil {
+		t.Fatalf("Public DoH resolver 223.5.5.5 must be exempted from Trojan: done=%v upd=%+v", d, u)
+	}
 }

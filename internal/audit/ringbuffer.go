@@ -34,6 +34,7 @@ type RingRecorder struct {
 	head            int
 	count           int
 	protocolHits    map[string]uint64
+	categoryHits    map[string]uint64
 	routeTargetHits map[string]uint64
 
 	tsMu       sync.Mutex
@@ -56,6 +57,7 @@ func NewRingRecorder(capacity int) *RingRecorder {
 		startTime:       time.Now(),
 		buf:             make([]pkgaudit.Event, capacity),
 		protocolHits:    make(map[string]uint64),
+		categoryHits:    make(map[string]uint64),
 		routeTargetHits: make(map[string]uint64),
 		tsRing:          make([]pkgaudit.TimeSeriesPoint, 60),
 	}
@@ -99,6 +101,15 @@ func (r *RingRecorder) IncDisposition(action protocol.Action, detectedProto, rou
 	}
 }
 
+func (r *RingRecorder) IncCategory(category string) {
+	if category == "" {
+		return
+	}
+	r.mu.Lock()
+	r.categoryHits[category]++
+	r.mu.Unlock()
+}
+
 func (r *RingRecorder) Record(ev pkgaudit.Event) {
 	ev.ID = r.eventSeq.Add(1)
 	if ev.Timestamp.IsZero() {
@@ -126,6 +137,7 @@ func (r *RingRecorder) Recent(limit int, filter pkgaudit.Filter) []pkgaudit.Even
 	}
 
 	protoFilter := strings.ToLower(strings.TrimSpace(filter.Protocol))
+	catFilter := strings.ToLower(strings.TrimSpace(filter.Category))
 	actionFilter := strings.ToLower(strings.TrimSpace(filter.Action))
 	query := strings.ToLower(strings.TrimSpace(filter.Query))
 
@@ -134,6 +146,9 @@ func (r *RingRecorder) Recent(limit int, filter pkgaudit.Filter) []pkgaudit.Even
 		idx := (r.head - 1 - i + len(r.buf)) % len(r.buf)
 		ev := r.buf[idx]
 		if protoFilter != "" && strings.ToLower(ev.DetectedProtocol) != protoFilter {
+			continue
+		}
+		if catFilter != "" && strings.ToLower(ev.Category) != catFilter {
 			continue
 		}
 		if actionFilter != "" && strings.ToLower(ev.Action) != actionFilter {
@@ -152,6 +167,7 @@ func matchesQuery(ev pkgaudit.Event, q string) bool {
 		strings.Contains(strings.ToLower(ev.DstIP), q) ||
 		strings.Contains(strings.ToLower(ev.RuleName), q) ||
 		strings.Contains(strings.ToLower(ev.DetectedProtocol), q) ||
+		strings.Contains(strings.ToLower(ev.Category), q) ||
 		strings.Contains(strings.ToLower(ev.RouteTarget), q) ||
 		strings.Contains(strings.ToLower(ev.Detail), q)
 }
@@ -161,6 +177,10 @@ func (r *RingRecorder) Stats() pkgaudit.Stats {
 	protoCopy := make(map[string]uint64, len(r.protocolHits))
 	for k, v := range r.protocolHits {
 		protoCopy[k] = v
+	}
+	catCopy := make(map[string]uint64, len(r.categoryHits))
+	for k, v := range r.categoryHits {
+		catCopy[k] = v
 	}
 	routeCopy := make(map[string]uint64, len(r.routeTargetHits))
 	for k, v := range r.routeTargetHits {
@@ -180,6 +200,7 @@ func (r *RingRecorder) Stats() pkgaudit.Stats {
 		RoutedTotal:     r.routedTotal.Load(),
 		AuditOnlyTotal:  r.auditOnlyTotal.Load(),
 		ProtocolHits:    protoCopy,
+		CategoryHits:    catCopy,
 		RouteTargetHits: routeCopy,
 	}
 }

@@ -326,8 +326,32 @@ func (c *Config) Validate() error {
 		}
 		seenNames[t.Name] = struct{}{}
 		t.Interface = strings.TrimSpace(t.Interface)
-		if !ValidInterfaceName(t.Interface) {
+		t.Gateway = strings.TrimSpace(t.Gateway)
+		t.Gateway6 = strings.TrimSpace(t.Gateway6)
+		t.TargetType = strings.ToLower(strings.TrimSpace(t.TargetType))
+		if t.Interface != "" && !ValidInterfaceName(t.Interface) {
 			return fmt.Errorf("routing target %q: invalid interface name %q", t.Name, t.Interface)
+		}
+		if t.Gateway != "" && net.ParseIP(t.Gateway) == nil {
+			return fmt.Errorf("routing target %q: invalid gateway IP %q", t.Name, t.Gateway)
+		}
+		if t.Gateway6 != "" && net.ParseIP(t.Gateway6) == nil {
+			return fmt.Errorf("routing target %q: invalid gateway6 IP %q", t.Name, t.Gateway6)
+		}
+		if t.Interface == "" && t.Gateway == "" && t.Gateway6 == "" {
+			return fmt.Errorf("routing target %q: must specify either interface or gateway IP", t.Name)
+		}
+		if t.TargetType == "" {
+			if t.Interface == "" && (t.Gateway != "" || t.Gateway6 != "") {
+				t.TargetType = "gateway_ip"
+			} else {
+				t.TargetType = "wan"
+			}
+		}
+		switch t.TargetType {
+		case "wan", "gateway_ip":
+		default:
+			return fmt.Errorf("routing target %q: invalid target_type %q (expected wan|gateway_ip)", t.Name, t.TargetType)
 		}
 		if (t.Mark & ^c.Routing.MarkMask) != 0 {
 			return fmt.Errorf("routing target %q: mark 0x%x lies outside routing.mark_mask 0x%x", t.Name, t.Mark, c.Routing.MarkMask)

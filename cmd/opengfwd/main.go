@@ -359,6 +359,7 @@ func cmdCtl(args []string) error {
 	token := fs.String("t", "", "optional bearer token")
 	limit := fs.Int("limit", 100, "audit query limit")
 	protoF := fs.String("protocol", "", "audit protocol filter or test protocol hint")
+	catF := fs.String("category", "", "audit Layer-2 category filter (accelerator|circumvention|other)")
 	actionF := fs.String("action", "", "audit action filter")
 	queryF := fs.String("q", "", "audit search query")
 	srcF := fs.String("src", "", "test source IP")
@@ -415,6 +416,7 @@ func cmdCtl(args []string) error {
 		q := url.Values{}
 		q.Set("limit", fmt.Sprintf("%d", *limit))
 		q.Set("protocol", *protoF)
+		q.Set("category", *catF)
 		q.Set("action", *actionF)
 		q.Set("q", *queryF)
 		endpoint = "/api/v1/audit?" + q.Encode()

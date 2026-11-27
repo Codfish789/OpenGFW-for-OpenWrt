@@ -74,6 +74,14 @@ type Hub interface {
 	// IsPrivateOrLocal reports whether ip is loopback, private, link-local, or multicast.
 	IsPrivateOrLocal(ip net.IP) bool
 
+	// IsDomesticCN reports whether ip belongs to a Mainland China domestic ISP/IDC prefix
+	// or matches GeoIP "cn" (used by Layer-2 traffic classification and domestic CDN checks).
+	IsDomesticCN(ip net.IP) bool
+
+	// IsPublicDNSResolver reports whether ip is a well-known public DoH/DoT DNS resolver
+	// (e.g. 1.1.1.1, 8.8.8.8, 223.5.5.5, 119.29.29.29) to prevent TLS-in-TLS false positives.
+	IsPublicDNSResolver(ip net.IP) bool
+
 	// InWarmup reports whether the daemon is still inside its startup DNS cache warmup window.
 	InWarmup() bool
 

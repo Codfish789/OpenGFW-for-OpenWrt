@@ -139,3 +139,102 @@ func TestMidStreamTCPGuardAndProtocolRulePrecedence(t *testing.T) {
 		t.Fatalf("Client 192.168.1.53 REALITY should fall through to global block, got %+v", decDrop)
 	}
 }
+
+func TestThreeLayerDetectClassifyRouteGatewayIP(t *testing.T) {
+	// Verify Gateway-IP-only target (side-router with empty Interface!) validates cleanly.
+	cfg := config.Default()
+	cfg.Routing.Targets = []protocol.WANTarget{
+		{
+			Name:              "side_router",
+			TargetType:        "gateway_ip",
+			Interface:         "",
+			Gateway:           "192.168.1.2",
+			TableID:           202,
+			Mark:              0x00040000,
+			ResetTCPOnReroute: true,
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("gateway_ip target without explicit interface must validate cleanly: %v", err)
+	}
+
+	io := newMockIO()
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	rec := audit.NewRingRecorder(64)
+	pbr := routing.NewManager(config.RoutingConfig{Enabled: true, MarkMask: 0x00FF0000, DefaultTTL: 5 * time.Minute}, nil, noopPBRBackend{})
+	_ = pbr.ApplyTargets(cfg.Routing.Targets)
+
+	// Pure Layer-2 category policy rules (no per-protocol shield rules needed!):
+	//   accelerator   -> allow
+	//   circumvention -> route to side_router (192.168.1.2)
+	//   other         -> allow + log (audit)
+	specs := []policy.RuleSpec{
+		{
+			Name:        "category-accelerator",
+			ProtocolTag: "classify",
+			Action:      "allow",
+			Log:         false,
+			Expr:        `classify.detected == true && classify.category == "accelerator"`,
+		},
+		{
+			Name:        "category-circumvention",
+			ProtocolTag: "classify",
+			Action:      "route",
+			RouteTarget: "side_router",
+			Log:         true,
+			Expr:        `classify.detected == true && classify.category == "circumvention"`,
+		},
+		{
+			Name:        "category-other",
+			ProtocolTag: "classify",
+			Action:      "allow",
+			Log:         true,
+			Expr:        `classify.detected == true && classify.category == "other"`,
+		},
+	}
+	pol, err := policy.Compile(specs, analyzers.DefaultRegistry(), nil, hub, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatalf("Compile 3-layer rules failed: %v", err)
+	}
+	eng, err := engine.New(engine.Options{
+		WorkersCfg: config.WorkersConfig{Count: 1, QueueSize: 32},
+		IO:         io,
+		Policy:     pol,
+		Intel:      hub,
+		Router:     pbr,
+		Audit:      rec,
+	})
+	if err != nil {
+		t.Fatalf("engine.New failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = eng.Run(ctx) }()
+	<-io.ready
+
+	// 1. Overseas VLESS+REALITY -> Layer 1: reality -> Layer 2: circumvention -> Layer 3: route to side_router (0x40000)!
+	vpsIP := net.ParseIP("198.51.100.77")
+	hub.RecordDNS("vps.example", []net.IP{vpsIP}, 5*time.Minute)
+	_ = io.inject(301, serializeTCPPacket(net.ParseIP("192.168.1.50"), vpsIP, 53001, 443, 10, true, nil))
+	decCirc := io.inject(301, serializeTCPPacket(net.ParseIP("192.168.1.50"), vpsIP, 53001, 443, 11, false, buildMockTLS13Record("www.microsoft.com")))
+	if decCirc.Verdict != protocol.VerdictRouteStream || decCirc.RouteMark != 0x00040000 {
+		t.Fatalf("circumvention flow should route to side_router mark=0x40000, got %+v", decCirc)
+	}
+
+	// 2. Domestic CN encrypted TCP (non-accelerator) -> Layer 1: fet -> Layer 2: other -> Layer 3: audit+allow!
+	cnIP := net.ParseIP("113.252.32.203")
+	cipherPkt := make([]byte, 256)
+	_, _ = rand.Read(cipherPkt)
+	cipherPkt[0] = 0xAA
+	_ = io.inject(302, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53002, 80, 10, true, nil))
+	decOther := io.inject(302, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53002, 80, 11, false, cipherPkt))
+	if decOther.Verdict != protocol.VerdictAcceptStream {
+		t.Fatalf("domestic CN other flow should audit+allow, got %+v", decOther)
+	}
+
+	// 3. Verify Audit events & CategoryHits recorded BOTH Layer 1 protocol AND Layer 2 category!
+	st := rec.Stats()
+	if st.CategoryHits["circumvention"] < 1 || st.CategoryHits["other"] < 1 {
+		t.Fatalf("expected category_hits for circumvention and other, got %+v", st.CategoryHits)
+	}
+}

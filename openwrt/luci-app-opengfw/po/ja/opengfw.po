@@ -782,3 +782,99 @@ msgstr "検出されたプロトコル"
 
 msgid "Any / Transport Only"
 msgstr "任意 / トランスポートのみ"
+
+msgid "Category Hit Breakdown"
+msgstr "カテゴリ別検出内訳"
+
+msgid "Accelerator"
+msgstr "ゲームアクセラレータ"
+
+msgid "Circumvention / Proxy"
+msgstr "回避プロキシ / VPN"
+
+msgid "Other Tunnel"
+msgstr "その他トンネル"
+
+msgid "Game Accelerators (Category: accelerator)"
+msgstr "第2層分類：ゲームアクセラレータ (accelerator)"
+
+msgid "Commercial boosters (UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag) & native KCP / RakNet gaming tunnels."
+msgstr "商用ゲームブースター（UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag）および KCP / RakNet ゲームトンネル。"
+
+msgid "Circumvention / Proxy (Category: circumvention)"
+msgstr "第2層分類：回避プロキシ / VPN (circumvention)"
+
+msgid "Overseas circumvention proxies & VPN tunnels (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Trojan, Mieru, overseas SS/VMess/WireGuard/OpenVPN)."
+msgstr "海外回避プロキシおよび VPN トンネル（VLESS+REALITY、Hysteria 2、TUIC、AnyTLS、XHTTP、Trojan、Mieru、海外 SS/VMess/WireGuard/OpenVPN）。"
+
+msgid "Other Tunnels & Domestic Encrypted (Category: other)"
+msgstr "第2層分類：その他トンネル・国内暗号化 (other)"
+
+msgid "Enterprise VPNs (IPsec / L2TP / PPTP), outbound SSH tunnels, and domestic non-accelerator encrypted traffic."
+msgstr "企業向け VPN（IPsec / L2TP / PPTP）、外向き SSH トンネル、国内の非アクセラレータ暗号化通信。"
+
+msgid "Audit & Allow (Log Only)"
+msgstr "監査して許可（ログのみ）"
+
+msgid "Route to WAN / Gateway IP"
+msgstr "WAN / ゲートウェイ IP へルーティング"
+
+msgid "Delegate to Per-Protocol Shields"
+msgstr "下部の個別プロトコル設定に委任"
+
+msgid "Target Route (WAN / Next-Hop IP)"
+msgstr "ルーティング先（WAN / ネクストホップ IP）"
+
+msgid "Define Layer-3 routing targets using either an alternate WAN/tunnel interface OR a next-hop Gateway IP (e.g. a LAN side-router / transparent proxy IP). Loop prevention and ICMP redirect suppression are applied automatically."
+msgstr "第3層ルーティング先を WAN/トンネルインターフェースまたはネクストホップゲートウェイ IP（LAN サイドルーター等）で定義します。ループ防止と ICMP リダイレクト抑制が自動適用されます。"
+
+msgid "Route Targets (WAN Interface / Next-Hop Gateway IP)"
+msgstr "第3層ルーティング先（WAN インターフェース / ゲートウェイ IP）"
+
+msgid "Target Type"
+msgstr "ターゲット種別"
+
+msgid "WAN / Tunnel Interface"
+msgstr "WAN / トンネルインターフェース"
+
+msgid "Next-Hop Gateway IP (Side-Router)"
+msgstr "ネクストホップゲートウェイ IP（サイドルーター）"
+
+msgid "Linux Interface (Optional for Gateway IP)"
+msgstr "Linux インターフェース（ゲートウェイ IP 指定時は省略可）"
+
+msgid "Auto via gateway / eth1 / wan2 / wg0"
+msgstr "自動検出 / eth1 / wan2 / wg0"
+
+msgid "Next-Hop Gateway IP (Side-Router / WAN GW)"
+msgstr "ネクストホップゲートウェイ IP（サイドルーター / WAN GW）"
+
+msgid "192.168.1.2 (Side-Router) or Auto"
+msgstr "192.168.1.2（サイドルーター）または自動"
+
+msgid "Traffic Category (Layer 2)"
+msgstr "トラフィック分類 (第2層)"
+
+msgid "All Categories"
+msgstr "すべての分類"
+
+msgid "Game Accelerator (accelerator)"
+msgstr "ゲームアクセラレータ (accelerator)"
+
+msgid "Circumvention / Proxy (circumvention)"
+msgstr "回避プロキシ / VPN (circumvention)"
+
+msgid "Other Tunnel (other)"
+msgstr "その他トンネル (other)"
+
+msgid "Target Route"
+msgstr "ルーティング先"
+
+msgid "Category"
+msgstr "分類"
+
+msgid "Circumvention"
+msgstr "回避プロキシ"
+
+msgid "Other"
+msgstr "その他"

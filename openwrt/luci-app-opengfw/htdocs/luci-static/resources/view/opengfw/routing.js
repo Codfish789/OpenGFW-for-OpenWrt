@@ -71,7 +71,7 @@ return view.extend({
 
 	render: function(initialRoutes) {
 		var m = new form.Map('opengfw', _('Multi-WAN Policy-Based Routing'),
-			_('Define alternate WAN or tunnel interfaces. When a DPI rule uses action "Route to Alternate WAN", matched endpoints are inserted into kernel policy sets and steered cleanly out the target WAN.'));
+			_('Define Layer-3 routing targets using either an alternate WAN/tunnel interface OR a next-hop Gateway IP (e.g. a LAN side-router / transparent proxy IP). Loop prevention and ICMP redirect suppression are applied automatically.'));
 
 		var g = m.section(form.NamedSection, 'main', 'global', _('Global Routing Options'));
 		g.anonymous = true;
@@ -83,7 +83,7 @@ return view.extend({
 			_('Required by Linux for multi-WAN return packets to be accepted without asymmetric drop.'));
 		o.default = '1';
 
-		var s = m.section(form.GridSection, 'wan_target', _('Alternate WAN / Tunnel Targets'));
+		var s = m.section(form.GridSection, 'wan_target', _('Route Targets (WAN Interface / Next-Hop Gateway IP)'));
 		s.addremove = true;
 		s.anonymous = false;
 
@@ -93,14 +93,19 @@ return view.extend({
 
 		o = s.option(form.Value, 'name', _('Profile Name'));
 		o.rmempty = false;
-		o.placeholder = 'wan2';
+		o.placeholder = 'wan2 / proxy_gw';
 
-		o = s.option(form.Value, 'interface', _('Linux Interface (dev)'));
-		o.rmempty = false;
-		o.placeholder = 'eth1 / wan2 / wg0 / wwan0';
+		o = s.option(form.ListValue, 'target_type', _('Target Type'));
+		o.value('wan', _('WAN / Tunnel Interface'));
+		o.value('gateway_ip', _('Next-Hop Gateway IP (Side-Router)'));
+		o.default = 'wan';
 
-		o = s.option(form.Value, 'gateway', _('IPv4 Gateway (Optional)'));
-		o.placeholder = _('Auto-detect');
+		o = s.option(form.Value, 'interface', _('Linux Interface (Optional for Gateway IP)'));
+		o.rmempty = true;
+		o.placeholder = _('Auto via gateway / eth1 / wan2 / wg0');
+
+		o = s.option(form.Value, 'gateway', _('Next-Hop Gateway IP (Side-Router / WAN GW)'));
+		o.placeholder = _('192.168.1.2 (Side-Router) or Auto');
 
 		o = s.option(form.Value, 'table_id', _('Routing Table ID (1-252)'));
 		o.datatype = 'range(1,252)';

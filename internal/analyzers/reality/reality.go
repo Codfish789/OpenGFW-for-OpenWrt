@@ -82,8 +82,8 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		s.chDone = true
 		s.cBuf = nil
 
-		// Private/LAN TLS traffic is exempted to avoid interfering with local services.
-		if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
+		// Private/LAN TLS traffic and well-known public DoH/DoT resolvers are exempted.
+		if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP)) {
 			return &protocol.PropUpdate{
 				Op: protocol.UpdateReplace,
 				Props: protocol.Props{
@@ -93,7 +93,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 					"confidence":      "none",
 					"sni":             ch.SNI,
 					"sni_consistency": string(pkgintel.SNIConsistent),
-					"reason":          "private_destination",
+					"reason":          "private_or_public_dns_destination",
 				},
 			}, true
 		}
@@ -162,12 +162,22 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		s.score = 0
 		s.reason = "downgraded_tls12_not_reality"
 	} else if s.serverSessionEcho && s.tls13AuthSID && s.consistency == pkgintel.SNIBareIP && s.nonStdPort {
-		// Confirmed bidirectional TLS 1.3 + 32B SessionID echo + bare IP + non-standard port.
-		s.score += 15
-		if s.score > 100 {
-			s.score = 100
+		// Domestic China bare-IP non-443 TLS 1.3 SDK/PCDN nodes (e.g. NXDOMAIN synthetic SNIs)
+		// remain suspect-only (score 55) rather than confirmed REALITY; real REALITY either
+		// produces SNIMismatch or targets an overseas VPS IP!
+		if s.ctx.Intel != nil && s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP) {
+			if s.score >= scoreDetectedThresh {
+				s.score = 55
+			}
+			s.reason = "domestic_bare_ip_nonstd_tls13_suspect"
+		} else {
+			// Confirmed bidirectional TLS 1.3 + 32B SessionID echo + overseas bare IP + non-standard port.
+			s.score += 15
+			if s.score > 100 {
+				s.score = 100
+			}
+			s.reason = "bare_ip_nonstd_tls13_server_echo"
 		}
-		s.reason = "bare_ip_nonstd_tls13_server_echo"
 	} else if isTLS13 && !s.serverSessionEcho && len(s.ch.SessionID) == 32 {
 		// Non-RFC8446 SessionID echo mismatch in TLS 1.3 can indicate custom TLS relay / ShadowTLS tampering.
 		s.shadowTLSSuspect = true

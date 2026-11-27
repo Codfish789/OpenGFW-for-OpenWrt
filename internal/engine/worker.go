@@ -321,6 +321,7 @@ func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.Lo
 			DstIP:            meta.DstIP.String(),
 			DstPort:          meta.DstPort,
 			DetectedProtocol: m.DetectedProtocol,
+			Category:         m.Category,
 			RuleName:         m.RuleName,
 			Action:           "audit",
 			Enforced:         false,
@@ -328,6 +329,7 @@ func (w *worker) recordLogMatches(meta protocol.FlowMeta, matches []pkgpolicy.Lo
 			Mode:             mode,
 		})
 		w.audit.IncDisposition(protocol.ActionBlock, m.DetectedProtocol, "", false)
+		w.audit.IncCategory(m.Category)
 	}
 }
 
@@ -345,6 +347,7 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 				DstIP:            meta.DstIP.String(),
 				DstPort:          meta.DstPort,
 				DetectedProtocol: dec.DetectedProtocol,
+				Category:         dec.Category,
 				RuleName:         dec.RuleName,
 				Action:           dec.Action.String(),
 				Enforced:         enforced,
@@ -363,6 +366,7 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 
 	if w.audit != nil {
 		w.audit.IncDisposition(dec.Action, dec.DetectedProtocol, dec.RouteTarget, enforced)
+		w.audit.IncCategory(dec.Category)
 	}
 
 	if !enforced && (dec.Action == protocol.ActionBlock || dec.Action == protocol.ActionDrop || dec.Action == protocol.ActionRoute) {

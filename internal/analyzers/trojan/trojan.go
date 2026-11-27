@@ -110,7 +110,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			data[0] != tlsanalyzer.RecordHandshake || data[1] != 0x03 || data[2] > 0x04 {
 			return nil, true
 		}
-		if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)) {
+		if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP) || s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP)) {
 			return nil, true
 		}
 		if s.ctx.Intel != nil {

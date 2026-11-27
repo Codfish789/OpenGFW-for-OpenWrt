@@ -40,6 +40,8 @@ type stream struct {
 	pkts             int
 	quicParsed       bool
 	quicShortHdrHits int
+	quicFixedBitHits int
+	nonQuicFixedHits int
 	crypto           quic.CryptoReassembler
 	salamanderHits   int
 	largePkts        int
@@ -87,14 +89,22 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		s.largePkts++
 	}
 
-	// Mid-stream RFC 9000 QUIC 1-RTT Short Header packets on UDP 443 consistently
-	// have fixed bits (0x40..0x7F); Salamander randomizes byte 0 uniformly across 0..255.
-	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 && (payload[0]&0xC0) == 0x40 {
-		s.quicShortHdrHits++
-		if s.pkts >= 3 && s.quicShortHdrHits == s.pkts {
+	// RFC 9000 QUIC invariant on UDP 443: EVERY standard QUIC packet (Long Header Initial/
+	// 0-RTT/Handshake/Retry AND 1-RTT Short Header) carries Fixed Bit 0x40 ((b[0]&0x40)==0x40),
+	// whereas Salamander XORs byte 0 uniformly across 0..255 (P(bit6==1) = 0.50).
+	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 {
+		if (payload[0] & 0xC0) == 0x40 {
+			s.quicShortHdrHits++
+		}
+		if (payload[0] & 0x40) == 0x40 {
+			s.quicFixedBitHits++
+		} else {
+			s.nonQuicFixedHits++
+		}
+		if s.pkts >= 3 && s.quicFixedBitHits == s.pkts {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
-				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "quic_1rtt_short_header"},
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "quic_443_fixed_bit"},
 			}, true
 		}
 	}
@@ -155,10 +165,22 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 	if s.portHopping && (s.salamanderHits >= 2 || (s.quicParsed && s.sniConsistency != pkgintel.SNIConsistent)) {
 		return s.emit(), true
 	}
-	if s.salamanderHits >= 3 && (s.ctx.Flow.DstPort != 443 || s.quicShortHdrHits < s.pkts) {
+	if s.ctx.Flow.DstPort == 443 {
+		// On UDP:443, require >= 2 packets clearing RFC 9000 QUIC Fixed Bit (0x40) before
+		// firing Salamander so normal HTTP/3 QUIC handshakes/0-RTT/1-RTT never false-positive.
+		if s.salamanderHits >= 4 && s.nonQuicFixedHits >= 2 {
+			return s.emit(), true
+		}
+	} else if s.salamanderHits >= 3 {
 		return s.emit(), true
 	}
 	if s.pkts >= maxObservePackets {
+		if s.ctx.Flow.DstPort == 443 && !s.quicParsed && !s.portHopping && s.nonQuicFixedHits < 2 {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "quic_443_probabilistic_exempt"},
+			}, true
+		}
 		return s.emit(), true
 	}
 	return nil, false

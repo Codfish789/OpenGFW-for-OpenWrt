@@ -308,6 +308,16 @@ func Compile(
 		cr.program = prog
 
 		for id := range visitor.ids {
+			if id == "classify" {
+				// Layer-2 classification rules consume all Layer-1 detection analyzers.
+				for _, a := range availAnalyzers {
+					neededAnalyzers[a.Name()] = a
+				}
+				if cr.protocolTag == "" {
+					cr.protocolTag = "classify"
+				}
+				continue
+			}
 			if a, ok := anMap[id]; ok {
 				neededAnalyzers[id] = a
 				if cr.protocolTag == "" {
@@ -416,6 +426,12 @@ func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) 
 	mode := e.Mode()
 	env := buildEvalEnv(meta, bag)
 	var logMatches []pkgpolicy.LogMatch
+	clsCat := ""
+	clsProto := ""
+	if c := bag["classify"]; c != nil && c.Bool("detected") {
+		clsCat = c.String("category")
+		clsProto = c.String("protocol")
+	}
 
 	for _, r := range e.rules {
 		if r.strictOnly && mode != protocol.ModeStrict {
@@ -430,13 +446,18 @@ func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) 
 		if !ok || !matched {
 			continue
 		}
+		detProto := r.protocolTag
+		if (detProto == "" || detProto == "classify" || detProto == "category" || detProto == "device") && clsProto != "" {
+			detProto = clsProto
+		}
 		if r.hasAction {
 			return pkgpolicy.Decision{
 				Action:           r.action,
 				RuleName:         r.name,
-				DetectedProtocol: r.protocolTag,
+				DetectedProtocol: detProto,
+				Category:         clsCat,
 				RouteTarget:      r.routeTarget,
-				Detail:           summarizeDetail(r.protocolTag, bag),
+				Detail:           summarizeDetail(detProto, bag),
 				Log:              r.log,
 				Modifier:         r.modifier,
 				LogMatches:       logMatches,
@@ -445,8 +466,9 @@ func (e *ExprEngine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag) 
 		if r.log {
 			logMatches = append(logMatches, pkgpolicy.LogMatch{
 				RuleName:         r.name,
-				DetectedProtocol: r.protocolTag,
-				Detail:           summarizeDetail(r.protocolTag, bag),
+				DetectedProtocol: detProto,
+				Category:         clsCat,
+				Detail:           summarizeDetail(detProto, bag),
 			})
 		}
 	}
@@ -558,6 +580,9 @@ func buildEvalEnv(meta protocol.FlowMeta, bag protocol.PropertyBag) map[string]a
 func summarizeDetail(protoTag string, bag protocol.PropertyBag) string {
 	p := bag[protoTag]
 	if p == nil {
+		p = bag["classify"]
+	}
+	if p == nil {
 		return ""
 	}
 	var parts []string
@@ -569,6 +594,9 @@ func summarizeDetail(protoTag string, bag protocol.PropertyBag) string {
 	}
 	if qname := p.String("qname"); qname != "" {
 		parts = append(parts, "qname="+qname)
+	}
+	if vendor := p.String("vendor"); vendor != "" {
+		parts = append(parts, "vendor="+vendor)
 	}
 	if reason := p.String("reason"); reason != "" && reason != "normal" {
 		parts = append(parts, "reason="+reason)
@@ -598,8 +626,9 @@ func (c *identCollector) Visit(node *ast.Node) {
 }
 
 var preRouteDisallowedIDs = map[string]struct{}{
+	"classify": {},
 	"reality": {}, "hysteria2": {}, "tuic": {}, "anytls": {}, "mieru": {}, "game_accel": {},
-	"fet": {}, "trojan": {}, "wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
+	"fet": {}, "udp_fet": {}, "trojan": {}, "wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
 	"pptp": {}, "socks": {}, "ssh": {},
 	"port": {}, "port_in": {}, "proto": {},
 	"time_between": {}, "weekday": {}, "weekday_in": {},

@@ -25,7 +25,7 @@ case "$1" in
 		cat <<'EOF'
 {
   "status": {},
-  "audit": { "limit": 100, "protocol": "", "action": "", "query": "" },
+  "audit": { "limit": 100, "protocol": "", "category": "", "action": "", "query": "" },
   "routes": {},
   "targets": {},
   "blocklist": {},
@@ -64,11 +64,12 @@ EOF
 				json_load "$input"
 				json_get_var limit limit 100
 				json_get_var proto protocol ""
+				json_get_var cat category ""
 				json_get_var act action ""
 				json_get_var q query ""
 				case "$limit" in *[!0-9]*|"") limit=100 ;; esac
 				if is_running; then
-					"$PROG" ctl -s "$SOCK" -limit "$limit" -protocol "$proto" -action "$act" -q "$q" audit 2>/dev/null || echo '{"events":[]}'
+					"$PROG" ctl -s "$SOCK" -limit "$limit" -protocol "$proto" -category "$cat" -action "$act" -q "$q" audit 2>/dev/null || echo '{"events":[]}'
 				else
 					echo '{"events":[]}'
 				fi

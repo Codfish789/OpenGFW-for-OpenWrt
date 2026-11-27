@@ -33,7 +33,10 @@ func TestAntiFPCrossProviderAndIPFamilyGuards(t *testing.T) {
 		t.Fatalf("CloudFront GeoDNS rotation must be SNIConsistent, got %s (%s)", cons, detail)
 	}
 
-	// 2. Microsoft expanded ranges (150.171.0.0/16 & 216.220.208.0/20 — e.g. Xbox Live).
+	// 2. Microsoft expanded ranges (4.144.0.0/12, 150.171.0.0/16 & 216.220.208.0/20 — e.g. WNS & Xbox Live).
+	if p := ipCloudProvider(net.ParseIP("4.145.79.81")); p != "microsoft" {
+		t.Fatalf("expected 4.145.79.81 (Azure/WNS) to classify as microsoft, got %q", p)
+	}
 	hub.storeVerifyEntry("device.auth.xboxlive.com", &verifyEntry{
 		ips:       map[string]struct{}{"150.171.22.16": {}},
 		prefixes:  map[string]struct{}{"150.171.0.0/16": {}},
@@ -41,10 +44,19 @@ func TestAntiFPCrossProviderAndIPFamilyGuards(t *testing.T) {
 		hasV4:     true,
 		expiresAt: now.Add(5 * time.Minute),
 	}, now)
-	for _, msIP := range []string{"20.201.10.10", "216.220.211.10"} {
+	for _, msIP := range []string{"20.201.10.10", "216.220.211.10", "4.145.79.81"} {
 		if cons, detail := hub.VerifySNIConsistency("device.auth.xboxlive.com", net.ParseIP(msIP)); cons != pkgintel.SNIConsistent {
 			t.Fatalf("Microsoft edge %s must be SNIConsistent, got %s (%s)", msIP, cons, detail)
 		}
+	}
+	// Newly added Mainland China ISP prefixes (Unicom 42.0/11, 60.0/11, 123.192/10, 221.192/11, 1.56/13, 153.0/14)
+	for _, cnIP := range []string{"42.4.56.57", "60.18.197.14", "123.247.86.147", "221.204.56.95", "153.3.238.28", "1.56.81.134", "110.242.70.57"} {
+		if !hub.IsDomesticCN(net.ParseIP(cnIP)) {
+			t.Fatalf("expected %s to classify as IsDomesticCN", cnIP)
+		}
+	}
+	if !hub.IsPublicDNSResolver(net.ParseIP("223.5.5.5")) || !hub.IsPublicDNSResolver(net.ParseIP("1.1.1.1")) {
+		t.Fatalf("expected well-known DoH resolvers to be recognized by IsPublicDNSResolver")
 	}
 
 	// 3. IPv6-only upstream DNS vs IPv4 client (e.g. Akamai IPv6-only upstream answer):

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/sysinfo"
@@ -246,6 +247,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	for proto, cnt := range st.ProtocolHits {
 		b.WriteString("opengfw_protocol_hits_total{protocol=\"" + promEscape(proto) + "\"} " + strconv.FormatUint(cnt, 10) + "\n")
 	}
+	b.WriteString("# HELP opengfw_category_hits_total Layer-2 traffic classification counts.\n")
+	b.WriteString("# TYPE opengfw_category_hits_total counter\n")
+	for cat, cnt := range st.CategoryHits {
+		b.WriteString("opengfw_category_hits_total{category=\"" + promEscape(cat) + "\"} " + strconv.FormatUint(cnt, 10) + "\n")
+	}
 	b.WriteString("# HELP opengfw_route_hits_total Multi-WAN policy routing matches by target.\n")
 	b.WriteString("# TYPE opengfw_route_hits_total counter\n")
 	for tgt, cnt := range st.RouteTargetHits {
@@ -288,6 +294,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	filter := pkgaudit.Filter{
 		Protocol: r.URL.Query().Get("protocol"),
+		Category: r.URL.Query().Get("category"),
 		Action:   r.URL.Query().Get("action"),
 		Query:    r.URL.Query().Get("q"),
 	}
@@ -693,10 +700,19 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if cls := classifier.Classify(meta, bag, s.ctrl.Intel); cls.Detected {
+		bag["classify"] = cls.ToProps()
+		resp["category"] = string(cls.Category)
+		resp["classification_reason"] = cls.Reason
+	}
+
 	dec := pol.Evaluate(meta, bag)
 	resp["action"] = dec.Action.String()
 	resp["rule_name"] = dec.RuleName
 	resp["detected_protocol"] = dec.DetectedProtocol
+	if dec.Category != "" {
+		resp["category"] = dec.Category
+	}
 	resp["route_target"] = dec.RouteTarget
 	resp["detail"] = dec.Detail
 	resp["matched"] = dec.Action != protocol.ActionMaybe || len(dec.LogMatches) > 0

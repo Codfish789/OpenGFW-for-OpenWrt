@@ -69,9 +69,13 @@ return view.extend({
 		var geoStats = data[3] || {};
 		var wanTargets = [];
 		uci.sections('opengfw', 'wan_target', function(s) {
-			wanTargets.push(s.name || s['.name']);
+			var nm = s.name || s['.name'];
+			var lbl = nm;
+			if (s.gateway) lbl += ' (IP: ' + s.gateway + ')';
+			else if (s.interface) lbl += ' (WAN: ' + s.interface + ')';
+			wanTargets.push([nm, lbl]);
 		});
-		if (wanTargets.length === 0) wanTargets.push('wan2');
+		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
 
 		var m = new form.Map('opengfw', _('Rules & Gateway Hardening'),
 			_('Configure DNS enforcement, per-device scheduled rules, per-domain/GeoSite rules, dry-run simulation, and custom expr-lang YAML policies.'));
@@ -158,6 +162,13 @@ return view.extend({
 			o.value(c.ip, lbl);
 		});
 
+		o = dev.option(form.ListValue, 'category', _('Traffic Category (Layer 2)'));
+		o.value('all', _('All Categories'));
+		o.value('accelerator', _('Game Accelerator (accelerator)'));
+		o.value('circumvention', _('Circumvention / Proxy (circumvention)'));
+		o.value('other', _('Other Tunnel (other)'));
+		o.default = 'all';
+
 		o = dev.option(form.ListValue, 'detected_protocol', _('Detected Protocol'));
 		o.value('all', _('Any / Transport Only'));
 		o.value('game_accel', _('Game Accelerator'));
@@ -196,13 +207,13 @@ return view.extend({
 		o = dev.option(form.ListValue, 'action', _('Action'));
 		o.value('allow', _('Allow / Bypass'));
 		o.value('block', _('Block'));
-		o.value('route', _('Route to WAN'));
+		o.value('route', _('Route to WAN / Gateway IP'));
 		o.value('audit', _('Audit Only'));
 		o.default = 'allow';
 
-		o = dev.option(form.ListValue, 'route_target', _('Target WAN'));
+		o = dev.option(form.ListValue, 'route_target', _('Target Route'));
 		o.depends('action', 'route');
-		wanTargets.forEach(function(t) { o.value(t, t); });
+		wanTargets.forEach(function(t) { o.value(t[0], t[1]); });
 
 		// Per-domain policies
 		var dom = m.section(form.GridSection, 'domain_rule', _('Domain Policies (SNI / QUIC / HTTP / DNS)'));
@@ -224,9 +235,9 @@ return view.extend({
 		o.value('dns_sinkhole', _('DNS Sinkhole Rewrite'));
 		o.default = 'block';
 
-		o = dom.option(form.ListValue, 'route_target', _('Target WAN'));
+		o = dom.option(form.ListValue, 'route_target', _('Target Route'));
 		o.depends('action', 'route');
-		wanTargets.forEach(function(t) { o.value(t, t); });
+		wanTargets.forEach(function(t) { o.value(t[0], t[1]); });
 
 		o = dom.option(form.Value, 'sinkhole_ip', _('Sinkhole IPv4'));
 		o.depends('action', 'dns_sinkhole');

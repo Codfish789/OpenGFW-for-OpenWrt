@@ -150,8 +150,32 @@ function renderStatusCard(st) {
 			statBox(_('Whitelist'), ((st.geo && ((st.geo.whitelist_ips || 0) + (st.geo.whitelist_domains || 0))) || 0)),
 			statBox(_('Blacklist'), ((st.geo && ((st.geo.blacklist_ips || 0) + (st.geo.blacklist_domains || 0))) || 0))
 		]),
+		renderCategoryHits(stats.category_hits || {}),
 		renderProtocolHits(stats.protocol_hits || {})
 	]);
+}
+
+function categoryBadgeMeta(cat) {
+	if (cat === 'accelerator') return { label: _('Accelerator'), bg: 'rgba(46,125,50,0.18)', border: '#2e7d32', color: '#2e7d32' };
+	if (cat === 'circumvention') return { label: _('Circumvention / Proxy'), bg: 'rgba(198,40,40,0.18)', border: '#c62828', color: '#c62828' };
+	if (cat === 'other') return { label: _('Other Tunnel'), bg: 'rgba(237,108,2,0.18)', border: '#ed6c02', color: '#ed6c02' };
+	return { label: cat, bg: 'rgba(128,128,128,0.18)', border: 'rgba(128,128,128,0.35)', color: 'inherit' };
+}
+
+function renderCategoryHits(hits) {
+	var order = ['accelerator', 'circumvention', 'other'];
+	var chips = [];
+	order.forEach(function(k) {
+		if (!hits[k]) return;
+		var m = categoryBadgeMeta(k);
+		chips.push(E('span', {
+			'style': 'display:inline-block;padding:2px 9px;margin:2px 6px 2px 0;border-radius:12px;background:' + m.bg + ';border:1px solid ' + m.border + ';color:' + m.color + ';font-size:12px;font-weight:700;'
+		}, m.label + ': ' + hits[k]));
+	});
+	if (chips.length === 0) return '';
+	return E('div', { 'style': 'margin-top:10px; font-size:12px;' }, [
+		E('strong', { 'style': 'margin-right:8px; opacity:0.85;' }, _('Category Hit Breakdown') + ':')
+	].concat(chips));
 }
 
 function renderProtocolHits(hits) {
@@ -266,9 +290,13 @@ return view.extend({
 
 		var wanTargets = [];
 		uci.sections('opengfw', 'wan_target', function(s) {
-			wanTargets.push(s.name || s['.name']);
+			var nm = s.name || s['.name'];
+			var lbl = nm;
+			if (s.gateway) lbl += ' (IP: ' + s.gateway + ')';
+			else if (s.interface) lbl += ' (WAN: ' + s.interface + ')';
+			wanTargets.push([nm, lbl]);
 		});
-		if (wanTargets.length === 0) wanTargets.push('wan2');
+		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
 
 		var m = new form.Map('opengfw', _('OpenGFW-for-OpenWrt'),
 			_('Enterprise DPI & Multi-WAN Policy-Based Routing firewall. Detected protocols can be audited, blocked, or dynamically steered to an alternate WAN interface.'));
@@ -304,7 +332,31 @@ return view.extend({
 			_('Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation.'));
 		o.default = '1';
 
-		// Protocol Shield Matrix
+		// Layer 2 Classification -> Layer 3 Default Routing / Disposition
+		var catDefs = [
+			['accelerator',   _('Game Accelerators (Category: accelerator)'),            _('Commercial boosters (UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag) & native KCP / RakNet gaming tunnels.'), 'allow'],
+			['circumvention', _('Circumvention / Proxy (Category: circumvention)'),      _('Overseas circumvention proxies & VPN tunnels (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Trojan, Mieru, overseas SS/VMess/WireGuard/OpenVPN).'), 'block'],
+			['other',         _('Other Tunnels & Domestic Encrypted (Category: other)'), _('Enterprise VPNs (IPsec / L2TP / PPTP), outbound SSH tunnels, and domestic non-accelerator encrypted traffic.'), 'audit']
+		];
+		catDefs.forEach(function(item) {
+			var cid = item[0], ctitle = item[1], cdesc = item[2], cdef = item[3];
+			var cs = m.section(form.NamedSection, cid, 'category_policy', ctitle, cdesc);
+			cs.anonymous = false;
+
+			var cact = cs.option(form.ListValue, 'action', _('Disposition'));
+			cact.value('allow', _('Allow / Bypass'));
+			cact.value('audit', _('Audit & Allow (Log Only)'));
+			cact.value('block', _('Block Connection'));
+			cact.value('route', _('Route to WAN / Gateway IP'));
+			cact.value('off', _('Delegate to Per-Protocol Shields'));
+			cact.default = cdef;
+
+			var ctgt = cs.option(form.ListValue, 'route_target', _('Target Route (WAN / Next-Hop IP)'));
+			ctgt.depends('action', 'route');
+			wanTargets.forEach(function(t) { ctgt.value(t[0], t[1]); });
+		});
+
+		// Layer 1 Protocol Shield Matrix (fine-grained overrides & Strict-mode toggles)
 		getShields().forEach(function(item) {
 			var id = item[0], title = item[1], desc = item[2], hasStrict = item[3], allowOption = item[4];
 			var ps = m.section(form.NamedSection, id, 'shield', title, desc);
@@ -315,12 +367,12 @@ return view.extend({
 			act.value('audit', _('Audit Only'));
 			act.value('allow', allowOption ? _('Exempt / Allow (Anti-FP)') : _('Allow / Bypass'));
 			act.value('block', _('Block Connection'));
-			act.value('route', _('Route to Alternate WAN'));
+			act.value('route', _('Route to WAN / Gateway IP'));
 			act.default = allowOption ? 'allow' : 'block';
 
-			var tgt = ps.option(form.ListValue, 'route_target', _('Target WAN Profile'));
+			var tgt = ps.option(form.ListValue, 'route_target', _('Target Route (WAN / Next-Hop IP)'));
 			tgt.depends('action', 'route');
-			wanTargets.forEach(function(t) { tgt.value(t, t); });
+			wanTargets.forEach(function(t) { tgt.value(t[0], t[1]); });
 
 			if (hasStrict) {
 				var st = ps.option(form.Flag, 'strict_suspect', _('Enable Suspect Heuristic in Strict Mode'));

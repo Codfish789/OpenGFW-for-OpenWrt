@@ -18,6 +18,7 @@ type Event struct {
 	DstIP            string        `json:"dst_ip"`
 	DstPort          uint16        `json:"dst_port"`
 	DetectedProtocol string        `json:"detected_protocol"`
+	Category         string        `json:"category,omitempty"`
 	RuleName         string        `json:"rule_name"`
 	Action           string        `json:"action"`
 	Enforced         bool          `json:"enforced"`
@@ -29,6 +30,7 @@ type Event struct {
 // Filter restricts audit stream queries for the LuCI / API dashboard.
 type Filter struct {
 	Protocol string
+	Category string
 	Action   string
 	Query    string
 }
@@ -46,6 +48,7 @@ type Stats struct {
 	RoutedTotal     uint64            `json:"routed_total"`
 	AuditOnlyTotal  uint64            `json:"audit_only_total"`
 	ProtocolHits    map[string]uint64 `json:"protocol_hits"`
+	CategoryHits    map[string]uint64 `json:"category_hits"`
 	RouteTargetHits map[string]uint64 `json:"route_target_hits"`
 }
 
@@ -71,5 +74,6 @@ type Recorder interface {
 	IncPacket()
 	IncStream()
 	IncDisposition(action protocol.Action, detectedProto, routeTarget string, enforced bool)
+	IncCategory(category string)
 	Clear()
 }

@@ -782,3 +782,99 @@ msgstr ""
 
 msgid "Any / Transport Only"
 msgstr ""
+
+msgid "Category Hit Breakdown"
+msgstr ""
+
+msgid "Accelerator"
+msgstr ""
+
+msgid "Circumvention / Proxy"
+msgstr ""
+
+msgid "Other Tunnel"
+msgstr ""
+
+msgid "Game Accelerators (Category: accelerator)"
+msgstr ""
+
+msgid "Commercial boosters (UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag) & native KCP / RakNet gaming tunnels."
+msgstr ""
+
+msgid "Circumvention / Proxy (Category: circumvention)"
+msgstr ""
+
+msgid "Overseas circumvention proxies & VPN tunnels (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Trojan, Mieru, overseas SS/VMess/WireGuard/OpenVPN)."
+msgstr ""
+
+msgid "Other Tunnels & Domestic Encrypted (Category: other)"
+msgstr ""
+
+msgid "Enterprise VPNs (IPsec / L2TP / PPTP), outbound SSH tunnels, and domestic non-accelerator encrypted traffic."
+msgstr ""
+
+msgid "Audit & Allow (Log Only)"
+msgstr ""
+
+msgid "Route to WAN / Gateway IP"
+msgstr ""
+
+msgid "Delegate to Per-Protocol Shields"
+msgstr ""
+
+msgid "Target Route (WAN / Next-Hop IP)"
+msgstr ""
+
+msgid "Define Layer-3 routing targets using either an alternate WAN/tunnel interface OR a next-hop Gateway IP (e.g. a LAN side-router / transparent proxy IP). Loop prevention and ICMP redirect suppression are applied automatically."
+msgstr ""
+
+msgid "Route Targets (WAN Interface / Next-Hop Gateway IP)"
+msgstr ""
+
+msgid "Target Type"
+msgstr ""
+
+msgid "WAN / Tunnel Interface"
+msgstr ""
+
+msgid "Next-Hop Gateway IP (Side-Router)"
+msgstr ""
+
+msgid "Linux Interface (Optional for Gateway IP)"
+msgstr ""
+
+msgid "Auto via gateway / eth1 / wan2 / wg0"
+msgstr ""
+
+msgid "Next-Hop Gateway IP (Side-Router / WAN GW)"
+msgstr ""
+
+msgid "192.168.1.2 (Side-Router) or Auto"
+msgstr ""
+
+msgid "Traffic Category (Layer 2)"
+msgstr ""
+
+msgid "All Categories"
+msgstr ""
+
+msgid "Game Accelerator (accelerator)"
+msgstr ""
+
+msgid "Circumvention / Proxy (circumvention)"
+msgstr ""
+
+msgid "Other Tunnel (other)"
+msgstr ""
+
+msgid "Target Route"
+msgstr ""
+
+msgid "Category"
+msgstr ""
+
+msgid "Circumvention"
+msgstr ""
+
+msgid "Other"
+msgstr ""

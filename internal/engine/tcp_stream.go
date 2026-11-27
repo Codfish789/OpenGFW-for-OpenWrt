@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -176,6 +177,11 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 
 	if updated || s.virgin {
 		s.virgin = false
+		if updated {
+			if cls := classifier.Classify(s.meta, s.bag, s.worker.intel); cls.Detected {
+				s.bag["classify"] = cls.ToProps()
+			}
+		}
 		res := s.policy.Evaluate(s.meta, s.bag)
 		if len(res.LogMatches) > 0 {
 			if s.loggedRule == nil {

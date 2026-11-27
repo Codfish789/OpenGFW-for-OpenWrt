@@ -782,3 +782,99 @@ msgstr "检测到的协议"
 
 msgid "Any / Transport Only"
 msgstr "任意 / 仅按传输层"
+
+msgid "Category Hit Breakdown"
+msgstr "分类命中统计"
+
+msgid "Accelerator"
+msgstr "游戏加速器"
+
+msgid "Circumvention / Proxy"
+msgstr "翻墙 / 代理"
+
+msgid "Other Tunnel"
+msgstr "其他隧道"
+
+msgid "Game Accelerators (Category: accelerator)"
+msgstr "第二层分类：游戏加速器 (accelerator)"
+
+msgid "Commercial boosters (UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag) & native KCP / RakNet gaming tunnels."
+msgstr "商业游戏加速器（UU / 雷神 / 奇游 / 迅游 / Biubiu / GearUP / ExitLag 及其国内中继节点）与原生 KCP / RakNet 游戏隧道。"
+
+msgid "Circumvention / Proxy (Category: circumvention)"
+msgstr "第二层分类：翻墙与代理 (circumvention)"
+
+msgid "Overseas circumvention proxies & VPN tunnels (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Trojan, Mieru, overseas SS/VMess/WireGuard/OpenVPN)."
+msgstr "跨境翻墙代理与 VPN 隧道（VLESS+REALITY、Hysteria 2、TUIC、AnyTLS、XHTTP、Trojan、Mieru 及境外 SS/VMess/WireGuard/OpenVPN）。"
+
+msgid "Other Tunnels & Domestic Encrypted (Category: other)"
+msgstr "第二层分类：其他隧道与国内加密 (other)"
+
+msgid "Enterprise VPNs (IPsec / L2TP / PPTP), outbound SSH tunnels, and domestic non-accelerator encrypted traffic."
+msgstr "企业级 VPN（IPsec / L2TP / PPTP）、出站 SSH 隧道及国内非加速器加密协议流量。"
+
+msgid "Audit & Allow (Log Only)"
+msgstr "仅审计放行（记录日志，不阻断）"
+
+msgid "Route to WAN / Gateway IP"
+msgstr "路由至指定 WAN 口 / 网关 IP"
+
+msgid "Delegate to Per-Protocol Shields"
+msgstr "交由下方单协议细则决定"
+
+msgid "Target Route (WAN / Next-Hop IP)"
+msgstr "目标路由出口（WAN 口 / 下一跳 IP）"
+
+msgid "Define Layer-3 routing targets using either an alternate WAN/tunnel interface OR a next-hop Gateway IP (e.g. a LAN side-router / transparent proxy IP). Loop prevention and ICMP redirect suppression are applied automatically."
+msgstr "定义第三层路由出口：既可指定备用 WAN / 隧道网卡接口，也可直接填写下一跳网关 IP（如局域网旁路由 / 透明代理 IP）。系统自动识别出接口、禁用 ICMP 重定向并排除回程防环路。"
+
+msgid "Route Targets (WAN Interface / Next-Hop Gateway IP)"
+msgstr "第三层路由出口目标（WAN 口 / 下一跳网关 IP）"
+
+msgid "Target Type"
+msgstr "出口类型"
+
+msgid "WAN / Tunnel Interface"
+msgstr "WAN / 隧道接口"
+
+msgid "Next-Hop Gateway IP (Side-Router)"
+msgstr "下一跳网关 IP（旁路由 / 代理网关）"
+
+msgid "Linux Interface (Optional for Gateway IP)"
+msgstr "Linux 出接口（填网关 IP 时可留空自动识别）"
+
+msgid "Auto via gateway / eth1 / wan2 / wg0"
+msgstr "自动识别 / eth1 / wan2 / wg0"
+
+msgid "Next-Hop Gateway IP (Side-Router / WAN GW)"
+msgstr "下一跳网关 IP（旁路由 IP / WAN 网关）"
+
+msgid "192.168.1.2 (Side-Router) or Auto"
+msgstr "如 192.168.1.2（旁路由）或留空自动"
+
+msgid "Traffic Category (Layer 2)"
+msgstr "流量分类 (第二层)"
+
+msgid "All Categories"
+msgstr "全部分类"
+
+msgid "Game Accelerator (accelerator)"
+msgstr "游戏加速器 (accelerator)"
+
+msgid "Circumvention / Proxy (circumvention)"
+msgstr "翻墙 / 代理 (circumvention)"
+
+msgid "Other Tunnel (other)"
+msgstr "其他隧道 (other)"
+
+msgid "Target Route"
+msgstr "目标路由出口"
+
+msgid "Category"
+msgstr "分类"
+
+msgid "Circumvention"
+msgstr "翻墙"
+
+msgid "Other"
+msgstr "其他"

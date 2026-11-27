@@ -122,10 +122,28 @@ const (
 	GranularitySrcDstIP    RouteGranularity = "src_dst_ip"
 )
 
-// WANTarget defines an alternate egress WAN / tunnel interface for policy-based routing.
+// TrafficCategory classifies a Layer-1 detected proxy/VPN/tunnel flow in Layer 2
+// before Layer 3 policy routing and enforcement (block / route to IP / route to WAN / allow).
+type TrafficCategory string
+
+const (
+	CategoryNone          TrafficCategory = ""
+	CategoryAccelerator   TrafficCategory = "accelerator"   // Commercial game accelerators & native gaming tunnels
+	CategoryCircumvention TrafficCategory = "circumvention" // Overseas circumvention proxies & VPN tunnels
+	CategoryOther         TrafficCategory = "other"         // Enterprise VPNs, SSH tunnels, domestic non-accelerator encrypted flows
+)
+
+// Valid reports whether the category is one of the 3 canonical Layer-2 traffic categories.
+func (c TrafficCategory) Valid() bool {
+	return c == CategoryAccelerator || c == CategoryCircumvention || c == CategoryOther
+}
+
+// WANTarget defines an alternate egress WAN interface OR next-hop gateway IP
+// (e.g. a LAN side-router / bypass proxy gateway) for Layer-3 policy-based routing.
 type WANTarget struct {
 	Name              string           `yaml:"name" json:"name"`
-	Interface         string           `yaml:"interface" json:"interface"`
+	TargetType        string           `yaml:"target_type,omitempty" json:"target_type,omitempty"` // "wan" (default) or "gateway_ip"
+	Interface         string           `yaml:"interface,omitempty" json:"interface,omitempty"`
 	Gateway           string           `yaml:"gateway,omitempty" json:"gateway,omitempty"`
 	Gateway6          string           `yaml:"gateway6,omitempty" json:"gateway6,omitempty"`
 	TableID           int              `yaml:"table_id" json:"table_id"`

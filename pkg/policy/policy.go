@@ -14,6 +14,7 @@ import (
 type LogMatch struct {
 	RuleName         string
 	DetectedProtocol string
+	Category         string
 	Detail           string
 }
 
@@ -22,6 +23,7 @@ type Decision struct {
 	Action           protocol.Action
 	RuleName         string
 	DetectedProtocol string
+	Category         string
 	RouteTarget      string
 	Detail           string
 	Log              bool

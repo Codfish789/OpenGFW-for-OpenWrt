@@ -1184,8 +1184,8 @@ func (h *Hub) RecordHTTPSplitStream(srcIP, dstIP net.IP, host, method string, no
 
 // RecordP2PFanout detects high-port (>1024) P2P/PCDN/BitTorrent MSE/uTP fan-out bursts
 // where a single LAN client contacts >= 5 distinct /24 peer prefixes (or /56 IPv6) within
-// 30 seconds. Dedicated Shadowsocks/VMess/Hysteria2/Mieru proxy clients talk to 1-3 VPS
-// IPs and never trip this guard.
+// 120 seconds (catches both fast BitTorrent swarms and slow-drip mobile video PCDN).
+// Dedicated Shadowsocks/VMess/Hysteria2/Mieru proxy clients talk to 1-3 VPS IPs and never trip this guard.
 func (h *Hub) RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time) bool {
 	if srcIP == nil || dstIP == nil || dstPort <= 1024 || h.IsPrivateOrLocal(dstIP) {
 		return false
@@ -1197,7 +1197,7 @@ func (h *Hub) RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time
 	if now.IsZero() {
 		now = time.Now()
 	}
-	cutoff := now.Add(-30 * time.Second)
+	cutoff := now.Add(-120 * time.Second)
 	key := srcIP.String()
 
 	h.fanoutMu.Lock()
@@ -1371,10 +1371,12 @@ func init() {
 			"2600:1400::/24", "2a02:26f0::/32",
 		}},
 		{"microsoft", []string{
+			"4.144.0.0/12", "4.192.0.0/10",
 			"13.64.0.0/11", "13.96.0.0/13", "13.104.0.0/14", "20.0.0.0/8",
 			"40.64.0.0/10", "52.96.0.0/11", "52.120.0.0/14", "52.160.0.0/11",
 			"131.253.0.0/16", "150.171.0.0/16", "172.160.0.0/11", "172.192.0.0/12",
-			"172.208.0.0/13", "204.79.197.0/24", "216.220.208.0/20", "2620:1ec::/32",
+			"172.208.0.0/13", "204.79.197.0/24", "216.220.208.0/20",
+			"2603:1000::/24", "2620:1ec::/32",
 		}},
 		{"google", []string{
 			"142.250.0.0/15", "172.217.0.0/16", "216.58.192.0/19", "216.239.32.0/19", "2607:f8b0::/32",
@@ -1460,6 +1462,40 @@ func (h *Hub) IsPrivateOrLocal(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// IsDomesticCN reports whether ip belongs to a Mainland China domestic ISP/IDC range
+// or matches loaded GeoIP "cn" records.
+func (h *Hub) IsDomesticCN(ip net.IP) bool {
+	if ip == nil || h.IsPrivateOrLocal(ip) {
+		return false
+	}
+	if isDomesticChinaRelayIP(ip) {
+		return true
+	}
+	return h != nil && h.MatchGeoIP(ip, "cn")
+}
+
+var publicDNSResolvers = map[string]struct{}{
+	"1.1.1.1": {}, "1.0.0.1": {},
+	"8.8.8.8": {}, "8.8.4.4": {},
+	"9.9.9.9": {}, "149.112.112.112": {},
+	"223.5.5.5": {}, "223.6.6.6": {},
+	"119.29.29.29": {}, "1.12.12.12": {}, "120.53.53.53": {},
+	"114.114.114.114": {}, "114.114.115.115": {},
+	"2606:4700:4700::1111": {}, "2606:4700:4700::1001": {},
+	"2001:4860:4860::8888": {}, "2001:4860:4860::8844": {},
+	"2400:3200::1": {}, "2400:3200:baba::1": {},
+}
+
+// IsPublicDNSResolver identifies well-known public DoH/DoT resolver IPs so structured
+// DNS-over-HTTPS query bursts never trigger Trojan TLS-in-TLS or REALITY false positives.
+func (h *Hub) IsPublicDNSResolver(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	_, ok := publicDNSResolvers[ip.String()]
+	return ok
 }
 
 func domainsShareRegistrableOrMatch(a, b string) bool {

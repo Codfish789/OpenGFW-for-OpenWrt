@@ -115,16 +115,50 @@ func resolveOpenWrtInterface(iface string) (l3Dev string, gw4 string, gw6 string
 	return l3Dev, gw4, gw6
 }
 
-func (b *linuxBackend) EnsureTarget(t protocol.WANTarget, looseRPFilter bool) error {
-	if !config.ValidInterfaceName(t.Interface) {
-		return fmt.Errorf("unsafe interface name %q", t.Interface)
+// resolveGatewayDevice determines the Linux egress device (e.g. "br-lan" for a LAN
+// side-router / bypass proxy IP, or "eth1" for a WAN gateway) via `ip route get <gw>`.
+func resolveGatewayDevice(gw string, ipv6 bool) string {
+	ip := net.ParseIP(strings.TrimSpace(gw))
+	if ip == nil {
+		return ""
 	}
-	dev, ubusGW4, ubusGW6 := resolveOpenWrtInterface(t.Interface)
+	family := "-4"
+	if ipv6 {
+		family = "-6"
+	}
+	out, err := exec.Command("ip", family, "route", "get", ip.String()).Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(out))
+	for i := 0; i < len(fields)-1; i++ {
+		if fields[i] == "dev" && config.ValidInterfaceName(fields[i+1]) {
+			return fields[i+1]
+		}
+	}
+	return ""
+}
+
+func (b *linuxBackend) EnsureTarget(t protocol.WANTarget, looseRPFilter bool) error {
+	var dev, ubusGW4, ubusGW6 string
+	if strings.TrimSpace(t.Interface) != "" {
+		if !config.ValidInterfaceName(t.Interface) {
+			return fmt.Errorf("unsafe interface name %q", t.Interface)
+		}
+		dev, ubusGW4, ubusGW6 = resolveOpenWrtInterface(t.Interface)
+	} else if strings.TrimSpace(t.Gateway) != "" {
+		dev = resolveGatewayDevice(t.Gateway, false)
+	} else if strings.TrimSpace(t.Gateway6) != "" {
+		dev = resolveGatewayDevice(t.Gateway6, true)
+	}
 	if !config.ValidInterfaceName(dev) {
-		return fmt.Errorf("unsafe resolved device name %q", dev)
+		return fmt.Errorf("unable to resolve safe egress device for target %q (iface=%q gw=%q)", t.Name, t.Interface, t.Gateway)
 	}
 	if looseRPFilter {
 		b.setLooseRPFilter(dev)
+	}
+	if strings.TrimSpace(t.Gateway) != "" {
+		b.disableSendRedirects(dev)
 	}
 	if err := b.ensureIPRuleAndTable(t, dev, ubusGW4, ubusGW6); err != nil {
 		return err
@@ -133,6 +167,20 @@ func (b *linuxBackend) EnsureTarget(t protocol.WANTarget, looseRPFilter bool) er
 		return b.ensureNftSets(t)
 	}
 	return b.ensureIPSetTarget(t)
+}
+
+func (b *linuxBackend) disableSendRedirects(dev string) {
+	if !config.ValidInterfaceName(dev) {
+		return
+	}
+	const base = "/proc/sys/net/ipv4/conf"
+	devPath := filepath.Clean(filepath.Join(base, dev, "send_redirects"))
+	if !strings.HasPrefix(devPath, base+"/") {
+		return
+	}
+	for _, p := range []string{filepath.Join(base, "all", "send_redirects"), devPath} {
+		_ = os.WriteFile(p, []byte("0\n"), 0o644)
+	}
 }
 
 func (b *linuxBackend) setLooseRPFilter(dev string) {
@@ -272,10 +320,20 @@ func (b *linuxBackend) SyncTargetChain(targets []protocol.WANTarget) error {
 		set4 := "pbr4_" + sfx
 		set6 := "pbr6_" + sfx
 		_, _, expr4, expr6 := nftSetTypes(t.Granularity)
-		fmt.Fprintf(&sb, "    %s @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter\n",
-			expr4, set4, ^t.Mask, t.Mark, ^t.Mask, t.Mark)
-		fmt.Fprintf(&sb, "    %s @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter\n",
-			expr6, set6, ^t.Mask, t.Mark, ^t.Mask, t.Mark)
+		// Loop prevention for LAN side-router / next-hop IP routing: never re-mark
+		// packets originating FROM the gateway IP itself as it forwards traffic out to WAN!
+		guard4 := ""
+		if gw4 := net.ParseIP(strings.TrimSpace(t.Gateway)); gw4 != nil && gw4.To4() != nil {
+			guard4 = fmt.Sprintf("ip saddr != %s ", gw4.To4().String())
+		}
+		guard6 := ""
+		if gw6 := net.ParseIP(strings.TrimSpace(t.Gateway6)); gw6 != nil && gw6.To4() == nil {
+			guard6 = fmt.Sprintf("ip6 saddr != %s ", gw6.String())
+		}
+		fmt.Fprintf(&sb, "    %s%s @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter\n",
+			guard4, expr4, set4, ^t.Mask, t.Mark, ^t.Mask, t.Mark)
+		fmt.Fprintf(&sb, "    %s%s @%s meta mark set (meta mark & 0x%x) | 0x%x ct mark set (ct mark & 0x%x) | 0x%x counter\n",
+			guard6, expr6, set6, ^t.Mask, t.Mark, ^t.Mask, t.Mark)
 	}
 	sb.WriteString("  }\n}\n")
 	return runCmdStdin(sb.String(), "nft", "-f", "-")

@@ -8,7 +8,7 @@
 var callAudit = rpc.declare({
 	object: 'opengfw',
 	method: 'audit',
-	params: ['limit', 'protocol', 'action', 'query'],
+	params: ['limit', 'protocol', 'category', 'action', 'query'],
 	expect: { events: [] }
 });
 
@@ -63,7 +63,7 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('opengfw'),
-			callAudit(100, '', '', ''),
+			callAudit(100, '', '', '', ''),
 			callBlocklist()
 		]);
 	},
@@ -74,7 +74,18 @@ return view.extend({
 			if (s.enabled === '1') defaultTarget = s.name || s['.name'];
 		});
 
-		var state = { protocol: '', action: '', query: '' };
+		var state = { protocol: '', category: '', action: '', query: '' };
+
+		function renderCategoryBadge(cat) {
+			if (!cat) return '-';
+			var col = '#666', lbl = cat;
+			if (cat === 'accelerator') { col = '#2e7d32'; lbl = _('Accelerator'); }
+			else if (cat === 'circumvention') { col = '#c62828'; lbl = _('Circumvention'); }
+			else if (cat === 'other') { col = '#ed6c02'; lbl = _('Other'); }
+			return E('span', {
+				'style': 'display:inline-block;padding:1px 7px;border-radius:10px;color:#fff;font-size:11px;font-weight:600;background:' + col + ';'
+			}, lbl);
+		}
 
 		function renderTable(events) {
 			var rows = [
@@ -83,6 +94,7 @@ return view.extend({
 					E('th', { 'class': 'th' }, _('Source')),
 					E('th', { 'class': 'th' }, _('Destination')),
 					E('th', { 'class': 'th' }, _('Protocol')),
+					E('th', { 'class': 'th' }, _('Category')),
 					E('th', { 'class': 'th' }, _('Rule')),
 					E('th', { 'class': 'th' }, _('Action')),
 					E('th', { 'class': 'th' }, _('Detail')),
@@ -91,7 +103,7 @@ return view.extend({
 			];
 			if (!events || events.length === 0) {
 				rows.push(E('tr', { 'class': 'tr placeholder' }, [
-					E('td', { 'class': 'td', 'colspan': '8' }, _('No audited events in memory ring buffer.'))
+					E('td', { 'class': 'td', 'colspan': '9' }, _('No audited events in memory ring buffer.'))
 				]));
 			} else {
 				events.forEach(function(ev) {
@@ -101,6 +113,7 @@ return view.extend({
 						E('td', { 'class': 'td' }, ev.src_ip + (ev.src_port ? ':' + ev.src_port : '')),
 						E('td', { 'class': 'td' }, ev.dst_ip + (ev.dst_port ? ':' + ev.dst_port : '')),
 						E('td', { 'class': 'td' }, (ev.detected_protocol || ev.transport || '-')),
+						E('td', { 'class': 'td' }, renderCategoryBadge(ev.category)),
 						E('td', { 'class': 'td' }, ev.rule_name || '-'),
 						E('td', { 'class': 'td' }, actLabel),
 						E('td', { 'class': 'td' }, ev.detail || '-'),
@@ -193,7 +206,7 @@ return view.extend({
 
 		function refresh() {
 			return Promise.all([
-				callAudit(100, state.protocol, state.action, state.query),
+				callAudit(100, state.protocol, state.category, state.action, state.query),
 				callBlocklist()
 			]).then(function(res) {
 				var el = document.getElementById('opengfw-audit-table');
@@ -239,6 +252,15 @@ return view.extend({
 					E('option', { 'value': 'whitelist' }, _('Whitelist')),
 					E('option', { 'value': 'blacklist' }, _('Blacklist')),
 					E('option', { 'value': 'blocklist' }, _('Dynamic Blocklist'))
+				]),
+				E('select', {
+					'class': 'cbi-input-select',
+					'change': function(ev) { state.category = ev.target.value; refresh(); }
+				}, [
+					E('option', { 'value': '' }, _('All Categories')),
+					E('option', { 'value': 'accelerator' }, _('Accelerator')),
+					E('option', { 'value': 'circumvention' }, _('Circumvention')),
+					E('option', { 'value': 'other' }, _('Other'))
 				]),
 				E('select', {
 					'class': 'cbi-input-select',

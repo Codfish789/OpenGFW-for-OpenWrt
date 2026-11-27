@@ -22,27 +22,47 @@ sanitize_val() {
 
 append_target_yaml() {
 	local cfg="$1"
-	local enabled name iface gw table_id mark ttl reset_tcp gran
+	local enabled name ttype iface gw table_id mark ttl reset_tcp gran
 	config_get_bool enabled "$cfg" enabled 0
 	[ "$enabled" -eq 1 ] || return 0
 
 	config_get name "$cfg" name "$cfg"
+	config_get ttype "$cfg" target_type ""
 	config_get iface "$cfg" interface ""
 	config_get gw "$cfg" gateway ""
-	config_get table_id "$cfg" table_id "201"
-	config_get mark "$cfg" mark "0x00030000"
+	config_get table_id "$cfg" table_id ""
+	config_get mark "$cfg" mark ""
 	config_get ttl "$cfg" ttl "30m"
 	config_get_bool reset_tcp "$cfg" reset_tcp 1
 	config_get gran "$cfg" granularity "dst_ip"
 
 	name="$(sanitize_val "$name")"
+	ttype="$(sanitize_val "$ttype")"
 	iface="$(sanitize_val "$iface")"
 	gw="$(sanitize_val "$gw")"
+	table_id="$(sanitize_val "$table_id")"
+	mark="$(sanitize_val "$mark")"
 	ttl="$(sanitize_val "$ttl")"
 	gran="$(sanitize_val "$gran")"
-	[ -n "$iface" ] || return 0
+	[ -n "$iface" ] || [ -n "$gw" ] || return 0
+	if [ -z "$ttype" ]; then
+		if [ -z "$iface" ] && [ -n "$gw" ]; then
+			ttype="gateway_ip"
+		else
+			ttype="wan"
+		fi
+	fi
+	if [ -z "$table_id" ]; then
+		table_id="$NEXT_TABLE_ID"
+		NEXT_TABLE_ID=$((NEXT_TABLE_ID + 1))
+	fi
+	if [ -z "$mark" ]; then
+		mark="$(printf '0x%08x' "$NEXT_MARK_VAL")"
+		NEXT_MARK_VAL=$((NEXT_MARK_VAL + 65536))
+	fi
 	cat >> "$CFG_FILE" <<EOF
     - name: "${name}"
+      target_type: "${ttype}"
       interface: "${iface}"
       gateway: "${gw}"
       table_id: ${table_id}
@@ -107,10 +127,11 @@ append_expr_clause() {
 
 append_device_rule() {
 	local cfg="$1"
-	local enabled src det_proto proto ports sched days action target
+	local enabled src cat_filter det_proto proto ports sched days action target
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 	config_get src "$cfg" src "any"
+	config_get cat_filter "$cfg" category "all"
 	config_get det_proto "$cfg" detected_protocol "all"
 	config_get proto "$cfg" proto "all"
 	config_get ports "$cfg" ports ""
@@ -119,6 +140,7 @@ append_device_rule() {
 	config_get action "$cfg" action "allow"
 	config_get target "$cfg" route_target ""
 	src="$(sanitize_val "$src")"
+	cat_filter="$(sanitize_val "$cat_filter")"
 	det_proto="$(sanitize_val "$det_proto")"
 	proto="$(sanitize_val "$proto")"
 	ports="$(sanitize_val "$ports")"
@@ -135,8 +157,15 @@ append_device_rule() {
 		esac
 	fi
 
-	local proto_expr=""
 	local rule_proto="device"
+	case "$cat_filter" in
+		accelerator|circumvention|other)
+			expr_str="$(append_expr_clause "$expr_str" "classify.detected == true && classify.category == \"${cat_filter}\"")"
+			rule_proto="classify"
+			;;
+	esac
+
+	local proto_expr=""
 	if [ -n "$det_proto" ] && [ "$det_proto" != "all" ]; then
 		proto_expr="$(protocol_match_expr "$det_proto")"
 		if [ -n "$proto_expr" ]; then
@@ -231,6 +260,38 @@ EOF
 	cat >> "$RULES_FILE" <<EOF
   log: true
   expr: '${dom_expr}'
+EOF
+}
+
+emit_category_rule() {
+	local cat="$1"
+	local def_action="$2"
+	local action target
+	config_get action "$cat" action "$def_action"
+	config_get target "$cat" route_target "wan2"
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
+	[ "$action" = "off" ] && return 0
+
+	local yaml_action="$action"
+	local cat_log="true"
+	if [ "$action" = "audit" ]; then
+		# Audit-and-allow: record the Layer-2 category match cleanly without falling through to Layer-1 block shields.
+		yaml_action="allow"
+		cat_log="true"
+	elif [ "$action" = "allow" ]; then
+		cat_log="false"
+	fi
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "category-${cat}"
+  protocol: "classify"
+  action: "${yaml_action}"
+EOF
+	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	cat >> "$RULES_FILE" <<EOF
+  log: ${cat_log}
+  expr: 'classify.detected == true && classify.category == "${cat}"'
 EOF
 }
 
@@ -426,6 +487,8 @@ routing:
   loose_rp_filter: $(bool_yaml "$loose_rp")
   targets:
 EOF
+	NEXT_TABLE_ID=201
+	NEXT_MARK_VAL=196608
 	config_foreach append_target_yaml wan_target
 
 	cat >> "$CFG_FILE" <<EOF
@@ -471,6 +534,12 @@ EOF
 	config_foreach append_device_rule device_policy
 	config_foreach append_domain_rule domain_rule
 
+	# Layer 2 Classification -> Layer 3 Default Routing / Enforcement (accelerator / circumvention / other)
+	emit_category_rule "accelerator" "allow"
+	emit_category_rule "circumvention" "block"
+	emit_category_rule "other" "audit"
+
+	# Layer 1 Per-Protocol Shield Rules (granular overrides & Strict-mode suspect heuristics)
 	emit_shield_rule "game_accel" "game_accel.detected == true" ""
 	emit_shield_rule "reality" "reality.detected == true" "reality.suspect == true"
 	emit_shield_rule "tuic" "tuic.detected == true" "tuic.suspect == true"
