@@ -148,7 +148,7 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 		})
 	}
 
-	return &udpStream{
+	st := &udpStream{
 		worker:   m.worker,
 		policy:   pol,
 		meta:     meta,
@@ -160,6 +160,10 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 		virgin:   true,
 		finalDec: protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
 	}
+	if m.worker.trackFlow != nil {
+		m.worker.trackFlow(meta, shared)
+	}
+	return st
 }
 
 func (m *udpStreamManager) matchAndFeed(_ uint32, ipFlow gopacket.Flow, udp *layers.UDP) protocol.VerdictDecision {

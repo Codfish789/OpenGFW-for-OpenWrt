@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# 4-Container Dual-Hop Traffic Capture Lab with tc-netem WAN Impairments
+# Generates realistic PCAPs for modern proxy protocols (VLESS+XUDP, REALITY, Vision,
+# XHTTP, NaiveProxy, Hysteria2, TUIC v5, AnyTLS, SS-2022, Mieru) and hard-negative
+# enterprise VPN / gaming / WebRTC workloads with true dual-hop RTT delta (A_RTT - T_RTT).
+
+services:
+  # 1. Simulated LAN client generating browser/proxy/VPN/game/WebRTC workloads
+  client:
+    image: alpine:3.20
+    container_name: ogml-client
+    cap_add:
+      - NET_ADMIN
+    networks:
+      lan_net:
+        ipv4_address: 172.30.1.10
+    volumes:
+      - ./scripts:/scripts:ro
+      - ./pcaps:/pcaps
+    command: ["sh", "-c", "apk add --no-cache curl iproute2 iperf3 python3 tcpdump && sleep infinity"]
+
+  # 2. Simulated OpenWrt router tap (applies tc-netem WAN latency/loss & records capture-point PCAPs)
+  router-tap:
+    image: alpine:3.20
+    container_name: ogml-router-tap
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv4.ip_forward=1
+    networks:
+      lan_net:
+        ipv4_address: 172.30.1.2
+      wan_net:
+        ipv4_address: 172.30.2.2
+    volumes:
+      - ./pcaps:/pcaps
+    command: >
+      sh -c "apk add --no-cache iproute2 tcpdump nftables &&
+             tc qdisc replace dev eth1 root netem delay 45ms 12ms distribution normal loss 0.4% &&
+             sleep infinity"
+
+  # 3. Simulated overseas VPS running proxy/VPN servers (hop 1 -> hop 2 RTT delta)
+  proxy-server:
+    image: alpine:3.20
+    container_name: ogml-proxy-server
+    cap_add:
+      - NET_ADMIN
+    networks:
+      wan_net:
+        ipv4_address: 172.30.2.20
+      inet_net:
+        ipv4_address: 172.30.3.20
+    command: >
+      sh -c "apk add --no-cache iproute2 openssl python3 &&
+             tc qdisc replace dev eth1 root netem delay 65ms 15ms distribution normal &&
+             sleep infinity"
+
+  # 4. Simulated destination internet origin server (HTTPS / QUIC / WebRTC / Game UDP echo)
+  target-echo:
+    image: alpine:3.20
+    container_name: ogml-target-echo
+    networks:
+      inet_net:
+        ipv4_address: 172.30.3.30
+    command: ["sh", "-c", "apk add --no-cache python3 openssl iperf3 && sleep infinity"]
+
+networks:
+  lan_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.1.0/24
+  wan_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.2.0/24
+  inet_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.3.0/24

@@ -1263,3 +1263,141 @@ msgstr ""
 
 msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in \"other\"."
 msgstr ""
+
+msgid "Abstain Min Margin (Top1 - Top2)"
+msgstr ""
+
+msgid "Abstain Min Probability"
+msgstr ""
+
+msgid "Bytes Before Verdict P95"
+msgstr ""
+
+msgid "Classified / Abstain"
+msgstr ""
+
+msgid "Decoupled Stage-2.5 ML recognition (IPQ9570+ / 2 GB RAM). Outputs protocol families, abstain, and audit-only novelty; Layer 2 / Layer 3 policies decide allow, route, or block."
+msgstr ""
+
+msgid "Early-Release Dormant Stub"
+msgstr ""
+
+msgid "Fraction of early-released flows kept in full observation during Shadow mode to measure late-activation recall (default 0.05)."
+msgstr ""
+
+msgid "Holdout / Late Flips"
+msgstr ""
+
+msgid "Hybrid (Experimental)"
+msgstr ""
+
+msgid "Hybrid (Experimental: Validate IPQ9570 Benchmark First)"
+msgstr ""
+
+msgid "Independent switch: observe ML detections without blocking or rerouting in both Streaming and Hybrid modes."
+msgstr ""
+
+msgid "Inference P50 / P99"
+msgstr ""
+
+msgid "Local Benign Prototypes"
+msgstr ""
+
+msgid "M1 Built-in Fallback"
+msgstr ""
+
+msgid "M1: LightGBM + 5-min Endpoint Stats"
+msgstr ""
+
+msgid "M2: + Length / IAT / RTT Sequence Model"
+msgstr ""
+
+msgid "M3: + 6x256B Raw-Byte NetMamba"
+msgstr ""
+
+msgid "M4: + Endpoint Flow-GAT Graph"
+msgstr ""
+
+msgid "Mark Benign"
+msgstr ""
+
+msgid "ML Detection Mode"
+msgstr ""
+
+msgid "ML detection mode updated."
+msgstr ""
+
+msgid "ML Encrypted Traffic Recognition"
+msgstr ""
+
+msgid "ML Encrypted Traffic Recognition Settings"
+msgstr ""
+
+msgid "ML Enterprise VPN"
+msgstr ""
+
+msgid "ML Novel (Audit-Only)"
+msgstr ""
+
+msgid "ML Off"
+msgstr ""
+
+msgid "ML Proxy"
+msgstr ""
+
+msgid "ML Shadow"
+msgstr ""
+
+msgid "Model Ablation Tier"
+msgstr ""
+
+msgid "Novel (Audit-Only)"
+msgstr ""
+
+msgid "Novel Audit"
+msgstr ""
+
+msgid "Open-Set Novelty Threshold"
+msgstr ""
+
+msgid "Orthogonal Shadow Mode (Audit-Only)"
+msgstr ""
+
+msgid "Policy Enforcing"
+msgstr ""
+
+msgid "Realtime (Bounded Timeout Fail-Open)"
+msgstr ""
+
+msgid "Registered %s -> %s as Local Benign ML Prototype."
+msgstr ""
+
+msgid "Release active buffers after two consecutive low-score windows while keeping a 32-byte burst wake-up stub."
+msgstr ""
+
+msgid "Shadow Audit"
+msgstr ""
+
+msgid "Shadow Holdout Probe Rate"
+msgstr ""
+
+msgid "Shadow: OFF"
+msgstr ""
+
+msgid "Shadow: ON"
+msgstr ""
+
+msgid "Sidecar Connected"
+msgstr ""
+
+msgid "Streaming"
+msgstr ""
+
+msgid "Streaming (Recommended: Zero Forwarding Latency)"
+msgstr ""
+
+msgid "Tier"
+msgstr ""
+
+msgid "Window Drop Rate"
+msgstr ""

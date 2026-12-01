@@ -81,11 +81,31 @@ type SharedQUICState struct {
 	DisableMigration   bool
 }
 
+// SharedTimingState records capture-point monotonic timestamps and exact
+// bidirectional application-payload counters populated by TCP/UDP stream engines
+// for NDSS'25 Cross-Layer RTT features (T_RTT, O_RTT, A_RTT) and strict windowing.
+type SharedTimingState struct {
+	SYNTime            time.Time     // First C->S TCP SYN (capture-point timestamp)
+	SYNACKTime         time.Time     // First S->C TCP SYN+ACK
+	ClientACKTime      time.Time     // First C->S TCP ACK completing handshake
+	TCPRTT             time.Duration // T_RTT = SYNACKTime - SYNTime
+	FirstAppClientTime time.Time     // First post-handshake C->S application payload
+	FirstAppServerTime time.Time     // First post-handshake S->C application reply
+	AppTurn1RTT        time.Duration // A_RTT = FirstAppServerTime - FirstAppClientTime
+	PayloadPkts        uint32        // Bidirectional packets with len(app_payload) > 0
+	BytesForwarded     uint64        // Total bidirectional payload bytes forwarded so far
+	FirstVerdictBytes  uint64        // Bytes forwarded before the first ML verdict arrived
+	DormantWatchActive bool          // Tiny 32B watch stub active after early-release
+	DormantBytesSince  uint64        // Payload bytes observed since early-release
+	DormantLastCheck   time.Time
+}
+
 // SharedFlowState is owned by a single DPI worker goroutine for one flow (lock-free)
 // and eliminates redundant multi-analyzer TLS/QUIC/entropy parsing.
 type SharedFlowState struct {
-	TLS  SharedTLSState
-	QUIC SharedQUICState
+	TLS    SharedTLSState
+	QUIC   SharedQUICState
+	Timing SharedTimingState
 }
 
 // Context passes immutable stream metadata, logger, shared intelligence, and

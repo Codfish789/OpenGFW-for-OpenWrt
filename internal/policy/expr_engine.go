@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/ml"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
+	pkgml "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/ml"
 	pkgmod "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -442,9 +444,24 @@ func CompileWithClassifier(
 			neededAnalyzers["dns"] = dnsA
 		}
 	}
+	// Stage-2.5 ML analyzer: activate automatically whenever the process-wide ML Bridge is active
+	// (including streaming shadow observation) and ensure Stage-1 shared parsers are active for it.
+	if b := ml.DefaultBridge(); b != nil && b.Config().Mode != pkgml.ModeOff {
+		if mlA, ok := anMap["ml"]; ok {
+			neededAnalyzers["ml"] = mlA
+		}
+	}
+	if _, needML := neededAnalyzers["ml"]; needML {
+		for _, dep := range []string{"dns", "tls", "quic", "http"} {
+			if a, ok := anMap[dep]; ok {
+				neededAnalyzers[dep] = a
+			}
+		}
+	}
 
-	// Order activeList with Stage-1 shared parsers FIRST (`dns`, `tls`, `quic`, `http`) so
-	// forward iteration in tcpStream/udpStream ALWAYS populates SharedFlowState before Stage-2 detectors!
+	// Order activeList with Stage-1 shared parsers FIRST (`dns`, `tls`, `quic`, `http`),
+	// Stage-2 deterministic detectors next, and Stage-2.5 `ml` strictly LAST so forward
+	// iteration ALWAYS populates SharedFlowState before ML feature extraction runs!
 	stage1Order := []string{"dns", "tls", "quic", "http"}
 	added := make(map[string]struct{}, len(neededAnalyzers))
 	activeList := make([]pkganalyzer.Analyzer, 0, len(neededAnalyzers))
@@ -455,11 +472,20 @@ func CompileWithClassifier(
 		}
 	}
 	for _, a := range availAnalyzers {
+		if a.Name() == "ml" {
+			continue
+		}
 		if _, ok := neededAnalyzers[a.Name()]; ok {
 			if _, dup := added[a.Name()]; !dup {
 				activeList = append(activeList, a)
 				added[a.Name()] = struct{}{}
 			}
+		}
+	}
+	if mlA, ok := neededAnalyzers["ml"]; ok {
+		if _, dup := added["ml"]; !dup {
+			activeList = append(activeList, mlA)
+			added["ml"] = struct{}{}
 		}
 	}
 
@@ -709,6 +735,11 @@ func summarizeDetail(protoTag string, bag protocol.PropertyBag) string {
 	if mode := p.String("mode"); mode != "" && mode != "none" {
 		parts = append(parts, "mode="+mode)
 	}
+	if mlProps := bag["ml"]; mlProps != nil {
+		if st := mlProps.String("status"); st != "" {
+			parts = append(parts, fmt.Sprintf("ml=%s:%s(%.2f)", st, mlProps.String("family"), mlProps.Float64("prob")))
+		}
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -731,7 +762,7 @@ func (c *identCollector) Visit(node *ast.Node) {
 }
 
 var preRouteDisallowedIDs = map[string]struct{}{
-	"classify": {},
+	"classify": {}, "ml": {},
 	"vless": {}, "reality": {}, "hysteria2": {}, "tuic": {}, "anytls": {}, "mieru": {}, "game_accel": {},
 	"obfs": {}, "tor": {}, "mtproto": {}, "dns_tunnel": {},
 	"fet": {}, "udp_fet": {}, "trojan": {}, "wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},

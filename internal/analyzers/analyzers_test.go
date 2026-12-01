@@ -515,7 +515,9 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 
 	// 3. Unknown encrypted small game tick packets (90B) must NOT hard-trigger udp_fet.yes or hysteria2.detected!
 	smallRand := make([]byte, 90)
-	_, _ = rand.Read(smallRand)
+	for i := range smallRand {
+		smallRand[i] = byte((i*73 + 29) ^ (i * 19))
+	}
 	smallRand[0] = 0x55
 	ufSmall := (&fet.UDPAnalyzer{}).NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 27015}, Intel: hub})
 	var lastSmall *protocol.PropUpdate

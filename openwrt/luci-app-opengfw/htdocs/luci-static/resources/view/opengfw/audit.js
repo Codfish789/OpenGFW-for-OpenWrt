@@ -59,6 +59,13 @@ var callServiceAction = rpc.declare({
 	expect: {}
 });
 
+var callMLAddPrototype = rpc.declare({
+	object: 'opengfw',
+	method: 'ml_add_prototype',
+	params: ['src_ip', 'dst_ip', 'note'],
+	expect: {}
+});
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -132,7 +139,9 @@ return view.extend({
 						E('td', { 'class': 'td' }, ev.src_ip + (ev.src_port ? ':' + ev.src_port : '')),
 						E('td', { 'class': 'td' }, ev.dst_ip + (ev.dst_port ? ':' + ev.dst_port : '')),
 						E('td', { 'class': 'td' }, renderGeoBadge(ev)),
-						E('td', { 'class': 'td' }, (ev.detected_protocol || ev.transport || '-')),
+						E('td', { 'class': 'td' }, ev.detected_protocol === 'ml_novel'
+							? E('span', { 'style': 'display:inline-block;padding:1px 7px;border-radius:10px;color:#fff;font-size:11px;font-weight:700;background:#7b1fa2;' }, _('Novel Audit'))
+							: (ev.detected_protocol || ev.transport || '-')),
 						E('td', { 'class': 'td' }, renderCategoryBadge(ev.category)),
 						E('td', { 'class': 'td' }, ev.rule_name || '-'),
 						E('td', { 'class': 'td' }, actLabel),
@@ -173,6 +182,7 @@ return view.extend({
 							}, _('Route -> ') + defaultTarget),
 							E('button', {
 								'class': 'cbi-button cbi-button-positive',
+								'style': 'margin-right:4px;',
 								'click': function() {
 									return callAddAccessEntry('whitelist', ev.src_ip, 'src', 'audit-whitelist').then(function(res) {
 										if (res && res.error) {
@@ -183,7 +193,19 @@ return view.extend({
 										}
 									});
 								}
-							}, '+ ' + _('Whitelist'))
+							}, '+ ' + _('Whitelist')),
+							E('button', {
+								'class': 'cbi-button cbi-button-neutral',
+								'click': function() {
+									return callMLAddPrototype(ev.src_ip, ev.dst_ip, 'audit-' + (ev.detected_protocol || 'ml')).then(function(res) {
+										if (res && res.error) {
+											ui.addNotification(null, E('p', res.error), 'error');
+										} else {
+											ui.addNotification(null, E('p', _('Registered %s -> %s as Local Benign ML Prototype.').format(ev.src_ip, ev.dst_ip)));
+										}
+									});
+								}
+							}, _('Mark Benign'))
 						])
 					]));
 				});
@@ -278,6 +300,9 @@ return view.extend({
 					E('option', { 'value': 'ipsec' }, 'IPsec / L2TP / ESP / GRE'),
 					E('option', { 'value': 'socks' }, 'SOCKS'),
 					E('option', { 'value': 'ssh' }, 'SSH'),
+					E('option', { 'value': 'ml_proxy' }, _('ML Proxy')),
+					E('option', { 'value': 'ml_vpn' }, _('ML Enterprise VPN')),
+					E('option', { 'value': 'ml_novel' }, _('ML Novel (Audit-Only)')),
 					E('option', { 'value': 'dns_preroute' }, _('DNS Pre-Route')),
 					E('option', { 'value': 'whitelist' }, _('Whitelist')),
 					E('option', { 'value': 'blacklist' }, _('Blacklist')),
@@ -312,6 +337,7 @@ return view.extend({
 					E('option', { 'value': 'route' }, _('Route WAN')),
 					E('option', { 'value': 'preroute' }, _('DNS Pre-Route')),
 					E('option', { 'value': 'modify' }, _('Modify')),
+					E('option', { 'value': 'shadow' }, _('ML Shadow')),
 					E('option', { 'value': 'allow' }, _('Allow'))
 				]),
 				E('input', {

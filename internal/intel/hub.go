@@ -169,6 +169,10 @@ type Hub struct {
 	endpointMu       sync.Mutex
 	endpointTrackers map[string]*endpointRiskEntry
 
+	epStatMu    sync.Mutex
+	epStats     map[string]*epAggregateEntry
+	epSubnets24 map[string]*epSubnetEntry
+
 	dnsTunMu       sync.Mutex
 	dnsTunTrackers map[string]*dnsTunnelEntry
 
@@ -280,6 +284,8 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		splitPairs:       make(map[string]splitPairObs, 64),
 		tlsSplitPairs:    make(map[string]tlsSplitObs, 64),
 		endpointTrackers: make(map[string]*endpointRiskEntry, 128),
+		epStats:          make(map[string]*epAggregateEntry, 256),
+		epSubnets24:      make(map[string]*epSubnetEntry, 128),
 		dnsTunTrackers:   make(map[string]*dnsTunnelEntry, 64),
 		fanoutTrackers:   make(map[string]*fanoutTracker, 64),
 		udpSockTrackers:  make(map[string]*fanoutTracker, 64),
@@ -1896,6 +1902,7 @@ func (h *Hub) SweepExpired(now time.Time) {
 		}
 	}
 	h.blockMu.Unlock()
+	h.sweepEndpointStats(now)
 
 	h.autoListMu.Lock()
 	for k, e := range h.autoWhitelist {

@@ -1260,3 +1260,141 @@ msgstr "Layer 1 紧接 Layer 0 黑白名单之后运行，内置 21 个检测模
 
 msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in \"other\"."
 msgstr "默认情况下，“翻墙 (circumvention)”仅匹配主流翻墙与代理协议（VLESS/XUDP、REALITY、Hysteria 2、TUIC/Juicity/MASQUE、AnyTLS、XHTTP、Mieru、Trojan、simple-obfs、Tor、MTProto、DNS 隧道、FET、UDP-FET、WireGuard/AmneziaWG/WARP），并通过 GeoIP 排除 = cn 自动放行国内 IP；企业/组网 VPN（IPsec/ESP/GRE、OpenVPN、SoftEther、SSTP、AnyConnect、Tailscale、ZeroTier、SOCKS、HTTP CONNECT、SSH）默认归入“其他 (other)”。"
+
+msgid "Abstain Min Margin (Top1 - Top2)"
+msgstr "拒识最小间隔 (Top1 - Top2)"
+
+msgid "Abstain Min Probability"
+msgstr "拒识最小置信概率"
+
+msgid "Bytes Before Verdict P95"
+msgstr "裁决前已转发字节 P95"
+
+msgid "Classified / Abstain"
+msgstr "已识别 / 证据不足拒识"
+
+msgid "Decoupled Stage-2.5 ML recognition (IPQ9570+ / 2 GB RAM). Outputs protocol families, abstain, and audit-only novelty; Layer 2 / Layer 3 policies decide allow, route, or block."
+msgstr "解耦式 Stage-2.5 机器学习识别（IPQ9570+ / 2GB 内存）。仅输出协议族、证据不足拒识与陌生流量审计信号，放行、分流或阻断由第 2/3 层策略层独立决定。"
+
+msgid "Early-Release Dormant Stub"
+msgstr "提前释放休眠观察桩"
+
+msgid "Fraction of early-released flows kept in full observation during Shadow mode to measure late-activation recall (default 0.05)."
+msgstr "影子模式下随机保留原本提前释放流的比例，用于实测提前释放节省的内存与晚发特征召回损失（默认 0.05）。"
+
+msgid "Holdout / Late Flips"
+msgstr "影子留存 / 晚发翻转"
+
+msgid "Hybrid (Experimental)"
+msgstr "混合模式（实验）"
+
+msgid "Hybrid (Experimental: Validate IPQ9570 Benchmark First)"
+msgstr "混合模式（实验：须先通过 IPQ9570 实板压测）"
+
+msgid "Independent switch: observe ML detections without blocking or rerouting in both Streaming and Hybrid modes."
+msgstr "独立正交开关：在流式与混合模式下均可先只审计观察，不触发阻断或分流。"
+
+msgid "Inference P50 / P99"
+msgstr "推理延迟 P50 / P99"
+
+msgid "Local Benign Prototypes"
+msgstr "本地良性原型数"
+
+msgid "M1 Built-in Fallback"
+msgstr "M1 内置降级引擎"
+
+msgid "M1: LightGBM + 5-min Endpoint Stats"
+msgstr "M1：LightGBM + 5分钟端点廉价统计"
+
+msgid "M2: + Length / IAT / RTT Sequence Model"
+msgstr "M2：+ 包长 / 时间间隔 / RTT 序列模型"
+
+msgid "M3: + 6x256B Raw-Byte NetMamba"
+msgstr "M3：+ 6x256B 原始字节 NetMamba"
+
+msgid "M4: + Endpoint Flow-GAT Graph"
+msgstr "M4：+ 端点 Flow-GAT 图模型"
+
+msgid "Mark Benign"
+msgstr "标记为良性"
+
+msgid "ML Detection Mode"
+msgstr "机器学习检测模式"
+
+msgid "ML detection mode updated."
+msgstr "机器学习检测模式已更新。"
+
+msgid "ML Encrypted Traffic Recognition"
+msgstr "机器学习加密流量识别"
+
+msgid "ML Encrypted Traffic Recognition Settings"
+msgstr "机器学习加密流量识别设置"
+
+msgid "ML Enterprise VPN"
+msgstr "ML 企业 VPN"
+
+msgid "ML Novel (Audit-Only)"
+msgstr "ML 陌生流量（仅审计）"
+
+msgid "ML Off"
+msgstr "关闭 ML"
+
+msgid "ML Proxy"
+msgstr "ML 代理隧道"
+
+msgid "ML Shadow"
+msgstr "ML 影子观察"
+
+msgid "Model Ablation Tier"
+msgstr "模型渐进消融档位"
+
+msgid "Novel (Audit-Only)"
+msgstr "陌生流量（仅审计）"
+
+msgid "Novel Audit"
+msgstr "陌生审计"
+
+msgid "Open-Set Novelty Threshold"
+msgstr "开集陌生距离阈值"
+
+msgid "Orthogonal Shadow Mode (Audit-Only)"
+msgstr "独立影子模式（仅审计不处置）"
+
+msgid "Policy Enforcing"
+msgstr "策略生效中"
+
+msgid "Realtime (Bounded Timeout Fail-Open)"
+msgstr "实时模式（有界超时自动放行）"
+
+msgid "Registered %s -> %s as Local Benign ML Prototype."
+msgstr "已将 %s -> %s 注册为本地良性 ML 原型。"
+
+msgid "Release active buffers after two consecutive low-score windows while keeping a 32-byte burst wake-up stub."
+msgstr "连续两个低分窗口后释放活跃特征缓存，仅保留 32 字节休眠桩以在流量突发时自动唤醒。"
+
+msgid "Shadow Audit"
+msgstr "影子观察"
+
+msgid "Shadow Holdout Probe Rate"
+msgstr "影子留存探针比例"
+
+msgid "Shadow: OFF"
+msgstr "影子：关"
+
+msgid "Shadow: ON"
+msgstr "影子：开"
+
+msgid "Sidecar Connected"
+msgstr "推理边车已连接"
+
+msgid "Streaming"
+msgstr "流式检测"
+
+msgid "Streaming (Recommended: Zero Forwarding Latency)"
+msgstr "流式检测（推荐：零转发延迟）"
+
+msgid "Tier"
+msgstr "模型档位"
+
+msgid "Window Drop Rate"
+msgstr "窗口丢弃率"

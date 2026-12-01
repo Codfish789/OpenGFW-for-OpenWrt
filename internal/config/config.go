@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	pkgml "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/ml"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	"gopkg.in/yaml.v3"
 )
@@ -32,11 +33,32 @@ type Config struct {
 	IO         IOConfig         `yaml:"io" json:"io"`
 	Workers    WorkersConfig    `yaml:"workers" json:"workers"`
 	Intel      IntelConfig      `yaml:"intel" json:"intel"`
+	ML         MLConfig         `yaml:"ml" json:"ml"`
 	Classifier ClassifierConfig `yaml:"classifier" json:"classifier"`
 	Routing    RoutingConfig    `yaml:"routing" json:"routing"`
 	Audit      AuditConfig      `yaml:"audit" json:"audit"`
 	Notify     NotifyConfig     `yaml:"notify" json:"notify"`
 	API        APIConfig        `yaml:"api" json:"api"`
+}
+
+// MLConfig configures the decoupled multi-modal ML recognition subsystem (opengfw-ml).
+// Mode controls HOW flows are inspected (streaming | realtime | hybrid); Shadow is an
+// independent orthogonal switch so BOTH streaming and hybrid can be observed safely before enforcement.
+type MLConfig struct {
+	Mode                    pkgml.Mode    `yaml:"mode" json:"mode"`                                           // off | streaming | realtime | hybrid
+	Shadow                  bool          `yaml:"shadow" json:"shadow"`                                       // Orthogonal switch: true = observe/audit only, never enforce
+	ActiveTier              pkgml.Tier    `yaml:"active_tier" json:"active_tier"`                             // auto | M1 | M2 | M3 | M4
+	SidecarSocket           string        `yaml:"sidecar_socket,omitempty" json:"sidecar_socket,omitempty"`   // Unix socket to opengfw-ml
+	SHMPath                 string        `yaml:"shm_path,omitempty" json:"shm_path,omitempty"`               // Optional POSIX SHM ring prefix
+	ModelFile               string        `yaml:"model_file,omitempty" json:"model_file,omitempty"`           // .ogml2 signed model bundle
+	VerifySignature         bool          `yaml:"verify_signature" json:"verify_signature"`                   // Ed25519 signature verification
+	RealtimeTimeout         time.Duration `yaml:"realtime_timeout,omitempty" json:"realtime_timeout,omitempty"` // Bounded sync timeout (fail-open)
+	EarlyReleaseEnabled     bool          `yaml:"early_release_enabled" json:"early_release_enabled"`         // Release state after 2 consecutive low-score windows
+	EarlyReleaseHoldoutRate float64       `yaml:"early_release_holdout_rate" json:"early_release_holdout_rate"` // Shadow 5% holdout probe to measure RAM saved vs recall lost
+	MinProb                 float64       `yaml:"min_prob" json:"min_prob"`                                   // Calibrated confidence threshold below which model abstains
+	MinMargin               float64       `yaml:"min_margin" json:"min_margin"`                               // Top1-Top2 probability margin below which model abstains
+	OSRThreshold            float64       `yaml:"osr_threshold" json:"osr_threshold"`                         // Open-set distance threshold for Audit-Only novel traffic
+	QueueHighWatermark      float64       `yaml:"queue_high_watermark" json:"queue_high_watermark"`             // Backpressure drop threshold (default 0.75)
 }
 
 // ClassifierConfig defines user-configurable Layer-2 traffic classification rules.
@@ -196,6 +218,22 @@ func Default() *Config {
 			PortHopMaxTracked:    4096,
 			GeoAutoUpdate:        false,
 			GeoUpdateInterval:    7 * 24 * time.Hour,
+		},
+		ML: MLConfig{
+			Mode:                    pkgml.ModeOff,
+			Shadow:                  true, // Safe default: observe first, enforce explicitly
+			ActiveTier:              pkgml.TierAuto,
+			SidecarSocket:           "/var/run/opengfw-ml.sock",
+			SHMPath:                 "/dev/shm/opengfw_ml",
+			ModelFile:               "/etc/opengfw/models/opengfw-ml.ogml2",
+			VerifySignature:         true,
+			RealtimeTimeout:         8 * time.Millisecond,
+			EarlyReleaseEnabled:     true,
+			EarlyReleaseHoldoutRate: 0.05,
+			MinProb:                 0.92,
+			MinMargin:               0.25,
+			OSRThreshold:            0.65,
+			QueueHighWatermark:      0.75,
 		},
 		Routing: RoutingConfig{
 			Enabled:         true,
@@ -434,6 +472,43 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("routing target %q: invalid granularity %q", t.Name, t.Granularity)
 		}
+	}
+	// Validate ML configuration (orthogonal mode + shadow controls).
+	if c.ML.Mode == "" {
+		c.ML.Mode = pkgml.ModeOff
+	}
+	if !c.ML.Mode.Valid() {
+		return fmt.Errorf("invalid ml.mode %q (expected off|streaming|realtime|hybrid)", c.ML.Mode)
+	}
+	if c.ML.ActiveTier == "" {
+		c.ML.ActiveTier = pkgml.TierAuto
+	}
+	if !c.ML.ActiveTier.Valid() {
+		return fmt.Errorf("invalid ml.active_tier %q (expected auto|M1|M2|M3|M4)", c.ML.ActiveTier)
+	}
+	if c.ML.RealtimeTimeout <= 0 {
+		c.ML.RealtimeTimeout = 8 * time.Millisecond
+	}
+	if c.ML.RealtimeTimeout > 50*time.Millisecond {
+		return fmt.Errorf("ml.realtime_timeout %v exceeds 50ms fail-open ceiling", c.ML.RealtimeTimeout)
+	}
+	if c.ML.EarlyReleaseHoldoutRate < 0 || c.ML.EarlyReleaseHoldoutRate > 1 {
+		return fmt.Errorf("ml.early_release_holdout_rate %.4f must be in [0, 1]", c.ML.EarlyReleaseHoldoutRate)
+	}
+	if c.ML.MinProb <= 0 {
+		c.ML.MinProb = 0.92
+	}
+	if c.ML.MinProb > 1 {
+		return fmt.Errorf("ml.min_prob %.4f must be in (0, 1]", c.ML.MinProb)
+	}
+	if c.ML.MinMargin < 0 || c.ML.MinMargin > 1 {
+		return fmt.Errorf("ml.min_margin %.4f must be in [0, 1]", c.ML.MinMargin)
+	}
+	if c.ML.OSRThreshold <= 0 {
+		c.ML.OSRThreshold = 0.65
+	}
+	if c.ML.QueueHighWatermark <= 0 || c.ML.QueueHighWatermark > 1 {
+		c.ML.QueueHighWatermark = 0.75
 	}
 	return nil
 }

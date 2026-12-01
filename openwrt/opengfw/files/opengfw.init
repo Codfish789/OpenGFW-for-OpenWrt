@@ -168,6 +168,9 @@ protocol_match_expr() {
 		socks)        echo "socks.detected == true" ;;
 		http_connect) echo "http.is_connect == true" ;;
 		ssh)          echo "ssh.detected == true" ;;
+		ml_proxy)     echo "ml.status == \"classified\" && ml.is_proxy_family == true && ml.shadow == false" ;;
+		ml_vpn)       echo "ml.status == \"classified\" && ml.is_vpn_family == true && ml.shadow == false" ;;
+		ml_novel)     echo "ml.status == \"novel\"" ;;
 		*)            echo "" ;;
 	esac
 }
@@ -705,6 +708,31 @@ EOF
 	NEXT_MARK_VAL=196608
 	config_foreach append_target_yaml wan_target
 
+	local ml_mode ml_shadow ml_tier ml_sock ml_model ml_sig ml_rt_timeout ml_er ml_er_rate ml_min_prob ml_min_margin ml_osr ml_qwm
+	config_get ml_mode ml mode "off"
+	config_get_bool ml_shadow ml shadow 1
+	config_get ml_tier ml active_tier "m1"
+	config_get ml_sock ml sidecar_socket "/var/run/opengfw-ml.sock"
+	config_get ml_model ml model_file "/etc/opengfw/models/opengfw_model.ogml2"
+	config_get_bool ml_sig ml verify_signature 1
+	config_get ml_rt_timeout ml realtime_timeout "15ms"
+	config_get_bool ml_er ml early_release 1
+	config_get ml_er_rate ml early_release_holdout_rate "0.05"
+	config_get ml_min_prob ml min_prob "0.90"
+	config_get ml_min_margin ml min_margin "0.25"
+	config_get ml_osr ml osr_threshold "3.50"
+	config_get ml_qwm ml queue_high_watermark "0.80"
+	ml_mode="$(sanitize_val "$ml_mode")"
+	ml_tier="$(sanitize_val "$ml_tier")"
+	ml_sock="$(sanitize_val "$ml_sock")"
+	ml_model="$(sanitize_val "$ml_model")"
+	ml_rt_timeout="$(sanitize_val "$ml_rt_timeout")"
+	ml_er_rate="$(sanitize_val "$ml_er_rate")"
+	ml_min_prob="$(sanitize_val "$ml_min_prob")"
+	ml_min_margin="$(sanitize_val "$ml_min_margin")"
+	ml_osr="$(sanitize_val "$ml_osr")"
+	ml_qwm="$(sanitize_val "$ml_qwm")"
+
 	cat >> "$CFG_FILE" <<EOF
 audit:
   ring_size: ${ring_size}
@@ -720,6 +748,20 @@ notify:
     - "route"
   cooldown: "60s"
   timeout: "3s"
+ml:
+  mode: "${ml_mode}"
+  shadow: $(bool_yaml "$ml_shadow")
+  active_tier: "${ml_tier}"
+  sidecar_socket: "${ml_sock}"
+  model_file: "${ml_model}"
+  verify_signature: $(bool_yaml "$ml_sig")
+  realtime_timeout: "${ml_rt_timeout}"
+  early_release_enabled: $(bool_yaml "$ml_er")
+  early_release_holdout_rate: ${ml_er_rate}
+  min_prob: ${ml_min_prob}
+  min_margin: ${ml_min_margin}
+  osr_threshold: ${ml_osr}
+  queue_high_watermark: ${ml_qwm}
 api:
   enabled: true
   unix_socket: "/var/run/opengfw.sock"

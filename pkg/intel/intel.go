@@ -77,6 +77,41 @@ type GeoStats struct {
 	AutoBlacklistIPs   int    `json:"auto_blacklist_ips"`
 }
 
+// EndpointFlowUpdate reports cheap per-flow metadata into the 5-minute endpoint
+// sliding-window aggregator (used as the M1 LightGBM baseline control group vs Flow-GAT).
+type EndpointFlowUpdate struct {
+	SrcIP          net.IP
+	DstIP          net.IP
+	SrcPort        uint16
+	DstPort        uint16
+	SNI            string
+	ClientBytes    uint64
+	ServerBytes    uint64
+	CrossRTTDelta  float64 // A_RTT - T_RTT in milliseconds (NaN if unavailable)
+	IsShortFlow    bool
+	IsOpening      bool
+	IsClosing      bool
+	RuleSuspectHit bool
+	Now            time.Time
+}
+
+// EndpointStatsSnapshot captures the 12 cheap 5-minute sliding-window endpoint
+// aggregate features used by M1 LightGBM as the direct baseline against Endpoint Flow-GAT.
+type EndpointStatsSnapshot struct {
+	ConnCount5m        int
+	ConcurrentCount    int
+	DistinctDstPorts5m int
+	DistinctSrcPorts5m int
+	Subnet24DstIPs5m   int
+	SNIDiversity5m     int
+	DuplexAsymPairs5m  int
+	RTTDeltaMean5m     float64
+	RTTDeltaStd5m      float64
+	RuleSuspectHits5m  int
+	ByteRatio5m        float64
+	ShortLongMix5m     float64
+}
+
 // Hub provides thread-safe cross-layer network intelligence shared across
 // analyzers and workers (DNS snooping cache, SNI-IP consistency verifier,
 // UDP port-hopping detector, GeoIP/GeoSite databases, and dynamic IP blocklist).
@@ -220,4 +255,12 @@ type Hub interface {
 	// RecordDNSTunnelQuery tracks high-entropy long-label DNS queries per (srcIP, baseZone)
 	// inside a sliding window to detect DNS tunneling tools (iodine, dnstt, dnscat2, slipstream).
 	RecordDNSTunnelQuery(srcIP net.IP, baseZone string, qtype uint16, now time.Time) (count int, detected bool)
+
+	// RecordEndpointFlowStat updates the 12 cheap 5-minute endpoint aggregate statistics
+	// (serving as the M1 LightGBM baseline control group against Flow-GAT).
+	RecordEndpointFlowStat(u EndpointFlowUpdate)
+
+	// GetEndpointStats returns a point-in-time snapshot of the 12 cheap 5-minute endpoint
+	// aggregate statistics for (srcIP, dstIP).
+	GetEndpointStats(srcIP, dstIP net.IP, now time.Time) EndpointStatsSnapshot
 }

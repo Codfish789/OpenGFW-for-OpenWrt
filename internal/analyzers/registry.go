@@ -9,6 +9,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/hysteria2"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/mieru"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/mlscore"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/proxyext"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/reality"
@@ -47,5 +48,7 @@ func DefaultRegistry() []pkganalyzer.Analyzer {
 		&vpn.WireGuardAnalyzer{},
 		&vpn.OpenVPNAnalyzer{},
 		&vpn.IPsecAnalyzer{},
+		// Stage-2.5 ML protocol recognition (strictly last so it reads Stage-1 SharedFlowState).
+		&mlscore.Analyzer{},
 	}
 }

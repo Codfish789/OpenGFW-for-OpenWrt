@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package ml
+
+import (
+	"encoding/binary"
+	"fmt"
+	"hash/fnv"
+	"math"
+	"strings"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+// Mode controls HOW flows are submitted to the ML engine.
+// Policy enforcement is controlled independently by the orthogonal MLConfig.Shadow switch.
+type Mode string
+
+const (
+	ModeOff       Mode = "off"
+	ModeStreaming Mode = "streaming" // Default: async zero-stall multi-window streaming inspection
+	ModeRealtime  Mode = "realtime"  // Bounded-timeout early fast-path synchronous gate
+	ModeHybrid    Mode = "hybrid"    // Experimental until IPQ9570 hardware benchmark passes: W1 realtime + W2..Wn streaming
+)
+
+// Valid reports whether m is a supported ML operating mode.
+func (m Mode) Valid() bool {
+	switch m {
+	case ModeOff, ModeStreaming, ModeRealtime, ModeHybrid:
+		return true
+	default:
+		return false
+	}
+}
+
+// Tier selects the active progressive ablation tier (M1..M4 or auto cascade).
+type Tier string
+
+const (
+	TierAuto Tier = "auto" // Cascaded escalation: M1 -> M2 -> M3 -> M4 (only on abstain / ambiguous flows)
+	TierM1   Tier = "M1"   // Tabular LightGBM + 12 cheap 5-minute endpoint stats
+	TierM2   Tier = "M2"   // M1 + 64-step bidirectional length/IAT/RTT sequence model
+	TierM3   Tier = "M3"   // M2 + 6x256B anonymized raw-byte NetMamba encoder
+	TierM4   Tier = "M4"   // M3 + 5-minute Endpoint Flow-GAT graph neural network
+)
+
+// Valid reports whether t is a supported ablation tier.
+func (t Tier) Valid() bool {
+	switch t {
+	case TierAuto, TierM1, TierM2, TierM3, TierM4:
+		return true
+	default:
+		return false
+	}
+}
+
+// Status represents the pure recognition outcome of the ML model.
+// The ML layer NEVER outputs enforcement actions (block/route/allow); it only reports
+// protocol identity, calibrated confidence, explicit abstention, or open-set novelty.
+type Status string
+
+const (
+	StatusClassified Status = "classified" // High-confidence protocol family recognition
+	StatusAbstain    Status = "abstain"    // Insufficient evidence (low prob / low margin / short flow / timeout)
+	StatusNovel      Status = "novel"      // Open-set anomaly (d_osr > threshold): MUST route to Audit-Only first
+)
+
+// WindowID identifies which bidirectional application-payload packet window produced a prediction.
+type WindowID uint8
+
+const (
+	WindowEarly  WindowID = 1 // W1: 6 bidirectional application-payload packets
+	WindowMid    WindowID = 2 // W2: 20 bidirectional application-payload packets
+	WindowStream WindowID = 3 // W3..Wn: incremental 32-packet or 5s sliding stream tick (up to 60s)
+	WindowFinal  WindowID = 4 // W_FINAL: short-flow on-close scoring before W1/W2 completes
+)
+
+func (w WindowID) String() string {
+	switch w {
+	case WindowEarly:
+		return "W1"
+	case WindowMid:
+		return "W2"
+	case WindowStream:
+		return "W_STREAM"
+	case WindowFinal:
+		return "W_FINAL"
+	default:
+		return "W0"
+	}
+}
+
+// ProtocolFamily is the fine-grained protocol family ID predicted by the ML model.
+// Crucially, circumvention proxy families (proxy_*) are strictly separated from
+// enterprise/mesh VPN families (vpn_*) and benign traffic families (benign_*).
+type ProtocolFamily uint16
+
+const (
+	FamilyUnknown ProtocolFamily = 0
+
+	// Benign application families (1..9)
+	FamilyBenignWebTLS    ProtocolFamily = 1
+	FamilyBenignWebQUIC   ProtocolFamily = 2
+	FamilyBenignVideoSRTP ProtocolFamily = 3
+	FamilyBenignP2PUTP    ProtocolFamily = 4
+	FamilyBenignGame      ProtocolFamily = 5
+	FamilyBenignBulk      ProtocolFamily = 6
+
+	// Enterprise / Mesh VPN families (10..19) — recognized accurately, policy decides allow/route/block!
+	FamilyVPNWireGuard ProtocolFamily = 10
+	FamilyVPNOpenVPN   ProtocolFamily = 11
+	FamilyVPNIPsec     ProtocolFamily = 12
+	FamilyVPNMesh      ProtocolFamily = 13 // Tailscale / ZeroTier
+	FamilyVPNSSL       ProtocolFamily = 14 // SoftEther / SSTP / AnyConnect
+
+	// Circumvention / Obfuscated Proxy families (20..39)
+	FamilyProxyVLESSXUDP       ProtocolFamily = 20
+	FamilyProxyVLESSReality    ProtocolFamily = 21
+	FamilyProxyVLESSVision     ProtocolFamily = 22
+	FamilyProxyXHTTPNaive      ProtocolFamily = 23
+	FamilyProxyHysteria2       ProtocolFamily = 24
+	FamilyProxyTUICMasque      ProtocolFamily = 25
+	FamilyProxyTrojanNested    ProtocolFamily = 26
+	FamilyProxyAnyTLSShadowTLS ProtocolFamily = 27
+	FamilyProxyFETStream       ProtocolFamily = 28 // Shadowsocks / SS-2022 / VMess / Mieru / obfs
+	FamilyProxyTor             ProtocolFamily = 29
+	FamilyProxyMTProto         ProtocolFamily = 30
+	FamilyProxyDNSTunnel       ProtocolFamily = 31
+)
+
+var familyNames = map[ProtocolFamily]string{
+	FamilyUnknown:              "unknown",
+	FamilyBenignWebTLS:         "benign_web_tls",
+	FamilyBenignWebQUIC:        "benign_web_quic",
+	FamilyBenignVideoSRTP:      "benign_video_srtp",
+	FamilyBenignP2PUTP:         "benign_p2p_utp",
+	FamilyBenignGame:           "benign_game",
+	FamilyBenignBulk:           "benign_bulk",
+	FamilyVPNWireGuard:         "vpn_wireguard",
+	FamilyVPNOpenVPN:           "vpn_openvpn",
+	FamilyVPNIPsec:             "vpn_ipsec",
+	FamilyVPNMesh:              "vpn_mesh",
+	FamilyVPNSSL:               "vpn_ssl",
+	FamilyProxyVLESSXUDP:       "proxy_vless_xudp",
+	FamilyProxyVLESSReality:    "proxy_vless_reality",
+	FamilyProxyVLESSVision:     "proxy_vless_vision",
+	FamilyProxyXHTTPNaive:      "proxy_xhttp_naive",
+	FamilyProxyHysteria2:       "proxy_hysteria2",
+	FamilyProxyTUICMasque:      "proxy_tuic_masque",
+	FamilyProxyTrojanNested:    "proxy_trojan_nested",
+	FamilyProxyAnyTLSShadowTLS: "proxy_anytls_shadowtls",
+	FamilyProxyFETStream:       "proxy_fet_stream",
+	FamilyProxyTor:             "proxy_tor",
+	FamilyProxyMTProto:         "proxy_mtproto",
+	FamilyProxyDNSTunnel:       "proxy_dns_tunnel",
+}
+
+// String returns the canonical snake_case name of the protocol family.
+func (f ProtocolFamily) String() string {
+	if s, ok := familyNames[f]; ok {
+		return s
+	}
+	return "unknown"
+}
+
+// ParseFamily converts a canonical string name back to ProtocolFamily.
+func ParseFamily(name string) ProtocolFamily {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for k, v := range familyNames {
+		if v == name {
+			return k
+		}
+	}
+	return FamilyUnknown
+}
+
+// IsProxyFamily reports whether f belongs to the circumvention/proxy group.
+func (f ProtocolFamily) IsProxyFamily() bool {
+	return f >= 20 && f <= 39
+}
+
+// IsEnterpriseVPNFamily reports whether f belongs to the enterprise/mesh VPN group.
+func (f ProtocolFamily) IsEnterpriseVPNFamily() bool {
+	return f >= 10 && f <= 19
+}
+
+// IsBenignFamily reports whether f belongs to the benign application group.
+func (f ProtocolFamily) IsBenignFamily() bool {
+	return f >= 1 && f <= 9
+}
+
+// Feature layout constants shared across Go extractor, C++20 sidecar, and Python trainer.
+const (
+	MaxRawPackets   = 6
+	RawPacketBytes  = 256
+	MaxSeqSteps     = 64
+	SeqStepDims     = 8
+	MaxTabularDims  = 64
+	TCPTabularDims  = 64
+	UDPTabularDims  = 48
+	WireMagic       = 0x4F474D32 // "OGM2"
+	WireVersion     = 1
+	RequestWireSize = 4096
+	ResponseWireSize = 256
+)
+
+// TCPFeatureNames defines the exact ordered 64-dim TCP tabular feature vector
+// (Group A: Cross-layer RTT & timing [0..11], Group B: Sequence/burst stats [12..29],
+// Group C: Byte/entropy stats [30..37], Group D: Stage-1 TLS structure [38..47],
+// Group E: First-hop gateway + 12 cheap 5-min endpoint aggregates [48..63]).
+var TCPFeatureNames = [TCPTabularDims]string{
+	// A. Cross-Layer RTT & Timing (12)
+	"tcp_rtt_ms", "tls_hs_rtt_ms", "app_turn1_rtt_ms", "ratio_o_t", "ratio_a_t", "delta_cross_ms",
+	"iat_c2s_p50_ms", "iat_s2c_p50_ms", "iat_c2s_std_ms", "iat_s2c_std_ms", "turn_flip_count", "flow_duration_ms",
+	// B. Bidirectional Payload & TLS Record Sequence Stats (18)
+	"turn_bytes_0", "turn_bytes_1", "turn_bytes_2", "turn_bytes_3", "turn_ratio_01", "turn_ratio_23",
+	"post_hs_recs", "c2s_rec_mean", "c2s_rec_std", "s2c_rec_mean", "s2c_rec_std",
+	"small_rec_ratio", "mtu_rec_ratio", "bimodal_gap_score", "max_same_flight_recs",
+	"c2s_s2c_byte_ratio", "first_c2s_app_len", "payload_pkt_count",
+	// C. Payload Cryptography & Byte Distribution (8)
+	"popcount_mean", "shannon_entropy", "first6_printable_ratio", "printable_ratio",
+	"max_contig_printable", "chi_square_uniformity", "first_byte_is_tls", "first_payload_len",
+	// D. Stage-1 Shared TLS Structure (10)
+	"tls13_supported", "server_tls13", "sid_len_32", "sid_entropy", "server_sid_echo",
+	"has_ech", "has_psk", "server_cert_flight_bytes", "ch_ext_count", "ch_cipher_count",
+	// E. First-Hop Gateway Context + 12 Cheap 5-Min Endpoint Aggregates (16)
+	"sni_consistency_code", "is_known_cdn", "is_domestic_cn", "dst_port_bucket",
+	"ep_conn_cnt_5m", "ep_concurrent_cnt", "ep_distinct_dst_ports_5m", "ep_distinct_src_ports_5m",
+	"ep_subnet24_dst_ips_5m", "ep_sni_diversity_5m", "ep_duplex_asym_pairs_5m", "ep_rtt_delta_mean_5m",
+	"ep_rtt_delta_std_5m", "ep_rule_suspect_hits_5m", "ep_byte_ratio_5m", "ep_short_long_mix_5m",
+}
+
+// UDPFeatureNames defines the exact ordered 48-dim UDP tabular feature vector.
+var UDPFeatureNames = [UDPTabularDims]string{
+	// A. Timing & RTT (10)
+	"first_rtt_ms", "iat_c2s_p50_ms", "iat_c2s_p90_ms", "iat_c2s_std_ms", "iat_s2c_p50_ms",
+	"iat_s2c_std_ms", "burst_rate_pps", "dir_flip_ratio", "is_bidirectional", "window_duration_ms",
+	// B. Packet Length & MTU Profile (12)
+	"signed_len_0", "signed_len_1", "signed_len_2", "signed_len_3", "signed_len_4", "signed_len_5",
+	"len_mean", "len_std", "len_max", "len_min", "large_mtu_ratio", "small_tick_ratio",
+	// C. Entropy & Header Invariants (8)
+	"shannon_entropy_mean", "popcount_mean", "printable_ratio", "fixed_bit_0x40_ratio",
+	"first_byte_unique_ratio", "header_constancy_score", "payload_len_mod16_ratio", "chi_square_mean",
+	// D. Stage-1 Shared QUIC Structure (6)
+	"quic_initial_decrypted", "quic_ch_parsed", "quic_has_datagram", "quic_max_datagram_size",
+	"quic_disable_migration", "quic_alpn_non_h3",
+	// E. First-Hop Gateway Context + Cheap 5-Min Endpoint Aggregates (12)
+	"sni_consistency_code", "is_known_cdn", "is_domestic_cn", "dst_port_bucket",
+	"ep_conn_cnt_5m", "ep_concurrent_cnt", "ep_distinct_dst_ports_5m", "ep_distinct_src_ports_5m",
+	"ep_subnet24_dst_ips_5m", "ep_rule_suspect_hits_5m", "ep_byte_ratio_5m", "p2p_fanout_score",
+}
+
+// ComputeSchemaHash produces a deterministic FNV-64a hash over both TCP and UDP feature names
+// so model files (.ogml2) and runtime extractors can never drift silently.
+func ComputeSchemaHash() uint64 {
+	h := fnv.New64a()
+	for _, n := range TCPFeatureNames {
+		_, _ = h.Write([]byte("T:" + n + "\n"))
+	}
+	for _, n := range UDPFeatureNames {
+		_, _ = h.Write([]byte("U:" + n + "\n"))
+	}
+	return h.Sum64()
+}
+
+// FlowRequest is the fixed-layout multi-modal snapshot sent from opengfwd to opengfw-ml.
+type FlowRequest struct {
+	StreamID           uint64
+	EndpointHash       uint64 // FNV-64a(srcIP, dstIP) — no raw IP leaves opengfwd!
+	SubnetHash         uint64 // FNV-64a(srcIP, dst/24)
+	TimestampNS        uint64 // Capture-point monotonic timestamp (ns)
+	Proto              uint8  // 6=TCP, 17=UDP
+	Window             WindowID
+	Priority           uint8 // 0=streaming, 1=realtime
+	Flags              uint8 // bit0=holdout_probe, bit1=short_flow_final, bit2=has_raw_bytes
+	RawPktCount        uint16
+	SeqLen             uint16
+	PayloadPkts        uint32
+	BytesForwarded     uint64
+	RawBytes           [MaxRawPackets][RawPacketBytes]byte
+	SeqFeats           [MaxSeqSteps][SeqStepDims]float32
+	TabFeats           [MaxTabularDims]float32
+}
+
+// Encode serializes FlowRequest into an exact 4096-byte little-endian frame matching C++20 ABI.
+func (r *FlowRequest) Encode(dst []byte) ([]byte, error) {
+	if len(dst) < RequestWireSize {
+		dst = make([]byte, RequestWireSize)
+	} else {
+		clear(dst[:RequestWireSize])
+	}
+	pos := 0
+	binary.LittleEndian.PutUint32(dst[pos:], WireMagic)
+	pos += 4
+	binary.LittleEndian.PutUint16(dst[pos:], WireVersion)
+	pos += 2
+	binary.LittleEndian.PutUint16(dst[pos:], uint16(RequestWireSize))
+	pos += 2
+	binary.LittleEndian.PutUint64(dst[pos:], r.StreamID)
+	pos += 8
+	binary.LittleEndian.PutUint64(dst[pos:], r.EndpointHash)
+	pos += 8
+	binary.LittleEndian.PutUint64(dst[pos:], r.SubnetHash)
+	pos += 8
+	binary.LittleEndian.PutUint64(dst[pos:], r.TimestampNS)
+	pos += 8
+	dst[pos] = r.Proto
+	dst[pos+1] = uint8(r.Window)
+	dst[pos+2] = r.Priority
+	dst[pos+3] = r.Flags
+	pos += 4
+	binary.LittleEndian.PutUint16(dst[pos:], r.RawPktCount)
+	pos += 2
+	binary.LittleEndian.PutUint16(dst[pos:], r.SeqLen)
+	pos += 2
+	binary.LittleEndian.PutUint32(dst[pos:], r.PayloadPkts)
+	pos += 4
+	binary.LittleEndian.PutUint64(dst[pos:], r.BytesForwarded)
+	pos += 8
+	// RawBytes: 6 * 256 = 1536 bytes
+	for i := 0; i < MaxRawPackets; i++ {
+		copy(dst[pos:pos+RawPacketBytes], r.RawBytes[i][:])
+		pos += RawPacketBytes
+	}
+	// SeqFeats: 64 * 8 * 4 = 2048 bytes
+	for i := 0; i < MaxSeqSteps; i++ {
+		for j := 0; j < SeqStepDims; j++ {
+			binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(r.SeqFeats[i][j]))
+			pos += 4
+		}
+	}
+	// TabFeats: 64 * 4 = 256 bytes
+	for i := 0; i < MaxTabularDims; i++ {
+		binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(r.TabFeats[i]))
+		pos += 4
+	}
+	// Header(60) + Raw(1536) + Seq(2048) + Tab(256) = 3900 <= 4096 bytes.
+	return dst[:RequestWireSize], nil
+}
+
+// Prediction is the decoded pure-recognition result returned by opengfw-ml (or local M1 fallback).
+type Prediction struct {
+	StreamID           uint64         `json:"stream_id"`
+	Status             Status         `json:"status"`
+	Family             ProtocolFamily `json:"family_id"`
+	FamilyName         string         `json:"family"`
+	Prob               float32        `json:"prob"`
+	Top2Family         ProtocolFamily `json:"top2_family_id,omitempty"`
+	Top2Prob           float32        `json:"top2_prob,omitempty"`
+	Margin             float32        `json:"margin"`
+	AbstainReason      string         `json:"abstain_reason,omitempty"`
+	OSRDistance        float32        `json:"osr_distance"`
+	Window             WindowID       `json:"window_id"`
+	PayloadPkts        uint32         `json:"payload_pkts"`
+	BytesBeforeVerdict uint64         `json:"bytes_before_verdict"`
+	ActiveTier         Tier           `json:"active_tier"`
+	HoldoutProbe       bool           `json:"holdout_probe,omitempty"`
+	ModalityWeights    [4]float32     `json:"modality_weights"` // [byte, seq, tab, graph]
+	TopFeatures        string         `json:"top_features,omitempty"`
+	ModelVersion       string         `json:"model_version,omitempty"`
+	InferenceUS        uint32         `json:"inference_us"`
+}
+
+// DecodeResponse decodes a 256-byte C-ABI response frame from opengfw-ml.
+func DecodeResponse(src []byte, proto uint8) (Prediction, error) {
+	if len(src) < ResponseWireSize {
+		return Prediction{}, fmt.Errorf("ml response too short: %d < %d", len(src), ResponseWireSize)
+	}
+	if magic := binary.LittleEndian.Uint32(src[0:4]); magic != WireMagic {
+		return Prediction{}, fmt.Errorf("ml response bad magic: 0x%x", magic)
+	}
+	var p Prediction
+	p.StreamID = binary.LittleEndian.Uint64(src[8:16])
+	p.Prob = math.Float32frombits(binary.LittleEndian.Uint32(src[16:20]))
+	p.Top2Prob = math.Float32frombits(binary.LittleEndian.Uint32(src[20:24]))
+	p.Margin = p.Prob - p.Top2Prob
+	p.OSRDistance = math.Float32frombits(binary.LittleEndian.Uint32(src[24:28]))
+	p.Family = ProtocolFamily(binary.LittleEndian.Uint16(src[28:30]))
+	p.FamilyName = p.Family.String()
+	p.Top2Family = ProtocolFamily(binary.LittleEndian.Uint16(src[30:32]))
+	switch src[32] {
+	case 1:
+		p.Status = StatusClassified
+	case 2:
+		p.Status = StatusNovel
+	default:
+		p.Status = StatusAbstain
+	}
+	p.Window = WindowID(src[33])
+	switch src[34] {
+	case 1:
+		p.ActiveTier = TierM1
+	case 2:
+		p.ActiveTier = TierM2
+	case 3:
+		p.ActiveTier = TierM3
+	case 4:
+		p.ActiveTier = TierM4
+	default:
+		p.ActiveTier = TierM1
+	}
+	if (src[35] & 1) != 0 {
+		p.HoldoutProbe = true
+	}
+	p.InferenceUS = binary.LittleEndian.Uint32(src[36:40])
+	for i := 0; i < 4; i++ {
+		p.ModalityWeights[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[40+i*4 : 44+i*4]))
+	}
+	// Top-3 feature indices + contributions at bytes [56..74]
+	var parts []string
+	for i := 0; i < 3; i++ {
+		fIdx := int(binary.LittleEndian.Uint16(src[56+i*6 : 58+i*6]))
+		fVal := math.Float32frombits(binary.LittleEndian.Uint32(src[58+i*6 : 62+i*6]))
+		if fVal == 0 || math.IsNaN(float64(fVal)) {
+			continue
+		}
+		fName := fmt.Sprintf("f%d", fIdx)
+		if proto == 6 && fIdx >= 0 && fIdx < TCPTabularDims {
+			fName = TCPFeatureNames[fIdx]
+		} else if proto == 17 && fIdx >= 0 && fIdx < UDPTabularDims {
+			fName = UDPFeatureNames[fIdx]
+		}
+		parts = append(parts, fmt.Sprintf("%s:%+.2f", fName, fVal))
+	}
+	p.TopFeatures = strings.Join(parts, ",")
+	p.AbstainReason = cString(src[80:112])
+	p.ModelVersion = cString(src[112:144])
+	return p, nil
+}
+
+// EncodeResponse serializes Prediction into the 256-byte C-ABI wire frame (used in mock/in-proc servers & tests).
+func (p *Prediction) EncodeResponse(dst []byte) []byte {
+	if len(dst) < ResponseWireSize {
+		dst = make([]byte, ResponseWireSize)
+	} else {
+		clear(dst[:ResponseWireSize])
+	}
+	binary.LittleEndian.PutUint32(dst[0:4], WireMagic)
+	binary.LittleEndian.PutUint16(dst[4:6], WireVersion)
+	binary.LittleEndian.PutUint16(dst[6:8], ResponseWireSize)
+	binary.LittleEndian.PutUint64(dst[8:16], p.StreamID)
+	binary.LittleEndian.PutUint32(dst[16:20], math.Float32bits(p.Prob))
+	binary.LittleEndian.PutUint32(dst[20:24], math.Float32bits(p.Top2Prob))
+	binary.LittleEndian.PutUint32(dst[24:28], math.Float32bits(p.OSRDistance))
+	binary.LittleEndian.PutUint16(dst[28:30], uint16(p.Family))
+	binary.LittleEndian.PutUint16(dst[30:32], uint16(p.Top2Family))
+	switch p.Status {
+	case StatusClassified:
+		dst[32] = 1
+	case StatusNovel:
+		dst[32] = 2
+	default:
+		dst[32] = 0
+	}
+	dst[33] = uint8(p.Window)
+	switch p.ActiveTier {
+	case TierM1:
+		dst[34] = 1
+	case TierM2:
+		dst[34] = 2
+	case TierM3:
+		dst[34] = 3
+	case TierM4:
+		dst[34] = 4
+	}
+	if p.HoldoutProbe {
+		dst[35] |= 1
+	}
+	binary.LittleEndian.PutUint32(dst[36:40], p.InferenceUS)
+	for i := 0; i < 4; i++ {
+		binary.LittleEndian.PutUint32(dst[40+i*4:44+i*4], math.Float32bits(p.ModalityWeights[i]))
+	}
+	copy(dst[80:111], p.AbstainReason)
+	copy(dst[112:143], p.ModelVersion)
+	return dst[:ResponseWireSize]
+}
+
+// ToProps converts a pure ML recognition Prediction into PropertyBag["ml"].
+// Notice: zero enforcement/action fields are emitted; Layer 2 & Layer 3 own all dispositions.
+func (p Prediction) ToProps(shadow bool) protocol.Props {
+	return protocol.Props{
+		"status":               string(p.Status),
+		"family":               p.FamilyName,
+		"family_id":            int(p.Family),
+		"is_proxy_family":      p.Status == StatusClassified && p.Family.IsProxyFamily(),
+		"is_vpn_family":        p.Status == StatusClassified && p.Family.IsEnterpriseVPNFamily(),
+		"is_benign_family":     p.Status == StatusClassified && p.Family.IsBenignFamily(),
+		"abstain":              p.Status == StatusAbstain,
+		"novel":                p.Status == StatusNovel,
+		"prob":                 float64(p.Prob),
+		"top2_family":          p.Top2Family.String(),
+		"top2_prob":            float64(p.Top2Prob),
+		"margin":               float64(p.Margin),
+		"abstain_reason":       p.AbstainReason,
+		"osr_distance":         float64(p.OSRDistance),
+		"window":               p.Window.String(),
+		"payload_pkts":         int(p.PayloadPkts),
+		"bytes_before_verdict": int64(p.BytesBeforeVerdict),
+		"active_tier":          string(p.ActiveTier),
+		"holdout_probe":        p.HoldoutProbe,
+		"shadow":               shadow,
+		"top_features":         p.TopFeatures,
+		"model_version":        p.ModelVersion,
+		"inference_us":         int(p.InferenceUS),
+	}
+}
+
+// TelemetrySnapshot exposes operational & hardware benchmark metrics required for IPQ9570 gating
+// (window drop rate, realtime timeouts, holdout probe RAM/recall tracking, bytes-before-verdict quantiles).
+type TelemetrySnapshot struct {
+	Mode                   Mode    `json:"mode"`
+	Shadow                 bool    `json:"shadow"`
+	ActiveTier             Tier    `json:"active_tier"`
+	SidecarConnected       bool    `json:"sidecar_connected"`
+	ModelVersion           string  `json:"model_version,omitempty"`
+	SchemaHash             string  `json:"schema_hash"`
+	WindowsSubmitted       uint64  `json:"windows_submitted"`
+	WindowsCompleted       uint64  `json:"windows_completed"`
+	WindowsDropped         uint64  `json:"windows_dropped"`
+	WindowDropRate         float64 `json:"window_drop_rate"`
+	RealtimeTimeouts       uint64  `json:"realtime_timeouts"`
+	ClassifiedCount        uint64  `json:"classified_count"`
+	AbstainCount           uint64  `json:"abstain_count"`
+	NovelCount             uint64  `json:"novel_count"`
+	EarlyReleasedFlows     uint64  `json:"early_released_flows"`
+	HoldoutProbedFlows     uint64  `json:"holdout_probed_flows"`
+	HoldoutLateFlips       uint64  `json:"holdout_late_flips"`
+	BytesBeforeVerdictP50  uint64  `json:"bytes_before_verdict_p50"`
+	BytesBeforeVerdictP95  uint64  `json:"bytes_before_verdict_p95"`
+	BytesBeforeVerdictP99  uint64  `json:"bytes_before_verdict_p99"`
+	InferenceLatencyP50US  uint32  `json:"inference_latency_p50_us"`
+	InferenceLatencyP99US  uint32  `json:"inference_latency_p99_us"`
+	LocalBenignPrototypes  int     `json:"local_benign_prototypes"`
+}
+
+func cString(b []byte) string {
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
+	}
+	return string(b)
+}

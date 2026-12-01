@@ -1260,3 +1260,141 @@ msgstr "Layer 1 は Layer 0 アクセスリストの直後に実行され、21 �
 
 msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in \"other\"."
 msgstr "デフォルトでは、「検閲回避 (circumvention)」は主流の検閲回避・プロキシプロトコル（VLESS/XUDP、REALITY、Hysteria 2、TUIC/Juicity/MASQUE、AnyTLS、XHTTP、Mieru、Trojan、simple-obfs、Tor、MTProto、DNS トンネル、FET、UDP-FET、WireGuard/AmneziaWG/WARP）のみに一致し、GeoIP 除外 = cn により中国国内 IP を自動許可します。企業向け/メッシュ VPN（IPsec/ESP/GRE、OpenVPN、SoftEther、SSTP、AnyConnect、Tailscale、ZeroTier、SOCKS、HTTP CONNECT、SSH）はデフォルトで「その他 (other)」に分類されます。"
+
+msgid "Abstain Min Margin (Top1 - Top2)"
+msgstr "棄権最小マージン (Top1 - Top2)"
+
+msgid "Abstain Min Probability"
+msgstr "棄権最小確率"
+
+msgid "Bytes Before Verdict P95"
+msgstr "判定前転送バイト数 P95"
+
+msgid "Classified / Abstain"
+msgstr "識別済み / 根拠不足棄権"
+
+msgid "Decoupled Stage-2.5 ML recognition (IPQ9570+ / 2 GB RAM). Outputs protocol families, abstain, and audit-only novelty; Layer 2 / Layer 3 policies decide allow, route, or block."
+msgstr "分離型 Stage-2.5 機械学習認識 (IPQ9570+ / 2GB RAM)。プロトコル族・根拠不足棄権・未知フロー監査信号のみを出力し、許可・経路変更・遮断は Layer 2/3 ポリシーが決定します。"
+
+msgid "Early-Release Dormant Stub"
+msgstr "早期解放休眠スタブ"
+
+msgid "Fraction of early-released flows kept in full observation during Shadow mode to measure late-activation recall (default 0.05)."
+msgstr "シャドウモード中に早期解放対象フローを一定割合で継続観測し、メモリ削減量と遅延特徴の再現率損失を実測します (既定 0.05)。"
+
+msgid "Holdout / Late Flips"
+msgstr "留保プローブ / 遅延反転"
+
+msgid "Hybrid (Experimental)"
+msgstr "ハイブリッド (実験的)"
+
+msgid "Hybrid (Experimental: Validate IPQ9570 Benchmark First)"
+msgstr "ハイブリッド (実験的: IPQ9570 実機検証後に有効化)"
+
+msgid "Independent switch: observe ML detections without blocking or rerouting in both Streaming and Hybrid modes."
+msgstr "独立スイッチ: ストリーミング・ハイブリッドの両モードで遮断や経路変更を行わず監査観測のみ実行します。"
+
+msgid "Inference P50 / P99"
+msgstr "推論レイテンシ P50 / P99"
+
+msgid "Local Benign Prototypes"
+msgstr "ローカル良性プロトタイプ数"
+
+msgid "M1 Built-in Fallback"
+msgstr "M1 内蔵フォールバック"
+
+msgid "M1: LightGBM + 5-min Endpoint Stats"
+msgstr "M1: LightGBM + 5分間エンドポイント統計"
+
+msgid "M2: + Length / IAT / RTT Sequence Model"
+msgstr "M2: + パケット長 / IAT / RTT 系列モデル"
+
+msgid "M3: + 6x256B Raw-Byte NetMamba"
+msgstr "M3: + 6x256B 生バイト NetMamba"
+
+msgid "M4: + Endpoint Flow-GAT Graph"
+msgstr "M4: + エンドポイント Flow-GAT グラフ"
+
+msgid "Mark Benign"
+msgstr "良性として登録"
+
+msgid "ML Detection Mode"
+msgstr "ML 検出モード"
+
+msgid "ML detection mode updated."
+msgstr "ML 検出モードを更新しました。"
+
+msgid "ML Encrypted Traffic Recognition"
+msgstr "ML 暗号化トラフィック認識"
+
+msgid "ML Encrypted Traffic Recognition Settings"
+msgstr "ML 暗号化トラフィック認識設定"
+
+msgid "ML Enterprise VPN"
+msgstr "ML 企業 VPN"
+
+msgid "ML Novel (Audit-Only)"
+msgstr "ML 未知フロー (監査のみ)"
+
+msgid "ML Off"
+msgstr "ML 無効"
+
+msgid "ML Proxy"
+msgstr "ML プロキシ"
+
+msgid "ML Shadow"
+msgstr "ML シャドウ観測"
+
+msgid "Model Ablation Tier"
+msgstr "モデル段階ティア"
+
+msgid "Novel (Audit-Only)"
+msgstr "未知フロー (監査のみ)"
+
+msgid "Novel Audit"
+msgstr "未知監査"
+
+msgid "Open-Set Novelty Threshold"
+msgstr "オープンセット未知距離しきい値"
+
+msgid "Orthogonal Shadow Mode (Audit-Only)"
+msgstr "独立シャドウモード (監査のみ)"
+
+msgid "Policy Enforcing"
+msgstr "ポリシー適用中"
+
+msgid "Realtime (Bounded Timeout Fail-Open)"
+msgstr "リアルタイム (有界タイムアウト・フェイルオープン)"
+
+msgid "Registered %s -> %s as Local Benign ML Prototype."
+msgstr "%s -> %s をローカル良性 ML プロトタイプとして登録しました。"
+
+msgid "Release active buffers after two consecutive low-score windows while keeping a 32-byte burst wake-up stub."
+msgstr "2回連続の低スコアウィンドウ後にバッファを解放し、バースト復帰用の32バイト休眠スタブのみ保持します。"
+
+msgid "Shadow Audit"
+msgstr "シャドウ監査"
+
+msgid "Shadow Holdout Probe Rate"
+msgstr "シャドウ留保プローブ率"
+
+msgid "Shadow: OFF"
+msgstr "シャドウ: OFF"
+
+msgid "Shadow: ON"
+msgstr "シャドウ: ON"
+
+msgid "Sidecar Connected"
+msgstr "推論サイドカー接続済み"
+
+msgid "Streaming"
+msgstr "ストリーミング"
+
+msgid "Streaming (Recommended: Zero Forwarding Latency)"
+msgstr "ストリーミング (推奨: 転送遅延ゼロ)"
+
+msgid "Tier"
+msgstr "ティア"
+
+msgid "Window Drop Rate"
+msgstr "ウィンドウ破棄率"

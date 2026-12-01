@@ -11,6 +11,7 @@ import (
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
@@ -37,6 +38,7 @@ type workerOptions struct {
 	audit      pkgaudit.Recorder
 	notifier   EventSink
 	onBlockIP  func(net.IP, time.Duration)
+	trackFlow  func(protocol.FlowMeta, *pkganalyzer.SharedFlowState)
 	logger     *slog.Logger
 	nextStream func() int64
 }
@@ -57,6 +59,7 @@ type worker struct {
 	audit      pkgaudit.Recorder
 	notifier   EventSink
 	onBlockIP  func(net.IP, time.Duration)
+	trackFlow  func(protocol.FlowMeta, *pkganalyzer.SharedFlowState)
 
 	tcpFactory   *tcpStreamFactory
 	tcpAssembler *reassembly.Assembler
@@ -91,6 +94,7 @@ func newWorker(opts workerOptions) *worker {
 		audit:     opts.audit,
 		notifier:  opts.notifier,
 		onBlockIP: opts.onBlockIP,
+		trackFlow: opts.trackFlow,
 		serBuf:    gopacket.NewSerializeBuffer(),
 	}
 	w.policy.Store(&policyHolder{engine: opts.policy})

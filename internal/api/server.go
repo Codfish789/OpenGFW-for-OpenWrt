@@ -21,10 +21,12 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/ml"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/sysinfo"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
+	pkgml "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/ml"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	pkgrouting "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/routing"
@@ -39,9 +41,11 @@ type Controller struct {
 	Audit         pkgaudit.Recorder
 	Intel         pkgintel.Hub
 	Router        pkgrouting.PolicyRouter
-	Notifier      *notify.Dispatcher
-	ReloadFunc    func() error
-	GeoUpdateFunc func(context.Context) intel.GeoUpdateResult
+	Notifier         *notify.Dispatcher
+	ML               *ml.Bridge
+	ReloadFunc       func() error
+	OnMLConfigChange func()
+	GeoUpdateFunc    func(context.Context) intel.GeoUpdateResult
 	OnModeChange  func(protocol.Mode)
 	OnBlockIP     func(net.IP, time.Duration)
 	OnUnblockIP   func(net.IP) bool
@@ -111,6 +115,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/v1/geo/update", s.handleGeoUpdate)
 	mux.HandleFunc("/api/v1/geo/lookup", s.handleGeoLookup)
 	mux.HandleFunc("/api/v1/classifier", s.handleClassifier)
+	mux.HandleFunc("/api/v1/ml/status", s.handleMLStatus)
+	mux.HandleFunc("/api/v1/ml/config", s.handleMLConfig)
+	mux.HandleFunc("/api/v1/ml/prototype/add", s.handleMLPrototypeAdd)
 
 	return s.authMiddleware(mux)
 }
@@ -225,7 +232,7 @@ func (s *Server) buildStatusPayload() map[string]any {
 		}
 	}
 	heapAlloc, sysBytes := readMemMetrics()
-	return map[string]any{
+	out := map[string]any{
 		"running":                  true,
 		"pid":                      os.Getpid(),
 		"version":                  s.ctrl.Version,
@@ -245,6 +252,10 @@ func (s *Server) buildStatusPayload() map[string]any {
 		"sys_bytes":                sysBytes,
 		"goroutines":               runtime.NumGoroutine(),
 	}
+	if s.ctrl.ML != nil {
+		out["ml"] = s.ctrl.ML.Telemetry()
+	}
+	return out
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
@@ -949,6 +960,129 @@ func isValidRouteKey(k string) bool {
 		return net.ParseIP(strings.TrimSpace(a)) != nil && net.ParseIP(strings.TrimSpace(b)) != nil
 	}
 	return false
+}
+
+func (s *Server) handleMLStatus(w http.ResponseWriter, _ *http.Request) {
+	if s.ctrl.ML == nil {
+		writeJSON(w, http.StatusOK, pkgml.TelemetrySnapshot{
+			Mode:       pkgml.ModeOff,
+			Shadow:     true,
+			ActiveTier: pkgml.TierM1,
+			SchemaHash: "0x" + strconv.FormatUint(pkgml.ComputeSchemaHash(), 16),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.ctrl.ML.Telemetry())
+}
+
+func (s *Server) handleMLConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	if s.ctrl.ML == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "ml bridge not initialized"})
+		return
+	}
+	var req struct {
+		Mode         *string  `json:"mode"`
+		Shadow       *bool    `json:"shadow"`
+		ActiveTier   *string  `json:"active_tier"`
+		MinProb      *float64 `json:"min_prob"`
+		MinMargin    *float64 `json:"min_margin"`
+		OSRThreshold *float64 `json:"osr_threshold"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	cfg := s.ctrl.ML.Config()
+	if req.Mode != nil {
+		m := pkgml.Mode(strings.ToLower(strings.TrimSpace(*req.Mode)))
+		if !m.Valid() {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ml mode (expected off|streaming|realtime|hybrid)"})
+			return
+		}
+		cfg.Mode = m
+	}
+	if req.Shadow != nil {
+		cfg.Shadow = *req.Shadow
+	}
+	if req.ActiveTier != nil {
+		t := pkgml.Tier(strings.ToLower(strings.TrimSpace(*req.ActiveTier)))
+		if !t.Valid() {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ml active_tier (expected m1|m2|m3|m4)"})
+			return
+		}
+		cfg.ActiveTier = t
+	}
+	if req.MinProb != nil && *req.MinProb >= 0.5 && *req.MinProb <= 0.999 {
+		cfg.MinProb = *req.MinProb
+	}
+	if req.MinMargin != nil && *req.MinMargin >= 0.01 && *req.MinMargin <= 0.9 {
+		cfg.MinMargin = *req.MinMargin
+	}
+	if req.OSRThreshold != nil && *req.OSRThreshold >= 0.5 && *req.OSRThreshold <= 20.0 {
+		cfg.OSRThreshold = *req.OSRThreshold
+	}
+	s.ctrl.ML.UpdateConfig(cfg)
+	if s.ctrl.OnMLConfigChange != nil {
+		s.ctrl.OnMLConfigChange()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"telemetry": s.ctrl.ML.Telemetry(),
+	})
+}
+
+func (s *Server) handleMLPrototypeAdd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	if s.ctrl.ML == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "ml bridge not initialized"})
+		return
+	}
+	var req struct {
+		SrcIP        string `json:"src_ip"`
+		DstIP        string `json:"dst_ip"`
+		EndpointHash string `json:"endpoint_hash"`
+		Note         string `json:"note"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	var h uint64
+	if strings.TrimSpace(req.EndpointHash) != "" {
+		v, err := strconv.ParseUint(strings.TrimSpace(req.EndpointHash), 0, 64)
+		if err != nil || v == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid endpoint_hash"})
+			return
+		}
+		h = v
+	} else {
+		src := net.ParseIP(strings.TrimSpace(req.SrcIP))
+		dst := net.ParseIP(strings.TrimSpace(req.DstIP))
+		if src == nil || dst == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid src_ip and dst_ip required"})
+			return
+		}
+		h = ml.HashEndpoint(src, dst)
+	}
+	note := strings.TrimSpace(req.Note)
+	if note == "" {
+		note = "luci-local-benign"
+	}
+	s.ctrl.ML.AddLocalBenignPrototype(h, note)
+	tel := s.ctrl.ML.Telemetry()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"endpoint_hash":    "0x" + strconv.FormatUint(h, 16),
+		"note":             note,
+		"total_prototypes": tel.LocalBenignPrototypes,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

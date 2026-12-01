@@ -15,14 +15,19 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/dataplane"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/ml"
+	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
+	pkgml "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/ml"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	pkgrouting "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/routing"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 )
+
+const maxTrackedMLFlows = 16384
 
 // EventSink receives high-priority audit events asynchronously (e.g., Webhook/Syslog alerts).
 type EventSink interface {
@@ -39,15 +44,28 @@ type Options struct {
 	Router     pkgrouting.PolicyRouter
 	Audit      pkgaudit.Recorder
 	Notifier   EventSink
+	MLBridge   *ml.Bridge
 	Logger     *slog.Logger
 }
 
 // Engine coordinates sharded flow-pinned DPI workers and the PacketIO callback.
 type Engine struct {
-	io      dataplane.PacketIO
-	audit   pkgaudit.Recorder
-	logger  *slog.Logger
-	workers []*worker
+	io         dataplane.PacketIO
+	intel      pkgintel.Hub
+	router     pkgrouting.PolicyRouter
+	audit      pkgaudit.Recorder
+	notifier   EventSink
+	mlBridge   *ml.Bridge
+	onBlockIP  func(net.IP, time.Duration)
+	logger     *slog.Logger
+	workers    []*worker
+	policy     atomic.Pointer[policyHolder]
+	classifier atomic.Pointer[classifier.Engine]
+
+	flowMu    sync.RWMutex
+	flowMeta  map[uint64]protocol.FlowMeta
+	flowOrder [maxTrackedMLFlows]uint64
+	flowPos   int
 
 	streamSeq atomic.Int64
 }
@@ -73,19 +91,37 @@ func New(opts Options) (*Engine, error) {
 		}
 	}
 
-	e := &Engine{
-		io:      opts.IO,
-		audit:   opts.Audit,
-		logger:  logger,
-		workers: make([]*worker, numWorkers),
-	}
-
 	type kernelBlocker interface {
 		BlockIPNow(net.IP, time.Duration)
 	}
 	var onBlockIP func(net.IP, time.Duration)
 	if kb, ok := opts.IO.(kernelBlocker); ok {
 		onBlockIP = kb.BlockIPNow
+	}
+
+	e := &Engine{
+		io:        opts.IO,
+		intel:     opts.Intel,
+		router:    opts.Router,
+		audit:     opts.Audit,
+		notifier:  opts.Notifier,
+		mlBridge:  opts.MLBridge,
+		onBlockIP: onBlockIP,
+		logger:    logger,
+		workers:   make([]*worker, numWorkers),
+		flowMeta:  make(map[uint64]protocol.FlowMeta, 512),
+	}
+	e.policy.Store(&policyHolder{engine: opts.Policy})
+	if opts.Classifier != nil {
+		e.classifier.Store(opts.Classifier)
+	} else {
+		e.classifier.Store(classifier.DefaultEngine())
+	}
+
+	var trackFn func(protocol.FlowMeta, *pkganalyzer.SharedFlowState)
+	if e.mlBridge != nil {
+		trackFn = e.trackFlowMeta
+		e.mlBridge.SetAsyncHandler(e.handleAsyncMLPrediction)
 	}
 
 	for i := 0; i < numWorkers; i++ {
@@ -99,6 +135,7 @@ func New(opts Options) (*Engine, error) {
 			audit:      opts.Audit,
 			notifier:   opts.Notifier,
 			onBlockIP:  onBlockIP,
+			trackFlow:  trackFn,
 			logger:     logger,
 			nextStream: func() int64 { return e.streamSeq.Add(1) },
 		})
@@ -108,6 +145,7 @@ func New(opts Options) (*Engine, error) {
 
 // UpdatePolicy hot-swaps the active policy ruleset across all workers lock-free.
 func (e *Engine) UpdatePolicy(p pkgpolicy.Engine) {
+	e.policy.Store(&policyHolder{engine: p})
 	for _, w := range e.workers {
 		w.setPolicy(p)
 	}
@@ -118,8 +156,198 @@ func (e *Engine) UpdateClassifier(c *classifier.Engine) {
 	if c == nil {
 		c = classifier.DefaultEngine()
 	}
+	e.classifier.Store(c)
 	for _, w := range e.workers {
 		w.setClassifier(c)
+	}
+}
+
+func (e *Engine) trackFlowMeta(meta protocol.FlowMeta, _ *pkganalyzer.SharedFlowState) {
+	if meta.StreamID <= 0 {
+		return
+	}
+	id := uint64(meta.StreamID)
+	e.flowMu.Lock()
+	if old := e.flowOrder[e.flowPos]; old != 0 && old != id {
+		delete(e.flowMeta, old)
+	}
+	e.flowOrder[e.flowPos] = id
+	e.flowPos = (e.flowPos + 1) % maxTrackedMLFlows
+	e.flowMeta[id] = meta
+	e.flowMu.Unlock()
+}
+
+func (e *Engine) lookupFlowMeta(streamID uint64) (protocol.FlowMeta, bool) {
+	e.flowMu.RLock()
+	meta, ok := e.flowMeta[streamID]
+	e.flowMu.RUnlock()
+	return meta, ok
+}
+
+// handleAsyncMLPrediction processes asynchronous streaming predictions returned by the
+// decoupled opengfw-ml sidecar without ever blocking packet forwarding.
+// Strictly preserves the separation of Recognition vs Business Disposition:
+//   - StatusAbstain: never triggers alerts or policy actions.
+//   - StatusNovel: strictly Audit-Only (never auto-blocked!).
+//   - ml.shadow == true: strictly Audit-Only observation regardless of ml.mode.
+//   - Enforced policy rules decide allow (e.g. enterprise VPN) vs route vs block.
+func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
+	if e.mlBridge == nil || pred.Status == pkgml.StatusAbstain {
+		return
+	}
+	meta, ok := e.lookupFlowMeta(pred.StreamID)
+	if !ok {
+		return
+	}
+	cfg := e.mlBridge.Config()
+	pol := e.policy.Load().engine
+	polMode := protocol.ModeSmart
+	if pol != nil {
+		polMode = pol.Mode()
+	}
+
+	var geoCountry string
+	var geoTags []string
+	if e.intel != nil && meta.DstIP != nil {
+		gi := e.intel.LookupGeoIP(meta.DstIP)
+		geoCountry = gi.Country
+		geoTags = gi.Categories
+	}
+
+	detail := fmt.Sprintf("ml_status=%s family=%s prob=%.3f margin=%.3f win=%s tier=%s osr=%.2f shadow=%v",
+		pred.Status, pred.Family, pred.Prob, pred.Margin, pred.Window, pred.ActiveTier, pred.OSRDistance, cfg.Shadow)
+	if pred.TopFeatures != "" {
+		detail += " top=" + pred.TopFeatures
+	}
+
+	// Open-set novelty is ALWAYS Audit-Only first so unknown benign apps are never auto-blocked.
+	if pred.Status == pkgml.StatusNovel {
+		if e.audit != nil {
+			e.audit.Record(pkgaudit.Event{
+				Timestamp:        time.Now(),
+				Transport:        meta.Proto.String(),
+				SrcIP:            meta.SrcIP.String(),
+				SrcPort:          meta.SrcPort,
+				DstIP:            meta.DstIP.String(),
+				DstPort:          meta.DstPort,
+				DetectedProtocol: "ml_novel",
+				Category:         string(protocol.CategoryOther),
+				GeoCountry:       geoCountry,
+				GeoTags:          geoTags,
+				RuleName:         "ml-open-set-audit",
+				Action:           "audit",
+				Enforced:         false,
+				Detail:           detail,
+				Mode:             polMode,
+			})
+		}
+		return
+	}
+
+	// Orthogonal Shadow switch: observe non-benign detections without any enforcement!
+	if cfg.Shadow {
+		if pred.Status == pkgml.StatusClassified && !pred.Family.IsBenignFamily() && e.audit != nil {
+			e.audit.Record(pkgaudit.Event{
+				Timestamp:        time.Now(),
+				Transport:        meta.Proto.String(),
+				SrcIP:            meta.SrcIP.String(),
+				SrcPort:          meta.SrcPort,
+				DstIP:            meta.DstIP.String(),
+				DstPort:          meta.DstPort,
+				DetectedProtocol: "ml_" + pred.Family.String(),
+				GeoCountry:       geoCountry,
+				GeoTags:          geoTags,
+				RuleName:         "ml-shadow-observe",
+				Action:           "shadow",
+				Enforced:         false,
+				Detail:           detail,
+				Mode:             polMode,
+			})
+		}
+		return
+	}
+
+	if pol == nil {
+		return
+	}
+	bag := protocol.PropertyBag{
+		"ml": pred.ToProps(false),
+	}
+	if cls := e.classifier.Load().Evaluate(meta, bag, e.intel); cls.Detected {
+		bag["classify"] = cls.ToProps()
+	}
+	dec := pol.Evaluate(meta, bag)
+	enforced := polMode != protocol.ModeAudit
+
+	for _, lm := range dec.LogMatches {
+		if e.audit != nil {
+			e.audit.Record(pkgaudit.Event{
+				Timestamp:        time.Now(),
+				Transport:        meta.Proto.String(),
+				SrcIP:            meta.SrcIP.String(),
+				SrcPort:          meta.SrcPort,
+				DstIP:            meta.DstIP.String(),
+				DstPort:          meta.DstPort,
+				DetectedProtocol: lm.DetectedProtocol,
+				Category:         lm.Category,
+				GeoCountry:       geoCountry,
+				GeoTags:          geoTags,
+				RuleName:         lm.RuleName,
+				Action:           "audit",
+				Enforced:         false,
+				Detail:           appendDetailTag(lm.Detail, detail),
+				Mode:             polMode,
+			})
+		}
+	}
+
+	if dec.Action == protocol.ActionMaybe || dec.Action == protocol.ActionModify {
+		return
+	}
+	fullDetail := appendDetailTag(dec.Detail, detail)
+	if dec.Log || dec.Action != protocol.ActionAllow {
+		ev := pkgaudit.Event{
+			Timestamp:        time.Now(),
+			Transport:        meta.Proto.String(),
+			SrcIP:            meta.SrcIP.String(),
+			SrcPort:          meta.SrcPort,
+			DstIP:            meta.DstIP.String(),
+			DstPort:          meta.DstPort,
+			DetectedProtocol: dec.DetectedProtocol,
+			Category:         dec.Category,
+			GeoCountry:       geoCountry,
+			GeoTags:          geoTags,
+			RuleName:         dec.RuleName,
+			Action:           dec.Action.String(),
+			Enforced:         enforced,
+			RouteTarget:      dec.RouteTarget,
+			Detail:           fullDetail,
+			Mode:             polMode,
+		}
+		if e.audit != nil {
+			e.audit.Record(ev)
+			e.audit.IncDisposition(dec.Action, dec.DetectedProtocol, dec.RouteTarget, enforced)
+			e.audit.IncCategory(dec.Category)
+		}
+		if e.notifier != nil {
+			e.notifier.Emit(ev)
+		}
+	}
+	if !enforced {
+		return
+	}
+	switch dec.Action {
+	case protocol.ActionBlock, protocol.ActionDrop:
+		if e.intel != nil && meta.DstIP != nil {
+			_ = e.intel.BlockIP(meta.DstIP, "ml:"+dec.RuleName, 10*time.Minute)
+		}
+		if e.onBlockIP != nil && meta.DstIP != nil {
+			e.onBlockIP(meta.DstIP, 10*time.Minute)
+		}
+	case protocol.ActionRoute:
+		if e.router != nil && dec.RouteTarget != "" {
+			_, _, _ = e.router.RouteFlow(dec.RouteTarget, meta, "ml:"+dec.RuleName)
+		}
 	}
 }
 

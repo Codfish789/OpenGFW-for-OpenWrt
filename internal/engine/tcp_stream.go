@@ -79,7 +79,7 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reass
 		}
 	}
 
-	return &tcpStream{
+	st := &tcpStream{
 		worker:   f.worker,
 		policy:   pol,
 		meta:     meta,
@@ -89,6 +89,10 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reass
 		virgin:   true,
 		finalDec: protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
 	}
+	if f.worker.trackFlow != nil {
+		f.worker.trackFlow(meta, shared)
+	}
+	return st
 }
 
 type tcpAnalyzerEntry struct {
@@ -111,7 +115,29 @@ type tcpStream struct {
 	finalDec   protocol.VerdictDecision
 }
 
-func (s *tcpStream) Accept(_ *layers.TCP, _ gopacket.CaptureInfo, _ reassembly.TCPFlowDirection, _ reassembly.Sequence, _ *bool, ac reassembly.AssemblerContext) bool {
+func (s *tcpStream) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir reassembly.TCPFlowDirection, _ reassembly.Sequence, _ *bool, ac reassembly.AssemblerContext) bool {
+	// Record capture-point monotonic timestamps for TCP 3-way handshake RTT (T_RTT)
+	// so ML cross-layer RTT delta (A_RTT - T_RTT) uses the exact capture-point clock.
+	if tcp != nil && s.shared != nil {
+		ts := ci.Timestamp
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+		if tcp.SYN && !tcp.ACK && s.shared.Timing.SYNTime.IsZero() {
+			s.shared.Timing.SYNTime = ts
+		} else if tcp.SYN && tcp.ACK && s.shared.Timing.SYNACKTime.IsZero() {
+			s.shared.Timing.SYNACKTime = ts
+			if !s.shared.Timing.SYNTime.IsZero() && ts.After(s.shared.Timing.SYNTime) {
+				s.shared.Timing.TCPRTT = ts.Sub(s.shared.Timing.SYNTime)
+			}
+		} else if !tcp.SYN && tcp.ACK && dir == reassembly.TCPDirClientToServer && s.shared.Timing.ClientACKTime.IsZero() && !s.shared.Timing.SYNACKTime.IsZero() {
+			s.shared.Timing.ClientACKTime = ts
+			if s.shared.Timing.TCPRTT == 0 && !s.shared.Timing.SYNTime.IsZero() && ts.After(s.shared.Timing.SYNTime) {
+				s.shared.Timing.TCPRTT = ts.Sub(s.shared.Timing.SYNTime)
+			}
+		}
+	}
+
 	if s.virgin {
 		if vd, final := s.worker.checkDynamicBlock(s.meta, s.policy.Mode()); final {
 			s.virgin = false

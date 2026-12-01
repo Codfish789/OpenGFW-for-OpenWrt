@@ -52,6 +52,9 @@ case "$1" in
   "route_del": { "target": "wan2", "key": "" },
   "block_add": { "ip": "", "reason": "" },
   "block_del": { "ip": "" },
+  "ml_status": {},
+  "ml_set_config": { "mode": "streaming", "shadow": true, "active_tier": "m1" },
+  "ml_add_prototype": { "src_ip": "", "dst_ip": "", "note": "" },
   "service_action": { "cmd": "reload" }
 }
 EOF
@@ -390,6 +393,53 @@ EOF
 				json_get_var ip ip ""
 				if is_running && is_safe_token "$ip"; then
 					"$PROG" ctl -s "$SOCK" block-del "$ip" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			ml_status)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" ml-status 2>/dev/null || echo '{"mode":"off","shadow":true,"active_tier":"m1","sidecar_connected":false}'
+				else
+					echo '{"mode":"off","shadow":true,"active_tier":"m1","sidecar_connected":false}'
+				fi
+				;;
+			ml_set_config)
+				read -r input
+				json_load "$input"
+				json_get_var mode mode "off"
+				json_get_var shadow shadow 1
+				json_get_var tier active_tier "m1"
+				case "$mode" in off|streaming|realtime|hybrid) ;; *) echo '{"error":"invalid ml mode"}'; exit 0 ;; esac
+				case "$tier" in m1|m2|m3|m4) ;; *) tier="m1" ;; esac
+				shadow_bool="true"
+				shadow_uci="1"
+				if [ "$shadow" = "0" ] || [ "$shadow" = "false" ]; then
+					shadow_bool="false"
+					shadow_uci="0"
+				fi
+				uci set opengfw.ml=ml 2>/dev/null || true
+				uci set "opengfw.ml.mode=${mode}" 2>/dev/null || true
+				uci set "opengfw.ml.shadow=${shadow_uci}" 2>/dev/null || true
+				uci set "opengfw.ml.active_tier=${tier}" 2>/dev/null || true
+				uci commit opengfw 2>/dev/null || true
+				[ -x /etc/init.d/opengfw-ml ] && /etc/init.d/opengfw-ml restart >/dev/null 2>&1 || true
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" ml-config "$mode" "$shadow_bool" "$tier" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo "{\"ok\":true,\"mode\":\"${mode}\",\"shadow\":${shadow_bool},\"active_tier\":\"${tier}\"}"
+				fi
+				;;
+			ml_add_prototype)
+				read -r input
+				json_load "$input"
+				json_get_var src_ip src_ip ""
+				json_get_var dst_ip dst_ip ""
+				json_get_var note note "luci-local-benign"
+				note="$(printf '%s' "$note" | tr -cd 'a-zA-Z0-9_.: -')"
+				[ -n "$note" ] || note="luci-local-benign"
+				if is_running && is_safe_token "$src_ip" && is_safe_token "$dst_ip"; then
+					"$PROG" ctl -s "$SOCK" ml-proto-add "$src_ip" "$dst_ip" "$note" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi

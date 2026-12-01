@@ -50,6 +50,7 @@ func DefaultRules() []config.ClassifierRuleConfig {
 			Protocols: []string{
 				"ipsec", "ssh", "openvpn", "softether", "sstp", "anyconnect",
 				"tailscale", "zerotier", "socks", "http_connect", "fet", "udp_fet", "wireguard",
+				"ml_vpn",
 			},
 		},
 	}
@@ -242,6 +243,8 @@ func (e *Engine) RequiredAnalyzers() []string {
 				add("http")
 			case "zerotier":
 				add("ipsec")
+			case "ml_proxy", "ml_vpn", "ml_novel":
+				add("ml")
 			default:
 				add(p)
 			}
@@ -575,6 +578,29 @@ func collectDetectedProtocols(bag protocol.PropertyBag) map[string]detectedProto
 	}
 	if p := bag["ssh"]; p != nil && p.Bool("detected") {
 		out["ssh"] = detectedProtoInfo{reason: "ssh_banner", confidence: "high"}
+	}
+	// Stage-2.5 ML pure recognition mapping (strict recognition vs disposition separation):
+	//  - shadow==true or status=="abstain" NEVER emits a classification.
+	//  - status=="novel" emits "ml_novel" (audit-only; never in circumvention by default).
+	//  - is_proxy_family emits "ml_proxy" (opt-in policy enforcement).
+	//  - is_vpn_family emits "ml_vpn" (enterprise/mesh VPN -> "other" by default, allowed by enterprise policy).
+	if p := bag["ml"]; p != nil && !p.Bool("shadow") {
+		status := p.String("status")
+		fam := p.String("family")
+		switch status {
+		case "classified":
+			reason := fmt.Sprintf("ml_%s_p%.2f_m%.2f", fam, p.Float64("prob"), p.Float64("margin"))
+			if p.Bool("is_proxy_family") {
+				out["ml_proxy"] = detectedProtoInfo{reason: reason, confidence: "high"}
+			} else if p.Bool("is_vpn_family") {
+				out["ml_vpn"] = detectedProtoInfo{reason: reason, confidence: "high"}
+			}
+		case "novel":
+			out["ml_novel"] = detectedProtoInfo{
+				reason:     fmt.Sprintf("ml_novel_osr%.2f", p.Float64("osr_distance")),
+				confidence: "low",
+			}
+		}
 	}
 	return out
 }

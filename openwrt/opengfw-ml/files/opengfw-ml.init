@@ -1,0 +1,53 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+START=94
+STOP=11
+USE_PROCD=1
+
+PROG=/usr/bin/opengfw-ml
+SOCK=/var/run/opengfw-ml.sock
+BENIGN_LIST=/etc/opengfw/ml_local_benign.list
+
+start_service() {
+	config_load opengfw
+	local ml_mode ml_tier tcp_lgb udp_lgb onnx_model min_prob min_margin osr_thresh
+	config_get ml_mode ml mode "off"
+	[ "$ml_mode" = "off" ] && return 0
+
+	config_get ml_tier ml active_tier "m1"
+	config_get tcp_lgb ml tcp_lgb_model "/etc/opengfw/models/m1_tcp.lgb"
+	config_get udp_lgb ml udp_lgb_model "/etc/opengfw/models/m1_udp.lgb"
+	config_get onnx_model ml onnx_model "/etc/opengfw/models/multimodal_int8.onnx"
+	config_get min_prob ml min_prob "0.90"
+	config_get min_margin ml min_margin "0.25"
+	config_get osr_thresh ml osr_threshold "3.50"
+
+	mkdir -p /var/run /etc/opengfw/models
+	[ -f "$BENIGN_LIST" ] || touch "$BENIGN_LIST"
+
+	procd_open_instance opengfw-ml
+	# Pin sidecar to CPU cores 2-3 (0x0c) on Quad Cortex-A73 IPQ9570 so cores 0-1
+	# remain exclusively dedicated to opengfwd & Linux softirq forwarding.
+	if command -v taskset >/dev/null 2>&1; then
+		procd_set_param command /usr/bin/taskset -c 2,3 "$PROG"
+	else
+		procd_set_param command "$PROG"
+	fi
+	procd_append_param command --socket "$SOCK" --tier "$ml_tier" \
+		--benign-list "$BENIGN_LIST" \
+		--min-prob "$min_prob" --min-margin "$min_margin" --osr-threshold "$osr_thresh"
+	[ -f "$tcp_lgb" ] && procd_append_param command --tcp-lgb "$tcp_lgb"
+	[ -f "$udp_lgb" ] && procd_append_param command --udp-lgb "$udp_lgb"
+	[ -f "$onnx_model" ] && procd_append_param command --onnx "$onnx_model"
+
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param nice 5
+	procd_close_instance
+}
+
+reload_service() {
+	procd_send_signal opengfw-ml opengfw-ml HUP
+}

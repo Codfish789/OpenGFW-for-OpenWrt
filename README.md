@@ -56,6 +56,7 @@ flowchart LR
 - **多发行版与多架构支持**：兼容 **OpenWrt（23.05 / 24.10 / 25.12+）、iStoreOS、ImmortalWrt、LEDE**；自动识别 `firewall4 (nftables)` / `firewall3 (iptables + ipset)` 与 `apk` / `opkg`；纯静态零 CGO 编译支持 `amd64 / arm64 / armv7 / mipsle / mips / riscv64`。
 - **零闪存磨损与 Fail-Open 安全设计**：运行配置生成于 `/var/etc`（RAM tmpfs），审计事件存放在定长内存环形缓冲区；NFQUEUE 启用 `bypass` 与 fail-open 保护，每次重载前执行 `opengfwd validate` 校验，配置异常自动保留原有可用规则。
 - **现代 LuCI WebUI 与多语言支持**：原生 JavaScript + `rpcd`/`ubus` 架构（零额外端口），提供 7 个分层管理页面（Overview、Layer 0 黑白名单、Layer 1 协议检测、Layer 2 分类与 GeoIP、Layer 3 路由与策略、精细规则与加固、实时审计），完整内置 **简体中文 / 繁體中文 / English / 日本語** 翻译、SVG 实时趋势图、规则干跑模拟器、Webhook/Syslog 告警与 Prometheus `/metrics`。
+- **Stage-2.5 机器学习加密流量识别（可选，IPQ9570+ / 2GB RAM）**：解耦式 C++20 推理边车 `opengfw-ml`（LightGBM + ONNX Runtime XNNPACK，绑定核 2-3，Fail-Open 二进制 UDS/SHM 协议），严格分离协议识别（`classified` / `abstain` / 仅审计 `novel`）与业务策略处置，支持零转发延迟流式模式（`streaming`）、有界实时模式（`realtime`）、实验混合模式（`hybrid`）与独立正交影子开关（`ml.shadow`），配套零特征偏移离线提取器 `ogml-extract`、双跳 `tc netem` Docker 抓包实验台与 RTX 4070m（8GB BF16）渐进消融训练套件（详见 [docs/ML_DETECTION.md](docs/ML_DETECTION.md)）。
 
 ---
 
@@ -65,7 +66,13 @@ flowchart LR
 OpenGFW-for-OpenWrt/
 ├── cmd/
 │   ├── opengfwd/             # 主守护进程、配置校验与内置 Unix-Socket CLI
+│   ├── ogml-extract/         # 零偏移离线 PCAP / CESNET 特征提取 CLI
 │   └── po2lmo/               # 纯 Go LuCI .po -> .lmo 翻译编译器
+├── ml/
+│   ├── sidecar/              # C++20 opengfw-ml 推理边车（LightGBM + ONNX Runtime XNNPACK）
+│   ├── datasets/             # 公开学术加密流量数据集注册表与下载器
+│   ├── capture/              # 4 容器双跳 tc-netem 现代代理抓包实验台
+│   └── trainer/              # RTX 4070m (8GB BF16) M0→M4 渐进消融训练、Clopper-Pearson FPR 验收与 .ogml2 导出
 ├── configs/                  # 生产配置样例与规则集模板
 ├── docs/                     # 架构说明、使用指南、多 WAN PBR 与发行版兼容矩阵
 ├── pkg/                      # 公共领域契约（protocol/analyzer/policy/routing/intel/audit/modifier）

@@ -46,6 +46,13 @@ var callTimeSeries = rpc.declare({
 	expect: { points: [] }
 });
 
+var callMLSetConfig = rpc.declare({
+	object: 'opengfw',
+	method: 'ml_set_config',
+	params: ['mode', 'shadow', 'active_tier'],
+	expect: {}
+});
+
 function modeLabel(mode) {
 	if (mode === 'smart') return _('Smart');
 	if (mode === 'audit') return _('Audit Only');
@@ -57,6 +64,67 @@ function modeLabel(mode) {
 function formatBytesMB(b) {
 	if (!b || b <= 0) return '0.0 MB';
 	return (b / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function renderMLPanel(st) {
+	var ml = (st && st.ml) || { mode: 'off', shadow: true, active_tier: 'm1', sidecar_connected: false };
+	var mode = ml.mode || 'off';
+	var shadow = ml.shadow !== false;
+	var tier = ml.active_tier || 'm1';
+	var dropPct = ((ml.window_drop_rate || 0) * 100).toFixed(2) + '%';
+	var connBadge = ml.sidecar_connected ? _('Sidecar Connected') : _('M1 Built-in Fallback');
+	var connColor = ml.sidecar_connected ? '#2e7d32' : '#757575';
+	var shadowColor = shadow ? '#ed6c02' : '#1976d2';
+	var shadowLabel = shadow ? _('Shadow Audit') : _('Policy Enforcing');
+
+	function setML(nextMode, nextShadow) {
+		return callMLSetConfig(nextMode, nextShadow ? 1 : 0, tier).then(function() {
+			ui.addNotification(null, E('p', _('ML detection mode updated.')));
+		});
+	}
+
+	return E('div', { 'class': 'cbi-section', 'style': 'padding: 12px 16px;' }, [
+		E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;' }, [
+			E('div', {}, [
+				E('strong', { 'style': 'font-size:14px;' }, _('ML Encrypted Traffic Recognition')),
+				E('span', {
+					'style': 'margin-left:8px;padding:2px 8px;border-radius:10px;color:#fff;font-size:11px;font-weight:700;background:' + connColor + ';'
+				}, connBadge),
+				E('span', {
+					'style': 'margin-left:6px;padding:2px 8px;border-radius:10px;color:#fff;font-size:11px;font-weight:700;background:' + shadowColor + ';'
+				}, shadowLabel),
+				E('span', { 'style': 'margin-left:8px;opacity:0.78;font-size:12px;' },
+					_('Tier') + ': ' + tier.toUpperCase() + (ml.model_version ? (' · ' + ml.model_version) : ''))
+			]),
+			E('div', { 'style': 'display:flex; gap:6px; flex-wrap:wrap;' }, [
+				E('button', {
+					'class': 'cbi-button ' + (mode === 'off' ? 'cbi-button-positive' : 'cbi-button-neutral'),
+					'click': function() { return setML('off', shadow); }
+				}, _('ML Off')),
+				E('button', {
+					'class': 'cbi-button ' + (mode === 'streaming' ? 'cbi-button-positive' : 'cbi-button-neutral'),
+					'click': function() { return setML('streaming', shadow); }
+				}, _('Streaming')),
+				E('button', {
+					'class': 'cbi-button ' + (mode === 'hybrid' ? 'cbi-button-positive' : 'cbi-button-neutral'),
+					'click': function() { return setML('hybrid', shadow); }
+				}, _('Hybrid (Experimental)')),
+				E('button', {
+					'class': 'cbi-button ' + (shadow ? 'cbi-button-action' : 'cbi-button-negative'),
+					'click': function() { return setML(mode, !shadow); }
+				}, shadow ? _('Shadow: ON') : _('Shadow: OFF'))
+			])
+		]),
+		E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:8px; margin-top:10px;' }, [
+			statBox(_('Classified / Abstain'), (ml.classified_count || 0) + ' / ' + (ml.abstain_count || 0)),
+			statBox(_('Novel (Audit-Only)'), ml.novel_count || 0),
+			statBox(_('Window Drop Rate'), dropPct),
+			statBox(_('Inference P50 / P99'), ((ml.inference_us_p50 || 0) / 1000).toFixed(2) + ' / ' + ((ml.inference_us_p99 || 0) / 1000).toFixed(2) + ' ms'),
+			statBox(_('Bytes Before Verdict P95'), formatBytesMB(ml.bytes_before_verdict_p95 || 0)),
+			statBox(_('Holdout / Late Flips'), (ml.holdout_probed_flows || 0) + ' / ' + (ml.holdout_late_flips || 0)),
+			statBox(_('Local Benign Prototypes'), ml.local_benign_prototypes || 0)
+		])
+	]);
 }
 
 function renderStatusCard(st) {
@@ -339,6 +407,7 @@ return view.extend({
 		var statusBox = E('div', { 'id': 'opengfw-status-box' }, [
 			renderPipelineStrip(data[0]),
 			renderStatusCard(data[0]),
+			renderMLPanel(data[0]),
 			E('div', { 'class': 'cbi-section', 'style': 'padding:8px 16px;' }, renderTrendSVG(data[2]))
 		]);
 
@@ -349,6 +418,7 @@ return view.extend({
 					el.innerHTML = '';
 					el.appendChild(renderPipelineStrip(res[0]));
 					el.appendChild(renderStatusCard(res[0]));
+					el.appendChild(renderMLPanel(res[0]));
 					el.appendChild(E('div', { 'class': 'cbi-section', 'style': 'padding:8px 16px;' }, renderTrendSVG(res[1])));
 				}
 			});
@@ -386,6 +456,45 @@ return view.extend({
 		o = s.option(form.Flag, 'enable_dns_snoop', _('DNS Response Snooping'),
 			_('Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation.'));
 		o.default = '1';
+
+		var ms = m.section(form.NamedSection, 'ml', 'ml', _('ML Encrypted Traffic Recognition Settings'),
+			_('Decoupled Stage-2.5 ML recognition (IPQ9570+ / 2 GB RAM). Outputs protocol families, abstain, and audit-only novelty; Layer 2 / Layer 3 policies decide allow, route, or block.'));
+		ms.anonymous = false;
+
+		var mo = ms.option(form.ListValue, 'mode', _('ML Detection Mode'));
+		mo.value('off', _('ML Off'));
+		mo.value('streaming', _('Streaming (Recommended: Zero Forwarding Latency)'));
+		mo.value('realtime', _('Realtime (Bounded Timeout Fail-Open)'));
+		mo.value('hybrid', _('Hybrid (Experimental: Validate IPQ9570 Benchmark First)'));
+		mo.default = 'off';
+
+		mo = ms.option(form.Flag, 'shadow', _('Orthogonal Shadow Mode (Audit-Only)'),
+			_('Independent switch: observe ML detections without blocking or rerouting in both Streaming and Hybrid modes.'));
+		mo.default = '1';
+
+		mo = ms.option(form.ListValue, 'active_tier', _('Model Ablation Tier'));
+		mo.value('m1', _('M1: LightGBM + 5-min Endpoint Stats'));
+		mo.value('m2', _('M2: + Length / IAT / RTT Sequence Model'));
+		mo.value('m3', _('M3: + 6x256B Raw-Byte NetMamba'));
+		mo.value('m4', _('M4: + Endpoint Flow-GAT Graph'));
+		mo.default = 'm1';
+
+		mo = ms.option(form.Flag, 'early_release', _('Early-Release Dormant Stub'),
+			_('Release active buffers after two consecutive low-score windows while keeping a 32-byte burst wake-up stub.'));
+		mo.default = '1';
+
+		mo = ms.option(form.Value, 'early_release_holdout_rate', _('Shadow Holdout Probe Rate'),
+			_('Fraction of early-released flows kept in full observation during Shadow mode to measure late-activation recall (default 0.05).'));
+		mo.default = '0.05';
+
+		mo = ms.option(form.Value, 'min_prob', _('Abstain Min Probability'));
+		mo.default = '0.90';
+
+		mo = ms.option(form.Value, 'min_margin', _('Abstain Min Margin (Top1 - Top2)'));
+		mo.default = '0.25';
+
+		mo = ms.option(form.Value, 'osr_threshold', _('Open-Set Novelty Threshold'));
+		mo.default = '3.50';
 
 		return m.render().then(function(mapEl) {
 			var doctorBox = E('div', { 'id': 'opengfw-doctor-box', 'style': 'display:none;' });

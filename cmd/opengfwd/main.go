@@ -31,6 +31,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/engine"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/i18n"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/ml"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/modifiers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
@@ -87,7 +88,7 @@ func usage() {
 %s
   opengfwd run      -c <config.yaml> [-r <rules.yaml>]
   opengfwd validate -c <config.yaml> [-r <rules.yaml>]
-  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|geo-update|geo-lookup <ip>|classifier|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|autolist [kind]|autolist-del <kind> <scope> <ip>|mode <smart|audit|strict>|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
+  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|geo-update|geo-lookup <ip>|classifier|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|autolist [kind]|autolist-del <kind> <scope> <ip>|mode <smart|audit|strict>|ml-status|ml-config <mode> <shadow> [tier]|ml-proto-add <src_ip> <dst_ip> [note]|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
   opengfwd version
 
 %s
@@ -235,6 +236,10 @@ func cmdRun(args []string) error {
 		}()
 	}
 
+	mlBridge := ml.NewBridge(cfg.ML, logger)
+	ml.SetDefaultBridge(mlBridge)
+	defer mlBridge.Close()
+
 	var polMu sync.RWMutex
 	curClassifier, err := classifier.NewEngine(cfg.Classifier)
 	if err != nil {
@@ -256,6 +261,7 @@ func cmdRun(args []string) error {
 		Router:     pbr,
 		Audit:      auditRec,
 		Notifier:   notifier,
+		MLBridge:   mlBridge,
 		Logger:     logger,
 	})
 	if err != nil {
@@ -287,6 +293,7 @@ func cmdRun(args []string) error {
 				return err
 			}
 		}
+		mlBridge.UpdateConfig(newCfg.ML)
 		newPol, err := loadAndCompilePolicy(newCfg, *rulesPath, hub, newCls, logger)
 		if err != nil {
 			return err
@@ -332,9 +339,21 @@ func cmdRun(args []string) error {
 		},
 		Audit:         auditRec,
 		Intel:         hub,
-		Router:        pbr,
-		Notifier:      notifier,
-		ReloadFunc:    reloadFn,
+		Router:     pbr,
+		Notifier:   notifier,
+		ML:         mlBridge,
+		ReloadFunc: reloadFn,
+		OnMLConfigChange: func() {
+			polMu.RLock()
+			cls := curClassifier
+			polMu.RUnlock()
+			if newPol, err := loadAndCompilePolicy(cfg, *rulesPath, hub, cls, logger); err == nil {
+				polMu.Lock()
+				curPolicy = newPol
+				polMu.Unlock()
+				eng.UpdatePolicy(newPol)
+			}
+		},
 		GeoUpdateFunc: geoUpdater.UpdateNow,
 		OnBlockIP:     onBlockIP,
 		OnUnblockIP:   onUnblockIP,
@@ -369,6 +388,7 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	mlBridge.Start(ctx)
 	geoUpdater.Start(ctx)
 	hub.StartCleanup(ctx)
 
@@ -553,6 +573,34 @@ func cmdCtl(args []string) error {
 		method = http.MethodPost
 		endpoint = "/api/v1/blocklist/remove"
 		body = map[string]string{"ip": rem[1]}
+	case "ml-status":
+		endpoint = "/api/v1/ml/status"
+	case "ml-config":
+		if len(rem) < 3 {
+			return fmt.Errorf("ml-config requires <off|streaming|realtime|hybrid> <true|false> [m1|m2|m3|m4]")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/ml/config"
+		shadowVal := strings.EqualFold(rem[2], "true") || rem[2] == "1"
+		payload := map[string]any{
+			"mode":   rem[1],
+			"shadow": shadowVal,
+		}
+		if len(rem) >= 4 && strings.TrimSpace(rem[3]) != "" {
+			payload["active_tier"] = rem[3]
+		}
+		body = payload
+	case "ml-proto-add":
+		if len(rem) < 3 {
+			return fmt.Errorf("ml-proto-add requires <src_ip> <dst_ip> [note]")
+		}
+		note := "cli-local-benign"
+		if len(rem) >= 4 {
+			note = strings.Join(rem[3:], " ")
+		}
+		method = http.MethodPost
+		endpoint = "/api/v1/ml/prototype/add"
+		body = map[string]string{"src_ip": rem[1], "dst_ip": rem[2], "note": note}
 	default:
 		return fmt.Errorf("unknown ctl command %q", rem[0])
 	}

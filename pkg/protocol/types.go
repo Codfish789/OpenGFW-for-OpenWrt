@@ -234,6 +234,24 @@ func (p Props) Int(path string) int {
 	}
 }
 
+// Float64 returns a float64 value at path, or 0 if absent.
+func (p Props) Float64(path string) float64 {
+	switch v := p.Get(path).(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case uint32:
+		return float64(v)
+	default:
+		return 0
+	}
+}
+
 // Get returns a nested attribute from a named analyzer.
 func (b PropertyBag) Get(analyzerName, path string) any {
 	if b == nil {
