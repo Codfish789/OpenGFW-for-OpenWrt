@@ -241,6 +241,60 @@ function renderTrendSVG(points) {
 	return wrap;
 }
 
+function pipelineCard(title, metric, desc, accent, routePath) {
+	return E('a', {
+		'href': L.url('admin', 'services', 'opengfw', routePath),
+		'style': 'display:block; text-decoration:none; color:inherit; border:1px solid rgba(128,128,128,0.35); border-top:3px solid ' + accent + '; border-radius:6px; padding:10px 12px; background:rgba(128,128,128,0.06);'
+	}, [
+		E('div', { 'style': 'font-size:13px; font-weight:700; color:' + accent + ';' }, title),
+		E('div', { 'style': 'font-size:15px; font-weight:700; margin-top:4px;' }, metric),
+		E('div', { 'style': 'font-size:11px; opacity:0.78; margin-top:3px;' }, desc)
+	]);
+}
+
+function renderPipelineStrip(st) {
+	var geo = (st && st.geo) || {};
+	var wl = (geo.whitelist_ips || 0) + (geo.whitelist_domains || 0);
+	var bl = (geo.blacklist_ips || 0) + (geo.blacklist_domains || 0);
+	var clsSummary = ((st && st.classifier_enabled_count) || 0) + ' / ' + ((st && st.classifier_rules_count) || 0);
+	var geoSummary = geo.geoip_loaded ? (geo.geoip_codes + ' ' + _('codes')) : _('Not loaded');
+	var targetCnt = Array.isArray(st && st.wan_targets) ? st.wan_targets.length : 0;
+	var activeRoutes = (st && st.active_routes_count) || 0;
+
+	return E('div', { 'class': 'cbi-section', 'style': 'padding:10px 16px;' }, [
+		E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:10px;' }, [
+			pipelineCard(
+				_('Layer 0 · Access Lists'),
+				_('Whitelist') + ': ' + wl + ' · ' + _('Blacklist') + ': ' + bl,
+				_('Highest-priority global allow / block'),
+				'#2e7d32',
+				'lists'
+			),
+			pipelineCard(
+				_('Layer 1 · Protocol Detection'),
+				'16 ' + _('protocols'),
+				_('On-demand DPI analyzers & direct overrides'),
+				'#1976d2',
+				'layer1'
+			),
+			pipelineCard(
+				_('Layer 2 · Classifier & GeoIP'),
+				clsSummary + ' · ' + geoSummary,
+				_('Programmable categories & GeoIP lookup'),
+				'#7b1fa2',
+				'classifier'
+			),
+			pipelineCard(
+				_('Layer 3 · Routing & Policies'),
+				targetCnt + ' ' + _('targets') + ' · ' + activeRoutes + ' ' + _('active'),
+				_('Block, Multi-WAN / Gateway IP, Auto-List'),
+				'#ed6c02',
+				'routing'
+			)
+		])
+	]);
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -251,7 +305,14 @@ return view.extend({
 	},
 
 	render: function(data) {
+		var header = E('div', {}, [
+			E('h2', {}, _('OpenGFW-for-OpenWrt')),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:10px;' },
+				_('4-Layer DPI Pipeline: Layer 0 Access Lists, Layer 1 Protocol Detection, Layer 2 Classifier & GeoIP, and Layer 3 Policy Routing.'))
+		]);
+
 		var statusBox = E('div', { 'id': 'opengfw-status-box' }, [
+			renderPipelineStrip(data[0]),
 			renderStatusCard(data[0]),
 			E('div', { 'class': 'cbi-section', 'style': 'padding:8px 16px;' }, renderTrendSVG(data[2]))
 		]);
@@ -264,22 +325,14 @@ return view.extend({
 				var el = document.getElementById('opengfw-status-box');
 				if (el) {
 					el.innerHTML = '';
+					el.appendChild(renderPipelineStrip(res[0]));
 					el.appendChild(renderStatusCard(res[0]));
 					el.appendChild(E('div', { 'class': 'cbi-section', 'style': 'padding:8px 16px;' }, renderTrendSVG(res[1])));
 				}
 			});
 		}, 5);
 
-		var archBanner = E('div', {
-			'class': 'cbi-section',
-			'style': 'padding:10px 16px; border-left:4px solid #1976d2; background:rgba(25,118,210,0.06); font-size:13px;'
-		}, [
-			E('strong', {}, _('3-Layer Pipeline Architecture') + ': '),
-			E('span', {}, _('Layer 0 (Whitelist & Blacklist) -> Layer 1 (Protocol Detection) -> Layer 2 (Classifier & GeoIP) -> Layer 3 (Routing & Policies).'))
-		]);
-
-		var m = new form.Map('opengfw', _('OpenGFW-for-OpenWrt'),
-			_('3-Layer DPI Detection, Programmable Traffic Classification & Policy-Based Routing firewall.'));
+		var m = new form.Map('opengfw');
 
 		var s = m.section(form.NamedSection, 'main', 'global', _('Core Service Settings'));
 		s.anonymous = true;
@@ -314,7 +367,7 @@ return view.extend({
 
 		return m.render().then(function(mapEl) {
 			var doctorBox = E('div', { 'id': 'opengfw-doctor-box', 'style': 'display:none;' });
-			return E('div', {}, [statusBox, doctorBox, archBanner, mapEl]);
+			return E('div', {}, [header, statusBox, doctorBox, mapEl]);
 		});
 	}
 });

@@ -1142,3 +1142,58 @@ msgstr "%s をランタイム自動リストから削除しました。"
 
 msgid "Source IP"
 msgstr "送信元 IP"
+
+
+msgid "Layer 0 Access Lists"
+msgstr "第0層：アクセスリスト"
+
+msgid "Layer 0 · Access Lists"
+msgstr "Layer 0 · アクセスリスト"
+
+msgid "Layer 1 · Protocol Detection"
+msgstr "Layer 1 · プロトコル検出"
+
+msgid "Layer 2 · Classifier & GeoIP"
+msgstr "Layer 2 · 分類 & GeoIP"
+
+msgid "Layer 3 · Routing & Policies"
+msgstr "Layer 3 · ルーティング & ポリシー"
+
+msgid "4-Layer DPI Pipeline: Layer 0 Access Lists, Layer 1 Protocol Detection, Layer 2 Classifier & GeoIP, and Layer 3 Policy Routing."
+msgstr "4層 DPI パイプライン：Layer 0 アクセスリスト → Layer 1 プロトコル検出 → Layer 2 分類器 & GeoIP → Layer 3 ポリシールーティング。"
+
+msgid "Highest-priority global allow / block"
+msgstr "最優先のグローバル許可 / 遮断"
+
+msgid "On-demand DPI analyzers & direct overrides"
+msgstr "オンデマンド DPI 解析と直接上書き"
+
+msgid "Programmable categories & GeoIP lookup"
+msgstr "プログラマブル分類と GeoIP 照会"
+
+msgid "Block, Multi-WAN / Gateway IP, Auto-List"
+msgstr "遮断・マルチWAN・GW IP・自動リスト"
+
+msgid "protocols"
+msgstr "プロトコル"
+
+msgid "targets"
+msgstr "ターゲット"
+
+msgid "active"
+msgstr "有効"
+
+msgid "Layer 0: Global Whitelist & Blacklist"
+msgstr "第0層：グローバル ホワイトリスト / ブラックリスト"
+
+msgid "Layer 0 executes FIRST before Layer 1 DPI detection, Layer 2 classification, and Layer 3 routing. Whitelisted traffic bypasses all inspection immediately; blacklisted traffic is dropped immediately."
+msgstr "第0層は第1層 DPI 検出・第2層分類・第3層ルーティングより前に最優先で評価されます。ホワイトリスト一致通信は即座にバイパスされ、ブラックリスト一致通信は即座に遮断されます。"
+
+msgid "Layer 3 Auto-Added (Runtime)"
+msgstr "第3層自動追加（ランタイム）"
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP flows for 16 proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr "第1層は第0層アクセスリストの後に実行され、TCP/UDP フローから 16 種類のプロキシ・VPN・ゲームアクセラレータを検出し第2層へ渡します。通常は「第2層分類器へ委任（推奨）」のまま運用することを推奨します。"
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection."
+msgstr "第2層の各トラフィックカテゴリにデフォルト動作（遮断・WAN/次ホップGW IP 振分・許可・監査）を割り当て、一致 IP を第0層アクセスリストへ自動連携し、ループ防止付きルーティング先を管理します。"

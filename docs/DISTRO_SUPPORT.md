@@ -1,6 +1,8 @@
-# OpenWrt & Third-Party Distribution Support Matrix
+# OpenWrt & Distribution Support Matrix
 
-**OpenGFW-for-OpenWrt** is strictly hardware-agnostic and supports official OpenWrt along with mainstream third-party OpenWrt-derived router distributions.
+**OpenGFW-for-OpenWrt** supports official OpenWrt and mainstream OpenWrt-derived router distributions across both `firewall4 (nftables)` and `firewall3 (iptables)`.
+
+---
 
 ## Supported Distributions
 
@@ -8,9 +10,11 @@
 |---|---|---|---|---|---|
 | **OpenWrt (Official)** | 24.10+, 25.12+ | `apk` | `firewall4` (`nftables`) | Modern JS + `rpcd` | First-class |
 | **OpenWrt (Official)** | 23.05 | `opkg` (`.ipk`) | `firewall4` (`nftables`) | Modern JS + `rpcd` | First-class |
-| **iStoreOS** | 22.03 / 24.10+ | `opkg` / `apk` | `firewall4` (`nftables`) | Modern JS + `rpcd` | First-class |
+| **iStoreOS** | 22.03 / 24.10+ | `opkg` / `apk` | `firewall4` (`nftables`) | Modern JS + `rpcd` + App Center | First-class |
 | **ImmortalWrt** | 23.05 / 24.10+ | `opkg` / `apk` | `firewall4` (`nftables`) | Modern JS + `rpcd` | First-class |
-| **LEDE (Lean)** | Modern branches | `opkg` (`.ipk`) | `firewall3` (`iptables`) / `fw4` | Modern JS + `rpcd` | Supported |
+| **LEDE** | Modern branches | `opkg` (`.ipk`) | `firewall3` (`iptables`) / `fw4` | Modern JS + `rpcd` | Supported |
+
+---
 
 ## Supported CPU Architectures (Static Zero-CGO Binaries)
 
@@ -21,22 +25,26 @@
 | `armv7` | `GOOS=linux GOARCH=arm GOARM=7` | 32-bit ARMv7 routers |
 | `mipsel` | `GOOS=linux GOARCH=mipsle GOMIPS=softfloat` | Little-endian MIPS routers |
 | `mips` | `GOOS=linux GOARCH=mips GOMIPS=softfloat` | Big-endian MIPS routers |
+| `riscv64` | `GOOS=linux GOARCH=riscv64` | 64-bit RISC-V routers & boards |
 
-## Required Kernel Modules
+---
 
-* **On `firewall4` (`nftables`) systems**:
-  * `kmod-nft-queue`
-  * `kmod-nfnetlink-queue`
-  * `kmod-nf-conntrack-netlink`
-  * `ip-full` (for multi-WAN `ip rule` / routing tables)
-* **On `firewall3` (`iptables`) systems**:
-  * `iptables-mod-nfqueue`
-  * `kmod-nfnetlink-queue`
-  * `kmod-nf-conntrack-netlink`
-  * `ipset` + `ip-full`
+## Dataplane & Kernel Module Requirements
 
-> **Note for custom-compiled OpenWrt images**: Because OpenWrt enforces strict kernel `vermagic` matching for `kmod-*` packages, select `kmod-nft-queue` and `kmod-nf-conntrack-netlink` inside `make menuconfig` when compiling your own image.
+### 1. Required Base Dependency (All Modes)
+- `ip-full` (for multi-WAN / side-router `ip rule` and policy routing tables)
+
+### 2. Inline NFQUEUE Mode (Recommended When Available)
+- **`firewall4` (`nftables`)**: `kmod-nft-queue`, `kmod-nfnetlink-queue`, `kmod-nf-conntrack-netlink`
+- **`firewall3` (`iptables`)**: `iptables-mod-nfqueue`, `kmod-nfnetlink-queue`, `kmod-nf-conntrack-netlink`, `ipset`
+
+> When building a custom OpenWrt firmware image, select `kmod-nft-queue` and `kmod-nf-conntrack-netlink` in `make menuconfig` if you want inline NFQUEUE inspection.
+
+### 3. Zero-Kmod `AF_PACKET + nftables` Automatic Fallback
+If `kmod-nft-queue` / `kmod-nfnetlink-queue` are unavailable on your kernel, `opengfwd` (with default `io.capture_mode: auto`) automatically falls back to `AF_PACKET` capture on the LAN bridge (`br-lan`) combined with pure Netlink `nftables` sets (`blocked_pair_v4/v6`, `blocked_v4/v6`, and `reroute_rst_v4/v6`) — requiring **no additional kernel modules** beyond stock `firewall4`.
+
+---
 
 ## Coexistence with Flow Offloading
 
-On `firewall4` systems, OpenGFW registers its `nftables` DPI chains at priority `mangle` (`-150`) or `filter - 5`, which executes **before** `firewall4`'s `forward` chain invokes `flow offload`. New streams are therefore inspected before hardware/software flow offloading takes over, while accepted streams (`ct mark == ACCEPT`) continue benefiting from full kernel fast-path acceleration.
+On `firewall4` systems, OpenGFW registers its `nftables` chains ahead of `firewall4`'s `forward` flow-offload hook (`priority mangle` / `filter - 5`). New connections are inspected before software/hardware flow offloading takes over, while allowed connections continue benefiting from kernel fast-path acceleration.

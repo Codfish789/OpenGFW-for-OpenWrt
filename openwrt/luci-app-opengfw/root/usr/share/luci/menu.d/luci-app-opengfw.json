@@ -18,9 +18,17 @@
       "path": "opengfw/overview"
     }
   },
+  "admin/services/opengfw/lists": {
+    "title": "Layer 0 Access Lists",
+    "order": 11,
+    "action": {
+      "type": "view",
+      "path": "opengfw/lists"
+    }
+  },
   "admin/services/opengfw/layer1": {
     "title": "Layer 1 Detection",
-    "order": 12,
+    "order": 15,
     "action": {
       "type": "view",
       "path": "opengfw/layer1"
@@ -28,7 +36,7 @@
   },
   "admin/services/opengfw/classifier": {
     "title": "Layer 2 Classifier & GeoIP",
-    "order": 15,
+    "order": 20,
     "action": {
       "type": "view",
       "path": "opengfw/classifier"
@@ -36,7 +44,7 @@
   },
   "admin/services/opengfw/routing": {
     "title": "Layer 3 Routing & Policies",
-    "order": 20,
+    "order": 30,
     "action": {
       "type": "view",
       "path": "opengfw/routing"
@@ -44,23 +52,15 @@
   },
   "admin/services/opengfw/rules": {
     "title": "Fine Rules & Hardening",
-    "order": 25,
+    "order": 40,
     "action": {
       "type": "view",
       "path": "opengfw/rules"
     }
   },
-  "admin/services/opengfw/lists": {
-    "title": "Whitelist & Blacklist",
-    "order": 30,
-    "action": {
-      "type": "view",
-      "path": "opengfw/lists"
-    }
-  },
   "admin/services/opengfw/audit": {
     "title": "Live Audit",
-    "order": 40,
+    "order": 50,
     "action": {
       "type": "view",
       "path": "opengfw/audit"

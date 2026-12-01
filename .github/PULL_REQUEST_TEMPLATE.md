@@ -4,14 +4,14 @@
 ## Scope
 - [ ] Core DPI engine (`internal/engine`, `internal/dataplane`)
 - [ ] Protocol analyzer (`internal/analyzers/*`)
-- [ ] Multi-WAN policy routing (`internal/routing`)
+- [ ] Layer-2 classifier / GeoIP (`internal/classifier`, `internal/intel`)
+- [ ] Layer-3 policy & routing (`internal/policy`, `internal/routing`)
 - [ ] OpenWrt / LuCI integration (`openwrt/*`)
 - [ ] Documentation / CI
 
-## Security & Robustness Checklist
-- [ ] Zero router-model-specific code or configuration introduced
-- [ ] Bounded memory invariants preserved (no unbounded maps/buffers)
-- [ ] Malformed packet safety verified (no unhandled panics)
-- [ ] Fail-open Netfilter bypass preserved
-- [ ] `go vet ./...`, `GOOS=linux GOARCH=arm64 go vet ./...`, and `go test -race ./...` pass
-- [ ] OpenWrt shell scripts pass `sh -n` with LF line endings
+## Checklist
+- [ ] Bounded memory invariants and malformed-packet safety preserved
+- [ ] `go vet ./...`, `GOOS=linux GOARCH=arm64 go vet ./...`, and `go test -count=1 ./...` pass
+- [ ] LuCI JS syntax (`node --check`) and i18n coverage tests pass (if UI changed)
+- [ ] OpenWrt shell scripts use LF line endings and pass `sh -n`
+- [ ] Relevant documentation updated

@@ -1142,3 +1142,58 @@ msgstr "已從執行期自動名單中移除 %s。"
 
 msgid "Source IP"
 msgstr "來源裝置 IP"
+
+
+msgid "Layer 0 Access Lists"
+msgstr "第 0 層：黑白名單"
+
+msgid "Layer 0 · Access Lists"
+msgstr "Layer 0 · 黑白名單"
+
+msgid "Layer 1 · Protocol Detection"
+msgstr "Layer 1 · 協定偵測"
+
+msgid "Layer 2 · Classifier & GeoIP"
+msgstr "Layer 2 · 分類與 GeoIP"
+
+msgid "Layer 3 · Routing & Policies"
+msgstr "Layer 3 · 路由與策略"
+
+msgid "4-Layer DPI Pipeline: Layer 0 Access Lists, Layer 1 Protocol Detection, Layer 2 Classifier & GeoIP, and Layer 3 Policy Routing."
+msgstr "四層架構 DPI 管線：Layer 0 全域黑白名單 → Layer 1 協定偵測 → Layer 2 分類器與 GeoIP → Layer 3 路由與策略處置。"
+
+msgid "Highest-priority global allow / block"
+msgstr "最高優先級全域放行與阻斷"
+
+msgid "On-demand DPI analyzers & direct overrides"
+msgstr "按需啟用協定分析器與直通覆寫"
+
+msgid "Programmable categories & GeoIP lookup"
+msgstr "自訂分類規則與 GeoIP 地區查詢"
+
+msgid "Block, Multi-WAN / Gateway IP, Auto-List"
+msgstr "阻斷 / 多 WAN / 旁路由 IP / 自動加名單"
+
+msgid "protocols"
+msgstr "種協定"
+
+msgid "targets"
+msgstr "個出口"
+
+msgid "active"
+msgstr "條生效"
+
+msgid "Layer 0: Global Whitelist & Blacklist"
+msgstr "第 0 層：全域白名單與黑名單"
+
+msgid "Layer 0 executes FIRST before Layer 1 DPI detection, Layer 2 classification, and Layer 3 routing. Whitelisted traffic bypasses all inspection immediately; blacklisted traffic is dropped immediately."
+msgstr "第 0 層在所有 Layer 1 協定偵測、Layer 2 分類與 Layer 3 路由之前最先執行。命中白名單的流量立即免檢放行；命中黑名單的流量立即阻斷。"
+
+msgid "Layer 3 Auto-Added (Runtime)"
+msgstr "第 3 層自動加名單（執行期）"
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP flows for 16 proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr "第 1 層在第 0 層黑白名單之後執行，對 TCP/UDP 流量進行 16 類代理、VPN 與遊戲加速器協定特徵偵測，並將結果送入第 2 層分類器。建議保持「交由第二層分類器處理（建議）」以實現清晰的分層聯動。"
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection."
+msgstr "為第 2 層的每個流量分類設定預設處置動作（阻斷、分流至 WAN 口或下一跳閘道 IP、放行或稽核），支援將命中 IP 自動回饋至第 0 層黑白名單，並管理多 WAN / 旁路由出口目標（自動防迴圈）。"

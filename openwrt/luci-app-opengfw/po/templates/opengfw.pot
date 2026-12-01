@@ -1145,3 +1145,58 @@ msgstr ""
 
 msgid "Destination IP"
 msgstr ""
+
+
+msgid "Layer 0 Access Lists"
+msgstr ""
+
+msgid "Layer 0 · Access Lists"
+msgstr ""
+
+msgid "Layer 1 · Protocol Detection"
+msgstr ""
+
+msgid "Layer 2 · Classifier & GeoIP"
+msgstr ""
+
+msgid "Layer 3 · Routing & Policies"
+msgstr ""
+
+msgid "4-Layer DPI Pipeline: Layer 0 Access Lists, Layer 1 Protocol Detection, Layer 2 Classifier & GeoIP, and Layer 3 Policy Routing."
+msgstr ""
+
+msgid "Highest-priority global allow / block"
+msgstr ""
+
+msgid "On-demand DPI analyzers & direct overrides"
+msgstr ""
+
+msgid "Programmable categories & GeoIP lookup"
+msgstr ""
+
+msgid "Block, Multi-WAN / Gateway IP, Auto-List"
+msgstr ""
+
+msgid "protocols"
+msgstr ""
+
+msgid "targets"
+msgstr ""
+
+msgid "active"
+msgstr ""
+
+msgid "Layer 0: Global Whitelist & Blacklist"
+msgstr ""
+
+msgid "Layer 0 executes FIRST before Layer 1 DPI detection, Layer 2 classification, and Layer 3 routing. Whitelisted traffic bypasses all inspection immediately; blacklisted traffic is dropped immediately."
+msgstr ""
+
+msgid "Layer 3 Auto-Added (Runtime)"
+msgstr ""
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP flows for 16 proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr ""
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection."
+msgstr ""

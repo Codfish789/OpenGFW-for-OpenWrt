@@ -65,6 +65,28 @@ function buildRoutesTable(routes) {
 	return E('table', { 'class': 'table' }, rows);
 }
 
+function renderLayerStepper(active) {
+	var steps = [
+		['lists', _('Layer 0 · Access Lists'), '#2e7d32'],
+		['layer1', _('Layer 1 · Protocol Detection'), '#1976d2'],
+		['classifier', _('Layer 2 · Classifier & GeoIP'), '#7b1fa2'],
+		['routing', _('Layer 3 · Routing & Policies'), '#ed6c02']
+	];
+	var items = [];
+	steps.forEach(function(s, idx) {
+		var isAct = s[0] === active;
+		items.push(E('a', {
+			'href': L.url('admin', 'services', 'opengfw', s[0]),
+			'style': 'display:inline-block;padding:4px 10px;border-radius:14px;text-decoration:none;font-size:12px;font-weight:' + (isAct ? '700' : '500') + ';' +
+				(isAct ? ('background:' + s[2] + ';color:#fff;') : 'background:rgba(128,128,128,0.14);color:inherit;border:1px solid rgba(128,128,128,0.3);')
+		}, s[1]));
+		if (idx < steps.length - 1) {
+			items.push(E('span', { 'style': 'opacity:0.55;font-weight:700;' }, '→'));
+		}
+	});
+	return E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:12px;' }, items);
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -100,8 +122,14 @@ return view.extend({
 			}
 		});
 
-		var m = new form.Map('opengfw', _('Layer 3: Category Policies & Multi-WAN / Gateway IP Routing'),
-			_('Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, and manage WAN/side-router routing targets with automatic anti-loop protection.'));
+		var header = E('div', {}, [
+			E('h2', {}, _('Layer 3: Category Policies & Multi-WAN / Gateway IP Routing')),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:8px;' },
+				_('Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection.')),
+			renderLayerStepper('routing')
+		]);
+
+		var m = new form.Map('opengfw');
 
 		var g = m.section(form.NamedSection, 'main', 'global', _('Global Routing Options'));
 		g.anonymous = true;
@@ -226,7 +254,7 @@ return view.extend({
 		}, 5);
 
 		return m.render().then(function(mapEl) {
-			return E('div', {}, [mapEl, liveBox]);
+			return E('div', {}, [header, mapEl, liveBox]);
 		});
 	}
 });

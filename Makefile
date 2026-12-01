@@ -31,6 +31,7 @@ cross-all:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-linux-armv7 ./cmd/opengfwd
 	CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-linux-mipsle ./cmd/opengfwd
 	CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat go build -trimpath -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-linux-mips ./cmd/opengfwd
+	CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build -trimpath -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-linux-riscv64 ./cmd/opengfwd
 
 clean:
 	rm -rf dist bin coverage.out

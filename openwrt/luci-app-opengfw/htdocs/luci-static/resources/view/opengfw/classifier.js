@@ -112,6 +112,28 @@ function renderLookupResult(info) {
 	]);
 }
 
+function renderLayerStepper(active) {
+	var steps = [
+		['lists', _('Layer 0 · Access Lists'), '#2e7d32'],
+		['layer1', _('Layer 1 · Protocol Detection'), '#1976d2'],
+		['classifier', _('Layer 2 · Classifier & GeoIP'), '#7b1fa2'],
+		['routing', _('Layer 3 · Routing & Policies'), '#ed6c02']
+	];
+	var items = [];
+	steps.forEach(function(s, idx) {
+		var isAct = s[0] === active;
+		items.push(E('a', {
+			'href': L.url('admin', 'services', 'opengfw', s[0]),
+			'style': 'display:inline-block;padding:4px 10px;border-radius:14px;text-decoration:none;font-size:12px;font-weight:' + (isAct ? '700' : '500') + ';' +
+				(isAct ? ('background:' + s[2] + ';color:#fff;') : 'background:rgba(128,128,128,0.14);color:inherit;border:1px solid rgba(128,128,128,0.3);')
+		}, s[1]));
+		if (idx < steps.length - 1) {
+			items.push(E('span', { 'style': 'opacity:0.55;font-weight:700;' }, '→'));
+		}
+	});
+	return E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:12px;' }, items);
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -173,9 +195,15 @@ return view.extend({
 			lookupOut
 		]);
 
+		var header = E('div', {}, [
+			E('h2', {}, _('Layer 2: Programmable Traffic Classifier & GeoIP')),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:8px;' },
+				_('Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, other). Enable, disable, edit, reorder, or add custom categories freely.')),
+			renderLayerStepper('classifier')
+		]);
+
 		// Form Map: GeoIP Auto-Update Settings + Layer 2 Classifier Rules
-		var m = new form.Map('opengfw', _('Layer 2: Programmable Traffic Classifier & GeoIP'),
-			_('Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, other). Enable, disable, edit, reorder, or add custom categories freely.'));
+		var m = new form.Map('opengfw');
 
 		var cs = m.section(form.GridSection, 'classifier_rule', _('Layer 2 Classification Rules (Evaluated in Order)'),
 			_('By default, "circumvention" matches ONLY mainstream circumvention protocols (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Mieru, Trojan, FET, UDP-FET, WireGuard) and whitelists domestic CN IPs via GeoIP Exclude = cn. Legacy/GFW-cracked protocols (SOCKS, HTTP CONNECT, OpenVPN, IPsec, SSH) are excluded from circumvention and placed in "other".'));
@@ -258,7 +286,7 @@ return view.extend({
 		o.placeholder = 'https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat';
 
 		return m.render().then(function(mapEl) {
-			return E('div', {}, [geoHolder, lookupBox, mapEl]);
+			return E('div', {}, [header, geoHolder, lookupBox, mapEl]);
 		});
 	}
 });

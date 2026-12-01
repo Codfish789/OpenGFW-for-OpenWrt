@@ -24,6 +24,28 @@ function getShields() {
 	];
 }
 
+function renderLayerStepper(active) {
+	var steps = [
+		['lists', _('Layer 0 · Access Lists'), '#2e7d32'],
+		['layer1', _('Layer 1 · Protocol Detection'), '#1976d2'],
+		['classifier', _('Layer 2 · Classifier & GeoIP'), '#7b1fa2'],
+		['routing', _('Layer 3 · Routing & Policies'), '#ed6c02']
+	];
+	var items = [];
+	steps.forEach(function(s, idx) {
+		var isAct = s[0] === active;
+		items.push(E('a', {
+			'href': L.url('admin', 'services', 'opengfw', s[0]),
+			'style': 'display:inline-block;padding:4px 10px;border-radius:14px;text-decoration:none;font-size:12px;font-weight:' + (isAct ? '700' : '500') + ';' +
+				(isAct ? ('background:' + s[2] + ';color:#fff;') : 'background:rgba(128,128,128,0.14);color:inherit;border:1px solid rgba(128,128,128,0.3);')
+		}, s[1]));
+		if (idx < steps.length - 1) {
+			items.push(E('span', { 'style': 'opacity:0.55;font-weight:700;' }, '→'));
+		}
+	});
+	return E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:12px;' }, items);
+}
+
 return view.extend({
 	load: function() {
 		return uci.load('opengfw');
@@ -40,8 +62,14 @@ return view.extend({
 		});
 		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
 
-		var m = new form.Map('opengfw', _('Layer 1: Protocol Detection & Direct Overrides'),
-			_('Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to "Delegate to Layer 2 (Recommended)" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol.'));
+		var header = E('div', {}, [
+			E('h2', {}, _('Layer 1: Protocol Detection & Direct Overrides')),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:8px;' },
+				_('Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP flows for 16 proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to "Delegate to Layer 2 (Recommended)" for clean layered operation.')),
+			renderLayerStepper('layer1')
+		]);
+
+		var m = new form.Map('opengfw');
 
 		getShields().forEach(function(item) {
 			var id = item[0], title = item[1], desc = item[2], hasStrict = item[3], allowOption = item[4];
@@ -66,6 +94,8 @@ return view.extend({
 			}
 		});
 
-		return m.render();
+		return m.render().then(function(mapEl) {
+			return E('div', {}, [header, mapEl]);
+		});
 	}
 });

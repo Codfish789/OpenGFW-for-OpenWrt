@@ -77,8 +77,13 @@ return view.extend({
 		});
 		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
 
-		var m = new form.Map('opengfw', _('Rules & Gateway Hardening'),
-			_('Configure DNS enforcement, per-device scheduled rules, per-domain/GeoSite rules, dry-run simulation, and custom expr-lang YAML policies.'));
+		var header = E('div', {}, [
+			E('h2', {}, _('Fine Rules & Hardening')),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:10px;' },
+				_('Configure DNS enforcement, per-device scheduled rules, per-domain/GeoSite rules, dry-run simulation, and custom expr-lang YAML policies.'))
+		]);
+
+		var m = new form.Map('opengfw');
 
 		var g = m.section(form.NamedSection, 'main', 'global', _('Gateway DNS & QUIC Hardening'));
 		g.anonymous = true;
@@ -427,7 +432,7 @@ return view.extend({
 		]);
 
 		return m.render().then(function(mapEl) {
-			return E('div', {}, [geoBox, mapEl, simBox, yamlBox]);
+			return E('div', {}, [header, geoBox, mapEl, simBox, yamlBox]);
 		});
 	}
 });

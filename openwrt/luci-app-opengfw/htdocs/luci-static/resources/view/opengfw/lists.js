@@ -72,13 +72,37 @@ function statCard(label, value, accent) {
 	]);
 }
 
-function renderSummary(geo, dynEntries) {
+function renderLayerStepper(active) {
+	var steps = [
+		['lists', _('Layer 0 · Access Lists'), '#2e7d32'],
+		['layer1', _('Layer 1 · Protocol Detection'), '#1976d2'],
+		['classifier', _('Layer 2 · Classifier & GeoIP'), '#7b1fa2'],
+		['routing', _('Layer 3 · Routing & Policies'), '#ed6c02']
+	];
+	var items = [];
+	steps.forEach(function(s, idx) {
+		var isAct = s[0] === active;
+		items.push(E('a', {
+			'href': L.url('admin', 'services', 'opengfw', s[0]),
+			'style': 'display:inline-block;padding:4px 10px;border-radius:14px;text-decoration:none;font-size:12px;font-weight:' + (isAct ? '700' : '500') + ';' +
+				(isAct ? ('background:' + s[2] + ';color:#fff;') : 'background:rgba(128,128,128,0.14);color:inherit;border:1px solid rgba(128,128,128,0.3);')
+		}, s[1]));
+		if (idx < steps.length - 1) {
+			items.push(E('span', { 'style': 'opacity:0.55;font-weight:700;' }, '→'));
+		}
+	});
+	return E('div', { 'style': 'display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:12px;' }, items);
+}
+
+function renderSummary(geo, dynEntries, autoEntries) {
 	var wlTotal = (geo.whitelist_ips || 0) + (geo.whitelist_domains || 0);
 	var blTotal = (geo.blacklist_ips || 0) + (geo.blacklist_domains || 0);
+	var autoTotal = Array.isArray(autoEntries) ? autoEntries.length : ((geo.auto_whitelist_ips || 0) + (geo.auto_blacklist_ips || 0));
 	var dynTotal = Array.isArray(dynEntries) ? dynEntries.length : 0;
 	return E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px;' }, [
 		statCard(_('Whitelist Total'), wlTotal + ' (' + (geo.whitelist_ips || 0) + ' ' + _('IP') + ' / ' + (geo.whitelist_domains || 0) + ' ' + _('Domain') + ')', '#2e7d32'),
 		statCard(_('Blacklist Total'), blTotal + ' (' + (geo.blacklist_ips || 0) + ' ' + _('IP') + ' / ' + (geo.blacklist_domains || 0) + ' ' + _('Domain') + ')', '#c62828'),
+		statCard(_('Layer 3 Auto-Added (Runtime)'), autoTotal, '#1976d2'),
 		statCard(_('Runtime Dynamic Blocklist'), dynTotal, '#ed6c02')
 	]);
 }
@@ -223,7 +247,7 @@ return view.extend({
 				var sumEl = document.getElementById('opengfw-lists-summary');
 				if (sumEl) {
 					sumEl.innerHTML = '';
-					sumEl.appendChild(renderSummary(res[0], res[1]));
+					sumEl.appendChild(renderSummary(res[0], res[1], res[2]));
 				}
 				var autoEl = document.getElementById('opengfw-lists-auto');
 				if (autoEl) {
@@ -240,9 +264,17 @@ return view.extend({
 
 		poll.add(refreshLive, 6);
 
+		// Page Header & Layer 0 Pipeline Indicator
+		var header = E('div', {}, [
+			E('h2', {}, _('Layer 0: Global Whitelist & Blacklist')),
+			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:8px;' },
+				_('Layer 0 executes FIRST before Layer 1 DPI detection, Layer 2 classification, and Layer 3 routing. Whitelisted traffic bypasses all inspection immediately; blacklisted traffic is dropped immediately.')),
+			renderLayerStepper('lists')
+		]);
+
 		// Quick Add Bar
 		var quickBox = E('div', { 'class': 'cbi-section', 'style': 'padding:12px 16px;' }, [
-			E('div', { 'id': 'opengfw-lists-summary', 'style': 'margin-bottom:12px;' }, renderSummary(geoStats, dynEntries)),
+			E('div', { 'id': 'opengfw-lists-summary', 'style': 'margin-bottom:12px;' }, renderSummary(geoStats, dynEntries, autoEntries)),
 			E('h3', { 'style': 'margin-top:4px;' }, _('Quick Add to Whitelist or Blacklist')),
 			E('p', { 'style': 'opacity:0.85;' }, _('Whitelist always has the highest priority and overrides Blacklist, dynamic blocklist, and all DPI protocol shields.')),
 			E('div', { 'style': 'display:flex; gap:8px; flex-wrap:wrap; align-items:center;' }, [
@@ -306,8 +338,7 @@ return view.extend({
 		]);
 
 		// Structured UCI Whitelist & Blacklist Tables
-		var m = new form.Map('opengfw', _('Whitelist & Blacklist'),
-			_('Manage global IP/CIDR and domain access lists. Whitelisted traffic bypasses all inspection and blocking; blacklisted traffic is dropped immediately.'));
+		var m = new form.Map('opengfw');
 
 		function addAccessGrid(secType, title, desc, withClients) {
 			var s = m.section(form.GridSection, secType, title, desc);
@@ -412,7 +443,7 @@ return view.extend({
 		]);
 
 		return m.render().then(function(mapEl) {
-			return E('div', {}, [quickBox, mapEl, bulkBox, autoBox, dynBox]);
+			return E('div', {}, [header, quickBox, mapEl, autoBox, bulkBox, dynBox]);
 		});
 	}
 });
