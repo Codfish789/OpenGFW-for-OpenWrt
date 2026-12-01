@@ -406,7 +406,13 @@ func (u *GeoUpdater) safeDialContext(ctx context.Context, network, address strin
 		}
 		return baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(dctx context.Context, dnet, daddr string) (net.Conn, error) {
+			return baseDial(dctx, dnet, daddr)
+		},
+	}
+	ips, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}

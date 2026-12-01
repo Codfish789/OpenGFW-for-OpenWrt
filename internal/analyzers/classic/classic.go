@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	"github.com/google/gopacket"
@@ -196,7 +197,70 @@ func decodeDNSAndFeedIntel(raw []byte, ctx pkganalyzer.Context) (props protocol.
 	if len(resolvedIPStrs) > 0 {
 		out["resolved_ips"] = resolvedIPStrs
 	}
+
+	// Detect DNS tunneling (iodine, dnstt, dnscat2, slipstream) on outbound DNS queries:
+	// long high-entropy base32/hex encoded subdomain labels bursting to the same base zone.
+	if !msg.QR && qname != "" && len(msg.Questions) > 0 {
+		if baseZone, maxLabelLen, ent, suspicious := inspectDNSTunnelQuery(qname); suspicious {
+			qtype := uint16(msg.Questions[0].Type)
+			detected := false
+			count := 1
+			if ctx.Intel != nil {
+				count, detected = ctx.Intel.RecordDNSTunnelQuery(ctx.Flow.SrcIP, baseZone, qtype, time.Now())
+			} else if maxLabelLen >= 48 && (qtype == 16 || qtype == 10) {
+				detected = true
+			}
+			out["tunnel_suspect"] = true
+			out["tunnel_detected"] = detected
+			out["tunnel_zone"] = baseZone
+			out["tunnel_count"] = count
+			out["tunnel_entropy"] = ent
+			if detected {
+				out["tunnel_reason"] = "high_entropy_dns_tunnel"
+			}
+		}
+	}
 	return out
+}
+
+func inspectDNSTunnelQuery(qname string) (baseZone string, maxLabel int, entropy float64, suspicious bool) {
+	q := strings.ToLower(strings.TrimSuffix(qname, "."))
+	if len(q) < 42 {
+		return "", 0, 0, false
+	}
+	// Exempt reverse DNS, DKIM/DMARC/ACME, and well-known CDN/cloud token domains.
+	for _, exempt := range []string{
+		".in-addr.arpa", ".ip6.arpa", "._domainkey.", "_dmarc.", "_acme-challenge.",
+		".akadns.net", ".akamaiedge.net", ".cloudfront.net", ".amazonaws.com",
+		".msedge.net", ".googleapis.com", ".cloudflare.net", ".fastly.net",
+		".aliyuncs.com", ".alikunlun.com", ".qcloudcdn.com", ".bytedns.net",
+	} {
+		if strings.Contains(q, exempt) {
+			return "", 0, 0, false
+		}
+	}
+	parts := strings.Split(q, ".")
+	if len(parts) < 3 {
+		return "", 0, 0, false
+	}
+	baseZone = parts[len(parts)-2] + "." + parts[len(parts)-1]
+	// Inspect subdomain labels (everything before baseZone).
+	var encodedBuf strings.Builder
+	for _, lbl := range parts[:len(parts)-2] {
+		if len(lbl) > maxLabel {
+			maxLabel = len(lbl)
+		}
+		encodedBuf.WriteString(lbl)
+	}
+	sub := encodedBuf.String()
+	if len(sub) < 32 {
+		return baseZone, maxLabel, 0, false
+	}
+	entropy = tlsanalyzer.ShannonEntropy([]byte(sub))
+	if (maxLabel >= 32 && entropy >= 3.6) || (len(sub) >= 52 && entropy >= 3.8) {
+		return baseZone, maxLabel, entropy, true
+	}
+	return baseZone, maxLabel, entropy, false
 }
 
 // ============================================================================
@@ -225,6 +289,7 @@ type httpStream struct {
 var httpMethods = [][]byte{
 	[]byte("GET "), []byte("POST "), []byte("HEAD "), []byte("PUT "),
 	[]byte("DELETE "), []byte("OPTIONS "), []byte("CONNECT "), []byte("PATCH "),
+	[]byte("SSTP_DUPLEX_POST "),
 }
 
 func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -296,21 +361,32 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 			}
 		}
 		isNaiveProxy := isConnect && (headers["padding"] != "" || headers["proxy-authorization"] != "")
+		lp := strings.ToLower(path)
+		isSoftEther := (method == "POST" || method == "GET") && (strings.HasPrefix(lp, "/vpnsvc/connect.cgi") || strings.HasPrefix(lp, "/vpnsvc/vpn.cgi"))
+		isSSTP := method == "SSTP_DUPLEX_POST" || strings.Contains(lp, "/sra_{ba195980-cd49-458b-9e23-c84ee0adcd75}/")
+		isAnyConnect := headers["x-cstp-version"] != "" || headers["x-cstp-address"] != "" || strings.HasPrefix(lp, "/cscosslc/tunnel")
+		isTailscaleDERP := strings.EqualFold(upgrade, "derp") || (lp == "/derp" && upgrade != "")
+		isObfsHTTP := detectSimpleObfsHTTP(method, path, headers)
 
 		s.reqDone = true
 		s.cBuf = nil
 		return &protocol.PropUpdate{
 			Op: protocol.UpdateMerge,
 			Props: protocol.Props{
-				"valid":          true,
-				"method":         method,
-				"path":           path,
-				"host":           host,
-				"user_agent":     headers["user-agent"],
-				"is_websocket":   isWS,
-				"is_connect":     isConnect,
-				"is_xhttp":       isXHTTP,
-				"is_naive_proxy": isNaiveProxy,
+				"valid":             true,
+				"method":            method,
+				"path":              path,
+				"host":              host,
+				"user_agent":        headers["user-agent"],
+				"is_websocket":      isWS,
+				"is_connect":        isConnect,
+				"is_xhttp":          isXHTTP,
+				"is_naive_proxy":    isNaiveProxy,
+				"is_softether":      isSoftEther,
+				"is_sstp":           isSSTP,
+				"is_anyconnect":     isAnyConnect,
+				"is_tailscale_derp": isTailscaleDERP,
+				"is_obfs_http":      isObfsHTTP,
 				"req": protocol.Props{
 					"method":  method,
 					"path":    path,
@@ -391,6 +467,24 @@ func parseHTTPHeaders(lines []string) map[string]string {
 		}
 	}
 	return headers
+}
+
+// detectSimpleObfsHTTP identifies Shadowsocks simple-obfs HTTP obfuscation headers
+// (canonical GET / HTTP/1.1 with Upgrade: websocket, Connection: Upgrade, Content-Length > 0 on GET,
+// and missing Sec-WebSocket-Version/Origin headers that real browsers always emit).
+func detectSimpleObfsHTTP(method, path string, headers map[string]string) bool {
+	if method != "GET" || path != "/" {
+		return false
+	}
+	if !strings.EqualFold(headers["upgrade"], "websocket") || !strings.Contains(strings.ToLower(headers["connection"]), "upgrade") {
+		return false
+	}
+	if headers["content-length"] != "" && headers["sec-websocket-version"] == "" && headers["origin"] == "" {
+		if n, err := strconv.Atoi(headers["content-length"]); err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // detectXHTTP flags Xray XHTTP / SplitHTTP proxy transport heuristics:

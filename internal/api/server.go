@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"time"
@@ -41,8 +42,26 @@ type Controller struct {
 	Notifier      *notify.Dispatcher
 	ReloadFunc    func() error
 	GeoUpdateFunc func(context.Context) intel.GeoUpdateResult
+	OnModeChange  func(protocol.Mode)
 	OnBlockIP     func(net.IP, time.Duration)
 	OnUnblockIP   func(net.IP) bool
+}
+
+// readMemMetrics reads heap and OS memory usage via runtime/metrics without triggering
+// the global stop-the-world (STW) pause caused by runtime.ReadMemStats.
+func readMemMetrics() (heapAlloc, sysBytes uint64) {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples)
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		heapAlloc = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		sysBytes = samples[1].Value.Uint64()
+	}
+	return heapAlloc, sysBytes
 }
 
 // Server serves a lightweight JSON control API over Unix domain socket and/or loopback TCP
@@ -67,6 +86,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/healthz", s.handleHealthz)
 	mux.HandleFunc("/api/v1/status", s.handleStatus)
+	mux.HandleFunc("/api/v1/dashboard", s.handleDashboard)
 	mux.HandleFunc("/api/v1/metrics", s.handleMetrics)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/api/v1/audit", s.handleAudit)
@@ -166,7 +186,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) buildStatusPayload() map[string]any {
 	var mode protocol.Mode
 	if s.ctrl.Policy != nil {
 		if p := s.ctrl.Policy(); p != nil {
@@ -204,9 +224,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			}
 		}
 	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	writeJSON(w, http.StatusOK, map[string]any{
+	heapAlloc, sysBytes := readMemMetrics()
+	return map[string]any{
 		"running":                  true,
 		"pid":                      os.Getpid(),
 		"version":                  s.ctrl.Version,
@@ -222,9 +241,47 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"classifier_enabled_count": clsEnabledCount,
 		"notify":                   s.ctrl.Notifier.Stats(),
 		"in_warmup":                inWarmup,
-		"heap_alloc_bytes":         ms.HeapAlloc,
-		"sys_bytes":                ms.Sys,
+		"heap_alloc_bytes":         heapAlloc,
+		"sys_bytes":                sysBytes,
 		"goroutines":               runtime.NumGoroutine(),
+	}
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.buildStatusPayload())
+}
+
+// handleDashboard returns status, time-series points, and recent audit events in a single
+// batched RPC call to minimize rpcd/opengfwd process forks on embedded routers.
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	tsLimit, _ := strconv.Atoi(r.URL.Query().Get("ts_limit"))
+	if tsLimit <= 0 || tsLimit > 60 {
+		tsLimit = 30
+	}
+	auditLimit, _ := strconv.Atoi(r.URL.Query().Get("audit_limit"))
+	if auditLimit <= 0 || auditLimit > 100 {
+		auditLimit = 20
+	}
+	var pts []pkgaudit.TimeSeriesPoint
+	var events []pkgaudit.Event
+	if s.ctrl.Audit != nil {
+		pts = s.ctrl.Audit.TimeSeries(tsLimit)
+		if len(pts) == 0 {
+			s.ctrl.Audit.SampleNow()
+			pts = s.ctrl.Audit.TimeSeries(tsLimit)
+		}
+		events = s.ctrl.Audit.Recent(auditLimit, pkgaudit.Filter{})
+	}
+	if pts == nil {
+		pts = []pkgaudit.TimeSeriesPoint{}
+	}
+	if events == nil {
+		events = []pkgaudit.Event{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     s.buildStatusPayload(),
+		"timeseries": pts,
+		"events":     events,
 	})
 }
 
@@ -243,8 +300,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		dnsCacheSize = s.ctrl.Intel.DNSCacheSize()
 		blockedCount = len(s.ctrl.Intel.ListBlockedIPs())
 	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	heapAlloc, sysBytes := readMemMetrics()
 
 	var b strings.Builder
 	b.WriteString("# HELP opengfw_uptime_seconds Daemon uptime in seconds.\n")
@@ -290,10 +346,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	b.WriteString("opengfw_dynamic_blocklist_entries " + strconv.Itoa(blockedCount) + "\n")
 	b.WriteString("# HELP opengfw_go_heap_alloc_bytes Current Go heap allocation in bytes.\n")
 	b.WriteString("# TYPE opengfw_go_heap_alloc_bytes gauge\n")
-	b.WriteString("opengfw_go_heap_alloc_bytes " + strconv.FormatUint(ms.HeapAlloc, 10) + "\n")
+	b.WriteString("opengfw_go_heap_alloc_bytes " + strconv.FormatUint(heapAlloc, 10) + "\n")
 	b.WriteString("# HELP opengfw_go_sys_bytes Total bytes of memory obtained from the OS.\n")
 	b.WriteString("# TYPE opengfw_go_sys_bytes gauge\n")
-	b.WriteString("opengfw_go_sys_bytes " + strconv.FormatUint(ms.Sys, 10) + "\n")
+	b.WriteString("opengfw_go_sys_bytes " + strconv.FormatUint(sysBytes, 10) + "\n")
 	b.WriteString("# HELP opengfw_go_goroutines Number of live goroutines.\n")
 	b.WriteString("# TYPE opengfw_go_goroutines gauge\n")
 	b.WriteString("opengfw_go_goroutines " + strconv.Itoa(runtime.NumGoroutine()) + "\n")
@@ -364,6 +420,9 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 	if err := s.ctrl.Policy().SetMode(req.Mode); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if s.ctrl.OnModeChange != nil {
+		s.ctrl.OnModeChange(req.Mode)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": req.Mode})
 }

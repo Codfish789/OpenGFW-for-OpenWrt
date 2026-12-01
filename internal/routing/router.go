@@ -91,10 +91,30 @@ func (m *Manager) ApplyTargets(targets []protocol.WANTarget) error {
 	if err := m.backend.SyncTargetChain(normalized); err != nil {
 		return fmt.Errorf("sync PBR routing chain: %w", err)
 	}
+	// Clean up stale ip rules / sets for targets that were removed during hot-reload.
+	var removed []protocol.WANTarget
+	for oldName, oldTarget := range m.targets {
+		if _, stillPresent := nextTargets[oldName]; !stillPresent {
+			removed = append(removed, oldTarget)
+		}
+	}
+	if len(removed) > 0 {
+		// Remove stale dynamic entries from memory map for deleted targets.
+		for k, e := range m.entries {
+			if _, ok := nextTargets[e.Target]; !ok {
+				delete(m.entries, k)
+			}
+		}
+		if cleaner, ok := m.backend.(interface{ RemoveStaleTargets([]protocol.WANTarget) }); ok {
+			cleaner.RemoveStaleTargets(removed)
+		}
+	}
 	m.targets = nextTargets
 	m.order = nextOrder
 	return nil
 }
+
+const maxDynamicEntries = 8192
 
 func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName string) (uint32, bool, error) {
 	m.mu.Lock()
@@ -120,8 +140,6 @@ func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName 
 	if existing, ok := m.entries[compound]; ok && existing.ExpiresAt.Sub(now) > target.TTL/2 {
 		return target.Mark, target.ResetTCPOnReroute && meta.Proto == protocol.ProtoTCP, nil
 	}
-
-const maxDynamicEntries = 8192
 
 	if err := m.backend.AddDynamicEntry(target, key, isIPv6, target.TTL); err != nil {
 		return 0, false, err

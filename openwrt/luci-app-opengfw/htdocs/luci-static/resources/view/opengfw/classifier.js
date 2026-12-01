@@ -206,7 +206,7 @@ return view.extend({
 		var m = new form.Map('opengfw');
 
 		var cs = m.section(form.GridSection, 'classifier_rule', _('Layer 2 Classification Rules (Evaluated in Order)'),
-			_('By default, "circumvention" matches ONLY mainstream circumvention protocols (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Mieru, Trojan, FET, UDP-FET, WireGuard) and whitelists domestic CN IPs via GeoIP Exclude = cn. Legacy/GFW-cracked protocols (SOCKS, HTTP CONNECT, OpenVPN, IPsec, SSH) are excluded from circumvention and placed in "other".'));
+			_('By default, "circumvention" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in "other".'));
 		cs.addremove = true;
 		cs.anonymous = false;
 		cs.sortable = true;
@@ -227,7 +227,7 @@ return view.extend({
 		o.placeholder = 'circumvention / accelerator / other / custom';
 
 		o = cs.option(form.Value, 'protocols', _('Layer 1 Protocols (CSV)'));
-		o.placeholder = 'reality,hysteria2,tuic,anytls,xhttp,mieru,trojan,fet,udp_fet,wireguard';
+		o.placeholder = 'vless,reality,hysteria2,tuic,anytls,xhttp,mieru,trojan,obfs,tor,mtproto,dns_tunnel,fet,udp_fet,wireguard';
 
 		o = cs.option(form.Value, 'geoip_exclude', _('GeoIP Exclude (Whitelist)'));
 		o.placeholder = 'cn';

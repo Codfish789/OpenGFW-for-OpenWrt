@@ -18,14 +18,14 @@ flowchart LR
     PKT["LAN / WAN Traffic"] --> L0["Layer 0\nGlobal Access Lists\n(Static UCI/Files + Runtime Auto-List)"]
     L0 -- "Whitelisted" --> ALLOW["Immediate Allow (Fast-Path)"]
     L0 -- "Blacklisted" --> BLOCK0["Immediate Block"]
-    L0 -- "Unmatched" --> L1["Layer 1\nProtocol Detection\n(On-Demand 16 Protocol Analyzers)"]
+    L0 -- "Unmatched" --> L1["Layer 1\n2-Stage Protocol Detection\n(Shared TLS/QUIC Parser + 21 Modules / 30+ Protocols)"]
     L1 --> L2["Layer 2\nProgrammable Classifier & GeoIP/GeoSite\n(Circumvention / Accelerator / Other / Custom)"]
     L2 --> L3["Layer 3\nRouting & Policies\n(Block / Multi-WAN / Gateway IP / Allow / Audit)"]
     L3 -. "Optional auto_list feedback" .-> L0
 ```
 
 - **Layer 0 — Global Access Lists**: Executes first before all DPI layers. Supports IPv4/IPv6, CIDR, directional `src:` / `dst:` prefixes, wildcard (`*.example.com`) and exact (`full:`) domains via UCI tables, bulk files (`/etc/opengfw/whitelist.txt`, `/etc/opengfw/blacklist.txt`), and Layer-3 runtime auto-added entries (with built-in protection against blacklisting loopback or router-local IPs).
-- **Layer 1 — Selective Protocol Detection**: Leverages first-hop DNS snooping, bidirectional stream state machines, and RFC 9001/9369 QUIC Initial decryption. Only analyzers referenced by active policy and enabled Layer-2 classifier rules are instantiated.
+- **Layer 1 — Two-Stage Protocol Detection**: Uses a **Stage-1 Shared Parser (`dns`, `tls`, `quic`, `http`, parsing/decrypting once per flow into `SharedFlowState`) → Stage-2 Specialized Detectors** pipeline to eliminate redundant parsing overhead. Combines first-hop DNS snooping, async non-blocking upstream verification, cross-flow endpoint risk fusion, and 21 detector modules covering 30+ proxy, VPN, and accelerator protocols.
 - **Layer 2 — Programmable Classifier & Auto-Updating GeoIP/GeoSite**: Ships with `circumvention` (mainstream proxy protocols only, domestic CN IPs whitelisted by default), `accelerator`, and `other`, with full customization by protocol, GeoIP country/category, GeoSite tag, domain, and CIDR. Features a unified `O(log M)` disjoint flat interval GeoIP index, scheduled HTTPS updates, and interactive IP lookup.
 - **Layer 3 — Routing, Enforcement & Optional Auto-List**: Supports `block`/`drop` (with TCP RST), `route` (Multi-WAN interface or LAN side-router `gateway_ip` PBR + zero-reconnect Pre-Route DNS-to-PBR), `modify` (DNS sinkhole), `allow`, and non-disruptive `audit` mode. Rules can optionally feed matched source or destination IPs back into Layer 0 (`auto_list`).
 
@@ -35,14 +35,16 @@ flowchart LR
 
 | Category / Analyzer | Target Protocols | Detection Mechanism |
 |---|---|---|
-| **Game Accelerators (Anti-FP)** (`game_accel`) | NetEase UU, Leigod, Qiyou, XunYou, Biubiu, Tencent, GearUP, ExitLag, Mudfish, Raw KCP, RakNet, Steam SDR, Discord Voice | DNS-verified vendor classifier + wire-level magic headers + small symmetric game tick exemption |
-| **VLESS + REALITY** (`reality`) | VLESS+REALITY, SNI-spoofing TLS 1.3 | Live DNS–SNI–IP correlation + protected upstream verification + shared-CDN/accelerator protection + TLS 1.3 32B SessionID entropy + `ServerHello` / `JA4S` |
-| **Hysteria 2 & TUIC** (`hysteria2`, `tuic`) | Hysteria 2 (QUIC / Salamander / Port-Hopping), TUIC v4/v5 | Pure-Go RFC 9001/9369 QUIC Initial decryption (SNI/ALPN) + sliding-window UDP port-hopping + MTU-aware Salamander UDP-FET |
-| **AnyTLS / ShadowTLS v3** (`anytls`) | Padded TLS 1.3 proxy tunnels | Cross-segment TLS 1.3 ApplicationData padded burst tracker + SNI–IP anomaly (CDN-safe) |
+| **Game Accelerators (Anti-FP)** (`game_accel`) | NetEase UU, Leigod, Qiyou, XunYou, Biubiu, Tencent, GearUP, ExitLag, Mudfish, Gaming KCP, RakNet, Steam SDR, Discord Voice | DNS-verified vendor classifier + wire-level magic headers + compact game tick exemption (strictly separated from high-entropy proxy mKCP) |
+| **VLESS / XUDP / Vision / mKCP** (`vless`) | Raw VLESS (TCP / UDP / **XUDP `cmd=0x03`**), VLESS+TLS+XTLS-Vision, VLESS+TLS+XUDP, encrypted XHTTP/SplitHTTP, VLESS/VMess+mKCP (raw / wechat-video / dtls) | Deterministic 0-FP VLESS+XUDP wire parser (with protobuf Addons) + shared TLS Vision padding transition & multiplexed UDP-in-TLS clusters + paired TLS XHTTP correlation + proxy mKCP detection |
+| **VLESS + REALITY / ShadowTLS** (`reality`) | VLESS+REALITY (including port 443 & same-cloud VPS), ShadowTLS v3 | Async non-blocking DNS–SNI–IP correlation + TLS 1.3 32B SessionID entropy + forged Ed25519 cert flight sizing (`180..820B`, ECH & PSK-safe) + handshake/data RTT discontinuity |
+| **Hysteria 2 / TUIC / Juicity / MASQUE** (`hysteria2`, `tuic`) | Hysteria 2 (QUIC / Post-Quantum fragmented Initial / Salamander / Port-Hopping), TUIC v4/v5, Juicity, MASQUE | Shared pure-Go RFC 9001/9369 QUIC Initial decryption (contiguous CRYPTO reassembly + RFC 9221 `max_datagram_frame_size`) + delayed UDP port-hopping + stateful SRTP/uTP anti-FP exemption |
+| **AnyTLS / ShadowTLS v3** (`anytls`) | Padded TLS 1.3 proxy tunnels | Shared TLS record framing + same-flight padded bursts (covers own-domain port 443) + CDN protection |
 | **XHTTP / NaiveProxy** (`http`) | Xray XHTTP / SplitHTTP, NaiveProxy | Request/response `X-Padding` + UUID split-stream correlation + `CONNECT` padding |
-| **Fully Encrypted Streams** (`fet`, `udp_fet`, `mieru`) | Shadowsocks, SS-2022, raw VMess/VLESS, Mieru (TCP/UDP), AmneziaWG | Bit popcount + length-adaptive Shannon entropy + P2P/PCDN fan-out suppression + game/WebRTC/DTLS/STUN exemption |
-| **Trojan / TLS-in-TLS** (`trojan`) | Trojan, VMess+TLS, WS+TLS | Split-segment-safe TLS record tracker + post-handshake bidirectional turn-length state machine |
-| **VPN & Classic Proxies** (`wireguard`, `openvpn`, `ipsec`, `socks`, `ssh`) | WireGuard, AmneziaWG, OpenVPN (TCP/UDP), IPsec (IKEv1/v2 & NAT-T), L2TP, PPTP, SOCKS4/4a/5, HTTP CONNECT, SSH | Full bidirectional handshake and index-correlation state machines |
+| **Obfs / Tor / MTProto / DNS Tunnel** (`obfs`, `tor`, `mtproto`, `dns`) | Shadowsocks/Snell `simple-obfs` (HTTP/TLS), Tor (ORPort/Bridge TLS), Telegram MTProto FakeTLS, DNS Tunneling (iodine / dnstt) | Forged SessionTicket ClientHello + certless server reply, 514B Tor cell periodicity under constant AEAD overhead, 64B Obfuscated2-in-TLS FakeTLS, and high-entropy long-label DNS TXT/NULL/CNAME burst tracking |
+| **Fully Encrypted Streams** (`fet`, `udp_fet`, `mieru`) | Shadowsocks, SS-2022, raw VMess/VLESS, Mieru (TCP/UDP) | Bit popcount + length-adaptive Shannon entropy + P2P/PCDN fan-out suppression + stateful SRTP encrypted video (SSRC + monotonic seq) & BitTorrent uTP/DHT/game exemptions |
+| **Trojan / TLS-in-TLS** (`trojan`) | Trojan, VMess+TLS, WS/gRPC+TLS | Byte-0 aligned TLS framing + TLS 1.3 `NewSessionTicket` resilience + 12-turn sliding-window bidirectional burst sequence detector |
+| **Mainstream & Enterprise / Mesh VPNs** (`wireguard`, `openvpn`, `ipsec`, `http`) | WireGuard, **AmneziaWG (`S1/S2/Jc`)**, **Cloudflare WARP**, **Tailscale (Disco/DERP)**, **ZeroTier (VL1)**, OpenVPN (Classic / **`tls-crypt-v2`**), SoftEther, SSTP, Cisco AnyConnect, IPsec (IKEv1/v2 / NAT-T / **ESP** / **GRE**), L2TP, PPTP, SOCKS4/4a/5, HTTP CONNECT, SSH | Full bidirectional handshake, index/address-swap correlation state machines, and L3 IP tunnel (ESP proto 50 / GRE proto 47) inspection |
 
 ---
 

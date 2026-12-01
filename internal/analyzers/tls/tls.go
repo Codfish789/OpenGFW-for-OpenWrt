@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -25,35 +26,40 @@ const (
 	HandshakeClientHi = 0x01
 	HandshakeServerHi = 0x02
 
-	extServerName        = 0x0000
-	extSupportedGroups   = 0x000a
-	extECPointFormats    = 0x000b
-	extSignatureAlgs     = 0x000d
-	extALPN              = 0x0010
-	extSupportedVersions = 0x002b
-	extEncryptedClientHi = 0xfe0d
-	extEncryptedSNI      = 0xffce
+	extServerName          = 0x0000
+	extSupportedGroups     = 0x000a
+	extECPointFormats      = 0x000b
+	extSignatureAlgs       = 0x000d
+	extALPN                = 0x0010
+	extSupportedVersions   = 0x002b
+	extKeyShare            = 0x0033
+	extQUICTransportParams = 0x0039
+	extEncryptedClientHi   = 0xfe0d
+	extEncryptedSNI        = 0xffce
 
 	maxHandshakeBuffer = 16384
+	maxSharedPostHSRec = 40
 )
 
 // ClientHelloInfo holds parsed fields and JA3/JA4 fingerprints from a TLS ClientHello.
 type ClientHelloInfo struct {
-	LegacyVersion     uint16
-	SessionID         []byte
-	SessionIDEntropy  float64
-	CipherSuites      []uint16
-	Extensions        []uint16
-	SupportedGroups   []uint16
-	SignatureAlgs     []uint16
-	ECPointFormats    []uint8
-	SupportedVersions []uint16
-	SNI               string
-	ALPN              []string
-	HasECH            bool
-	HasESNI           bool
-	JA3               string
-	JA4               string
+	LegacyVersion       uint16
+	SessionID           []byte
+	SessionIDEntropy    float64
+	CipherSuites        []uint16
+	Extensions          []uint16
+	SupportedGroups     []uint16
+	SignatureAlgs       []uint16
+	KeyShareGroups      []uint16
+	ECPointFormats      []uint8
+	SupportedVersions   []uint16
+	QUICTransportParams []byte
+	SNI                 string
+	ALPN                []string
+	HasECH              bool
+	HasESNI             bool
+	JA3                 string
+	JA4                 string
 }
 
 // ServerHelloInfo holds parsed fields and JA4S fingerprint from a TLS ServerHello.
@@ -204,6 +210,30 @@ func ParseClientHello(b []byte) (ClientHelloInfo, bool) {
 				if 1+l <= len(extData) {
 					info.ECPointFormats = append(info.ECPointFormats, extData[1:1+l]...)
 				}
+			}
+		case extKeyShare:
+			if len(extData) >= 6 {
+				listLen := int(binary.BigEndian.Uint16(extData[0:2]))
+				if 2+listLen <= len(extData) {
+					kpos := 2
+					kend := 2 + listLen
+					for kpos+4 <= kend {
+						grp := binary.BigEndian.Uint16(extData[kpos : kpos+2])
+						klen := int(binary.BigEndian.Uint16(extData[kpos+2 : kpos+4]))
+						kpos += 4
+						if kpos+klen > kend {
+							break
+						}
+						if !isGREASE(grp) {
+							info.KeyShareGroups = append(info.KeyShareGroups, grp)
+						}
+						kpos += klen
+					}
+				}
+			}
+		case extQUICTransportParams:
+			if len(extData) > 0 && len(extData) <= 2048 {
+				info.QUICTransportParams = append([]byte(nil), extData...)
 			}
 		case extEncryptedClientHi:
 			info.HasECH = true
@@ -366,6 +396,11 @@ func sha256Trunc12(s string) string {
 	}
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:6])
+}
+
+// ComputeJA4QUIC computes the FoxIO JA4_q fingerprint ("q" prefix) for a QUIC ClientHello.
+func ComputeJA4QUIC(c ClientHelloInfo) string {
+	return computeJA4(c, "q")
 }
 
 // computeJA4 implements the FoxIO JA4 TLS client fingerprint specification.
@@ -541,25 +576,91 @@ func ExtractClientHelloFromRecords(buf []byte) (body []byte, needMore bool, inva
 	return ExtractHandshakeFromRecords(buf, HandshakeClientHi)
 }
 
-// Analyzer extracts TLS ClientHello + ServerHello attributes (SNI, ALPN, JA3, JA4, JA4S, ECH).
+// Analyzer extracts TLS ClientHello + ServerHello attributes (SNI, ALPN, JA3, JA4, JA4S, ECH)
+// and populates SharedFlowState.TLS ONCE per flow (including TLS 1.3 Server Cert-Flight size
+// and post-handshake ApplicationData record sizes/timestamps) for zero-duplication Stage-2 detectors.
 type Analyzer struct{}
 
 var _ pkganalyzer.TCPAnalyzer = (*Analyzer)(nil)
 
 func (a *Analyzer) Name() string   { return "tls" }
-func (a *Analyzer) ByteLimit() int { return maxHandshakeBuffer * 2 }
+func (a *Analyzer) ByteLimit() int { return 256 * 1024 }
 
 func (a *Analyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
 	return &stream{ctx: ctx}
 }
 
+type recordFramingTracker struct {
+	hdr    [5]byte
+	hLen   int
+	rem    int
+	curCT  byte
+	curLen int
+	bad    bool
+}
+
+type parsedTLSRec struct {
+	ct     byte
+	length int
+}
+
+func (t *recordFramingTracker) feed(data []byte) []parsedTLSRec {
+	if t.bad || len(data) == 0 {
+		return nil
+	}
+	var out []parsedTLSRec
+	for len(data) > 0 {
+		if t.rem > 0 {
+			n := t.rem
+			if n > len(data) {
+				n = len(data)
+			}
+			t.rem -= n
+			data = data[n:]
+			if t.rem == 0 {
+				out = append(out, parsedTLSRec{ct: t.curCT, length: t.curLen})
+			}
+			continue
+		}
+		need := 5 - t.hLen
+		if len(data) < need {
+			copy(t.hdr[t.hLen:], data)
+			t.hLen += len(data)
+			break
+		}
+		copy(t.hdr[t.hLen:], data[:need])
+		data = data[need:]
+		t.hLen = 0
+		ct := t.hdr[0]
+		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 || t.hdr[2] > 0x04 {
+			t.bad = true
+			break
+		}
+		recLen := int(binary.BigEndian.Uint16(t.hdr[3:5]))
+		if recLen == 0 || recLen > 18432 {
+			t.bad = true
+			break
+		}
+		t.curCT = ct
+		t.curLen = recLen
+		t.rem = recLen
+	}
+	return out
+}
+
 type stream struct {
-	ctx       pkganalyzer.Context
-	cBuf      []byte
-	sBuf      []byte
-	cDone     bool
-	sDone     bool
-	clientSID []byte
+	ctx            pkganalyzer.Context
+	cBuf           []byte
+	sBuf           []byte
+	cDone          bool
+	sDone          bool
+	clientPostHS   bool
+	clientSID      []byte
+	cTrack         recordFramingTracker
+	sTrack         recordFramingTracker
+	serverHSBytes  int
+	serverHSRecs   int
+	postHSCount    int
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -569,11 +670,20 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	if len(data) == 0 {
 		return nil, false
 	}
+	now := time.Now()
 
+	// Always advance directional TLS record framing trackers from byte 0 so Stage-2
+	// detectors never lose record alignment after fragmented ClientHello / ServerHello!
+	var recs []parsedTLSRec
 	if dir == pkganalyzer.DirClientToServer {
-		if s.cDone {
-			return nil, false
-		}
+		recs = s.cTrack.feed(data)
+	} else {
+		recs = s.sTrack.feed(data)
+	}
+
+	var upd *protocol.PropUpdate
+
+	if dir == pkganalyzer.DirClientToServer && !s.cDone {
 		if len(s.cBuf)+len(data) > maxHandshakeBuffer {
 			return nil, true
 		}
@@ -582,81 +692,155 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		if invalid {
 			return nil, true
 		}
-		if needMore {
-			return nil, false
-		}
-		ch, ok := ParseClientHello(body)
-		if !ok {
-			return nil, true
-		}
-		s.cDone = true
-		s.clientSID = ch.SessionID
-		s.cBuf = nil
+		if !needMore {
+			ch, ok := ParseClientHello(body)
+			if !ok {
+				return nil, true
+			}
+			s.cDone = true
+			s.clientSID = ch.SessionID
+			s.cBuf = nil
 
-		props := protocol.Props{
-			"valid":           true,
-			"sni":             ch.SNI,
-			"alpn":            ch.ALPN,
-			"ja3":             ch.JA3,
-			"ja4":             ch.JA4,
-			"ech":             ch.HasECH,
-			"esni":            ch.HasESNI,
-			"tls13":           ch.SupportsTLS13(),
-			"session_id_len":  len(ch.SessionID),
-			"session_entropy": ch.SessionIDEntropy,
-			"req": protocol.Props{
-				"sni":   ch.SNI,
-				"alpn":  ch.ALPN,
-				"ja3":   ch.JA3,
-				"ja4":   ch.JA4,
-				"ech":   ch.HasECH,
-				"tls13": ch.SupportsTLS13(),
-			},
+			if s.ctx.Shared != nil {
+				st := &s.ctx.Shared.TLS
+				st.ClientHelloParsed = true
+				st.SNI = ch.SNI
+				st.ALPN = ch.ALPN
+				st.JA3 = ch.JA3
+				st.JA4 = ch.JA4
+				st.TLS13 = ch.SupportsTLS13()
+				st.HasECH = ch.HasECH
+				st.HasESNI = ch.HasESNI
+				st.SessionID = ch.SessionID
+				st.SessionIDEntropy = ch.SessionIDEntropy
+				st.KeyShareGroups = ch.KeyShareGroups
+				st.CipherCount = len(ch.CipherSuites)
+				st.ExtCount = len(ch.Extensions)
+				st.Extensions = ch.Extensions
+				st.ClientHelloTime = now
+			}
+
+			upd = &protocol.PropUpdate{
+				Op: protocol.UpdateMerge,
+				Props: protocol.Props{
+					"valid":           true,
+					"sni":             ch.SNI,
+					"alpn":            ch.ALPN,
+					"ja3":             ch.JA3,
+					"ja4":             ch.JA4,
+					"ech":             ch.HasECH,
+					"esni":            ch.HasESNI,
+					"tls13":           ch.SupportsTLS13(),
+					"session_id_len":  len(ch.SessionID),
+					"session_entropy": ch.SessionIDEntropy,
+					"req": protocol.Props{
+						"sni":   ch.SNI,
+						"alpn":  ch.ALPN,
+						"ja3":   ch.JA3,
+						"ja4":   ch.JA4,
+						"ech":   ch.HasECH,
+						"tls13": ch.SupportsTLS13(),
+					},
+				},
+			}
 		}
-		// Keep stream active briefly until ServerHello arrives (or quota closes).
-		return &protocol.PropUpdate{Op: protocol.UpdateMerge, Props: props}, s.sDone
+	} else if dir == pkganalyzer.DirServerToClient && !s.sDone {
+		if len(s.sBuf)+len(data) <= maxHandshakeBuffer {
+			s.sBuf = append(s.sBuf, data...)
+			body, needMore, invalid := ExtractHandshakeFromRecords(s.sBuf, HandshakeServerHi)
+			if invalid {
+				s.sDone = true
+				s.sBuf = nil
+			} else if !needMore {
+				sh, ok := ParseServerHello(body)
+				s.sDone = true
+				s.sBuf = nil
+				if ok {
+					sidEcho := len(s.clientSID) > 0 && bytes.Equal(s.clientSID, sh.SessionID)
+					if s.ctx.Shared != nil {
+						st := &s.ctx.Shared.TLS
+						st.ServerHelloParsed = true
+						st.ServerTLS13 = sh.SelectedVersion == 0x0304
+						st.ServerSessionEcho = sidEcho
+						st.ServerCipher = sh.CipherSuite
+						st.JA4S = sh.JA4S
+						st.ServerHelloTime = now
+						if !st.ClientHelloTime.IsZero() {
+							st.HandshakeRTT = now.Sub(st.ClientHelloTime)
+						}
+					}
+					upd = &protocol.PropUpdate{
+						Op: protocol.UpdateMerge,
+						Props: protocol.Props{
+							"server_version":      fmt.Sprintf("0x%04x", sh.SelectedVersion),
+							"server_tls13":        sh.SelectedVersion == 0x0304,
+							"server_cipher":       fmt.Sprintf("0x%04x", sh.CipherSuite),
+							"server_session_echo": sidEcho,
+							"ja4s":                sh.JA4S,
+							"resp": protocol.Props{
+								"ja4s":     sh.JA4S,
+								"tls13":    sh.SelectedVersion == 0x0304,
+								"cipher":   fmt.Sprintf("0x%04x", sh.CipherSuite),
+								"sid_echo": sidEcho,
+							},
+						},
+					}
+				}
+			}
+		} else {
+			s.sDone = true
+			s.sBuf = nil
+		}
 	}
 
-	// Server -> Client: parse ServerHello for JA4S & negotiated TLS 1.3 telemetry.
-	if s.sDone {
-		return nil, false
+	// Record TLS 1.3 Server Certificate Flight size & post-handshake AppData profile into SharedFlowState.
+	if s.cDone && len(recs) > 0 {
+		for _, r := range recs {
+			if r.ct != RecordAppData {
+				continue
+			}
+			if dir == pkganalyzer.DirServerToClient && !s.clientPostHS {
+				s.serverHSBytes += r.length
+				s.serverHSRecs++
+				if s.ctx.Shared != nil {
+					s.ctx.Shared.TLS.ServerCertFlightBytes = s.serverHSBytes
+					s.ctx.Shared.TLS.ServerHSRecords = s.serverHSRecs
+				}
+				continue
+			}
+			if dir == pkganalyzer.DirClientToServer {
+				s.clientPostHS = true
+			}
+			s.postHSCount++
+			if s.ctx.Shared != nil {
+				st := &s.ctx.Shared.TLS
+				if dir == pkganalyzer.DirClientToServer {
+					st.ClientAppBytes += r.length
+				} else {
+					st.ServerAppBytes += r.length
+				}
+				if len(st.PostHSRecords) < maxSharedPostHSRec {
+					st.PostHSRecords = append(st.PostHSRecords, pkganalyzer.TLSRecordObs{
+						Dir:    dir,
+						Length: r.length,
+						Time:   now,
+					})
+				}
+			}
+		}
 	}
-	if len(s.sBuf)+len(data) > maxHandshakeBuffer {
-		s.sDone = true
-		return nil, s.cDone
-	}
-	s.sBuf = append(s.sBuf, data...)
-	body, needMore, invalid := ExtractHandshakeFromRecords(s.sBuf, HandshakeServerHi)
-	if invalid {
-		s.sDone = true
-		return nil, s.cDone
-	}
-	if needMore {
-		return nil, false
-	}
-	sh, ok := ParseServerHello(body)
-	if !ok {
-		s.sDone = true
-		return nil, s.cDone
-	}
-	s.sDone = true
-	s.sBuf = nil
 
-	sidEcho := len(s.clientSID) > 0 && bytes.Equal(s.clientSID, sh.SessionID)
-	props := protocol.Props{
-		"server_version":      fmt.Sprintf("0x%04x", sh.SelectedVersion),
-		"server_tls13":        sh.SelectedVersion == 0x0304,
-		"server_cipher":       fmt.Sprintf("0x%04x", sh.CipherSuite),
-		"server_session_echo": sidEcho,
-		"ja4s":                sh.JA4S,
-		"resp": protocol.Props{
-			"ja4s":    sh.JA4S,
-			"tls13":   sh.SelectedVersion == 0x0304,
-			"cipher":  fmt.Sprintf("0x%04x", sh.CipherSuite),
-			"sid_echo": sidEcho,
-		},
+	// Done once we have captured handshake + bounded post-handshake profile (or framing breaks).
+	done := false
+	if s.cDone && s.sDone {
+		if s.ctx.Shared == nil {
+			// Standalone unit test without SharedFlowState: finish immediately after ServerHello.
+			done = true
+		} else if s.postHSCount >= maxSharedPostHSRec || s.cTrack.bad || s.sTrack.bad {
+			done = true
+		}
 	}
-	return &protocol.PropUpdate{Op: protocol.UpdateMerge, Props: props}, s.cDone
+	return upd, done
 }
 
 func (s *stream) Close(_ bool) *protocol.PropUpdate {

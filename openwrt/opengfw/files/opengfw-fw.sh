@@ -67,6 +67,11 @@ apply_rules() {
 	WL_SRC_V6=""
 	config_load opengfw
 	config_get mode main mode "smart"
+	if [ -n "${OPENGFW_MODE_OVERRIDE:-}" ]; then
+		case "$OPENGFW_MODE_OVERRIDE" in
+			smart|audit|strict) mode="$OPENGFW_MODE_OVERRIDE" ;;
+		esac
+	fi
 	config_get fw_backend main firewall_backend "auto"
 	config_get_bool force_dns main force_local_dns 1
 	config_get_bool block_dot main block_dot_doq 1

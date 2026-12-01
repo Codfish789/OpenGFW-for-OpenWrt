@@ -127,16 +127,23 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	}
 
 	// 2. Wire-level game protocol signatures.
+	// Guard against VLESS/VMess mKCP (header=none) masquerading as game KCP:
+	// genuine gaming KCP uses compact tick frames (<= 650B) or moderate entropy, whereas
+	// overseas proxy mKCP tunnels blast >= 850B high-entropy (>= 6.6) bulk frames.
 	if IsRawKCP(payload) {
-		return &protocol.PropUpdate{
-			Op: protocol.UpdateReplace,
-			Props: protocol.Props{
-				"detected": true,
-				"vendor":   "kcp_game",
-				"category": "game_protocol",
-				"reason":   "kcp_wire_header",
-			},
-		}, true
+		isProxyMKCP := len(payload) >= 850 && tlsanalyzer.ShannonEntropy(payload[24:]) >= 6.6 &&
+			(s.ctx.Intel == nil || !s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP))
+		if !isProxyMKCP {
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateReplace,
+				Props: protocol.Props{
+					"detected": true,
+					"vendor":   "kcp_game",
+					"category": "game_protocol",
+					"reason":   "kcp_wire_header",
+				},
+			}, true
+		}
 	}
 	if IsRakNet(payload) {
 		return &protocol.PropUpdate{

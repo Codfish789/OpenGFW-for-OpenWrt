@@ -4,6 +4,7 @@ package analyzer
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -17,11 +18,83 @@ const (
 	DirServerToClient
 )
 
-// Context passes immutable stream metadata, logger, and shared intelligence to analyzers.
+// TLSRecordObs captures one observed post-handshake TLS ApplicationData record
+// with its direction, payload length, and observation timestamp (for Vision/XUDP/AnyTLS/ShadowTLS/Tor).
+type TLSRecordObs struct {
+	Dir    Direction
+	Length int
+	Time   time.Time
+}
+
+// SharedTLSState holds parsed TLS handshake & post-handshake framing data populated ONCE
+// per TCP flow by the Stage-1 TLS parser and consumed read-only by Stage-2 detectors
+// (REALITY, VLESS/Vision/XUDP, Trojan, AnyTLS, ShadowTLS, Tor, MTProto, GameAccel).
+type SharedTLSState struct {
+	ClientHelloParsed bool
+	ServerHelloParsed bool
+	SNI               string
+	ALPN              []string
+	JA3               string
+	JA4               string
+	JA4S              string
+	TLS13             bool
+	ServerTLS13       bool
+	HasECH            bool
+	HasESNI           bool
+	SessionID         []byte
+	SessionIDEntropy  float64
+	ServerSessionEcho bool
+	ServerCipher      uint16
+	KeyShareGroups    []uint16
+	CipherCount       int
+	ExtCount          int
+	Extensions        []uint16
+
+	// Handshake timing & server certificate flight telemetry (key for REALITY & ShadowTLS v3).
+	ClientHelloTime       time.Time
+	ServerHelloTime       time.Time
+	HandshakeRTT          time.Duration
+	ServerCertFlightBytes int // Total server 0x17 AppData bytes during TLS 1.3 handshake before client post-HS data
+	ServerHSRecords       int // Number of server 0x17 records during TLS 1.3 handshake
+
+	// Post-handshake ApplicationData record profile (bounded to first 40 records).
+	PostHSRecords []TLSRecordObs
+	ClientAppBytes int
+	ServerAppBytes int
+}
+
+// SharedQUICState holds parsed QUIC Initial & Transport Parameter metadata populated ONCE
+// per UDP flow by the Stage-1 QUIC parser and consumed read-only by Hysteria 2, TUIC, MASQUE, Juicity.
+type SharedQUICState struct {
+	InitialDecrypted   bool // At least one QUIC Initial packet decrypted (even if ClientHello is still fragmenting)
+	ClientHelloParsed  bool
+	Version            uint32
+	SNI                string
+	ALPN               []string
+	JA4Q               string
+	HasECH             bool
+	HasTransportParams bool
+	HasDatagram        bool
+	MaxDatagramSize    uint64
+	InitialMaxData     uint64
+	MaxIdleTimeout     uint64
+	DisableMigration   bool
+}
+
+// SharedFlowState is owned by a single DPI worker goroutine for one flow (lock-free)
+// and eliminates redundant multi-analyzer TLS/QUIC/entropy parsing.
+type SharedFlowState struct {
+	TLS  SharedTLSState
+	QUIC SharedQUICState
+}
+
+// Context passes immutable stream metadata, logger, shared intelligence, and
+// per-flow Stage-1 parsed state to analyzers.
 type Context struct {
 	Flow   protocol.FlowMeta
 	Logger *slog.Logger
 	Intel  intel.Hub
+	Shared *SharedFlowState
 }
 
 // Analyzer is the base contract implemented by every protocol detector.

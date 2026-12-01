@@ -528,6 +528,171 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 		})
 	}
 
+	// 9. 90 Adversarial Benign Flows: High-entropy 1200B SRTP Video, BitTorrent uTP, ECH TLS 1.3
+	for i := 0; i < 30; i++ {
+		// 1200B high-entropy SRTP video stream (constant SSRC + monotonic seq) -> MUST NOT FP!
+		srtpPkts := make([]corpusPacket, 4)
+		ssrc := uint32(0x10203040 + i)
+		for k := 0; k < 4; k++ {
+			p := make([]byte, 1200)
+			_, _ = rand.Read(p)
+			p[0] = 0x80
+			p[1] = 96
+			binary.BigEndian.PutUint16(p[2:4], uint16(500+k))
+			binary.BigEndian.PutUint32(p[4:8], uint32(500+k)*3000)
+			binary.BigEndian.PutUint32(p[8:12], ssrc)
+			srtpPkts[k] = corpusPacket{pkganalyzer.DirClientToServer, p}
+		}
+		corpus = append(corpus, corpusFlow{
+			name: "benign_srtp_video_1200b", isProxy: false, proto: protocol.ProtoUDP,
+			srcIP: clientIP, dstIP: net.ParseIP("198.51.100.210"), dstPort: uint16(50000 + i),
+			packets: srtpPkts,
+		})
+		// BitTorrent uTP (BEP-29) mid-stream ST_DATA + ST_STATE with constant conn_id & monotonic seq_nr -> MUST NOT FP!
+		utpA, utpB, utpC := make([]byte, 1200), make([]byte, 1200), make([]byte, 20)
+		_, _ = rand.Read(utpA)
+		_, _ = rand.Read(utpB)
+		_, _ = rand.Read(utpC)
+		connID := uint16(0x5000 + i)
+		utpA[0], utpA[1] = 0x01, 0x00
+		binary.BigEndian.PutUint16(utpA[2:4], connID)
+		binary.BigEndian.PutUint16(utpA[16:18], 100)
+		utpB[0], utpB[1] = 0x01, 0x00
+		binary.BigEndian.PutUint16(utpB[2:4], connID)
+		binary.BigEndian.PutUint16(utpB[16:18], 101)
+		utpC[0], utpC[1] = 0x21, 0x00
+		binary.BigEndian.PutUint16(utpC[2:4], connID+1)
+		binary.BigEndian.PutUint16(utpC[16:18], 50)
+		corpus = append(corpus, corpusFlow{
+			name: "benign_bittorrent_utp", isProxy: false, proto: protocol.ProtoUDP,
+			srcIP: clientIP, dstIP: net.ParseIP("198.51.100.211"), dstPort: uint16(6881 + i),
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, utpA},
+				{pkganalyzer.DirClientToServer, utpB},
+				{pkganalyzer.DirServerToClient, utpC},
+			},
+		})
+		// ECH (Encrypted Client Hello) outer SNI browsing -> MUST NOT FP!
+		chECH := buildTLS13ClientHelloWithECH("cloudflare-ech.com", true, false)
+		corpus = append(corpus, corpusFlow{
+			name: "benign_tls13_ech", isProxy: false, proto: protocol.ProtoTCP,
+			srcIP: clientIP, dstIP: net.ParseIP("198.51.100.212"), dstPort: 443,
+			packets: []corpusPacket{{pkganalyzer.DirClientToServer, chECH}},
+		})
+	}
+
+	// 10. 150 New Proxy / VPN Flows: VLESS+XUDP, VLESS+mKCP, REALITY-443 CertFlight, AmneziaWG S1/S2, WARP, OpenVPN tls-crypt-v2, obfs-tls, Tor, MTProto!
+	for i := 0; i < 20; i++ {
+		// Raw VLESS + XUDP (cmd=0x03)
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_vless_xudp_raw", isProxy: true, proto: protocol.ProtoTCP,
+			srcIP: clientIP, dstIP: vpsIP, dstPort: uint16(10080 + i),
+			packets: []corpusPacket{{pkganalyzer.DirClientToServer, buildRawVLESSXUDPPacket(0x03, 0x02, "dns.google", 53, "")}},
+		})
+		// VLESS + mKCP (large-MTU high-entropy raw KCP)
+		mkcp := make([]byte, 1240)
+		_, _ = rand.Read(mkcp)
+		binary.LittleEndian.PutUint32(mkcp[0:4], uint32(0x22334400+i))
+		mkcp[4], mkcp[5] = 81, 0
+		binary.LittleEndian.PutUint16(mkcp[6:8], 128)
+		binary.LittleEndian.PutUint32(mkcp[20:24], uint32(len(mkcp)-24))
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_vless_mkcp", isProxy: true, proto: protocol.ProtoUDP,
+			srcIP: clientIP, dstIP: vpsIP, dstPort: uint16(21000 + i),
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, mkcp},
+				{pkganalyzer.DirClientToServer, mkcp},
+				{pkganalyzer.DirClientToServer, mkcp},
+			},
+		})
+		// VLESS + REALITY on port 443 (bare IP + forged 520B Ed25519 cert flight)
+		chR := buildTLS13ClientHello("www.microsoft.com", []string{"h2"}, true)
+		sidR := chR[5+4+2+32+1 : 5+4+2+32+1+32]
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_vless_reality_443_cert", isProxy: true, proto: protocol.ProtoTCP,
+			srcIP: clientIP, dstIP: net.ParseIP("203.0.113.220"), dstPort: 443,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, chR},
+				{pkganalyzer.DirServerToClient, append(buildTLS13ServerHelloRecord(sidR), makeTLSAppData(520)...)},
+			},
+		})
+		// AmneziaWG with S1=29, S2=19, Jc=3
+		s1, s2 := 29, 19
+		awgC := make([]byte, s1+148)
+		_, _ = rand.Read(awgC)
+		binary.LittleEndian.PutUint32(awgC[s1+4:s1+8], uint32(0x55AA1000+i))
+		awgS := make([]byte, s2+92)
+		_, _ = rand.Read(awgS)
+		binary.LittleEndian.PutUint32(awgS[s2+8:s2+12], uint32(0x55AA1000+i))
+		junk := make([]byte, 80)
+		_, _ = rand.Read(junk)
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_amneziawg_s1s2", isProxy: true, proto: protocol.ProtoUDP,
+			srcIP: clientIP, dstIP: vpsIP, dstPort: uint16(51900 + i),
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, junk},
+				{pkganalyzer.DirClientToServer, awgC},
+				{pkganalyzer.DirServerToClient, awgS},
+			},
+		})
+		// Cloudflare WARP
+		wC := make([]byte, 148)
+		wC[0], wC[1], wC[2], wC[3] = 1, 0x05, 0x06, 0x07
+		binary.LittleEndian.PutUint32(wC[4:8], uint32(0x66BB2000+i))
+		wS := make([]byte, 92)
+		wS[0], wS[1], wS[2], wS[3] = 2, 0x05, 0x06, 0x07
+		binary.LittleEndian.PutUint32(wS[8:12], uint32(0x66BB2000+i))
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_cloudflare_warp", isProxy: true, proto: protocol.ProtoUDP,
+			srcIP: clientIP, dstIP: net.ParseIP("162.159.192.1"), dstPort: 2408,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, wC},
+				{pkganalyzer.DirServerToClient, wS},
+			},
+		})
+		// OpenVPN tls-crypt-v2
+		ov2C := make([]byte, 240)
+		_, _ = rand.Read(ov2C)
+		ov2C[0] = 10 << 3
+		ov2S := make([]byte, 64)
+		_, _ = rand.Read(ov2S)
+		ov2S[0] = 8 << 3
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_openvpn_tlscryptv2", isProxy: true, proto: protocol.ProtoUDP,
+			srcIP: clientIP, dstIP: vpsIP, dstPort: 1194,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, ov2C},
+				{pkganalyzer.DirServerToClient, ov2S},
+			},
+		})
+	}
+	for i := 0; i < 15; i++ {
+		// simple-obfs TLS
+		obRep := append(buildTLS12ServerHelloRecord(), 0x14, 0x03, 0x03, 0x00, 0x01, 0x01)
+		obRep = append(obRep, makeTLSAppData(96)...)
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_simple_obfs_tls", isProxy: true, proto: protocol.ProtoTCP,
+			srcIP: clientIP, dstIP: vpsIP, dstPort: 443,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, buildSimpleObfsTLSClientHello("www.bing.com", 96)},
+				{pkganalyzer.DirServerToClient, obRep},
+			},
+		})
+		// Tor 514B cells
+		corpus = append(corpus, corpusFlow{
+			name: "proxy_tor_tls_cells", isProxy: true, proto: protocol.ProtoTCP,
+			srcIP: clientIP, dstIP: vpsIP, dstPort: 9001,
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, makeTLSAppData(531)},
+				{pkganalyzer.DirServerToClient, makeTLSAppData(531)},
+				{pkganalyzer.DirClientToServer, makeTLSAppData(1045)},
+				{pkganalyzer.DirServerToClient, makeTLSAppData(531)},
+				{pkganalyzer.DirClientToServer, makeTLSAppData(531)},
+				{pkganalyzer.DirServerToClient, makeTLSAppData(1559)},
+			},
+		})
+	}
+
 	var tp, fp, tn, fn int
 	var fpSamples, fnSamples []string
 
@@ -541,7 +706,7 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 			SrcPort:  uint16(40000 + (idx % 20000)),
 			DstPort:  fl.dstPort,
 		}
-		ctx := pkganalyzer.Context{Flow: meta, Intel: hub}
+		ctx := pkganalyzer.Context{Flow: meta, Intel: hub, Shared: &pkganalyzer.SharedFlowState{}}
 		bag := make(protocol.PropertyBag)
 
 		blocked := false

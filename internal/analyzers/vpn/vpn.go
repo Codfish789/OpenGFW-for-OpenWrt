@@ -27,7 +27,7 @@ type WireGuardAnalyzer struct{}
 var _ pkganalyzer.UDPAnalyzer = (*WireGuardAnalyzer)(nil)
 
 func (a *WireGuardAnalyzer) Name() string   { return "wireguard" }
-func (a *WireGuardAnalyzer) ByteLimit() int { return 4096 }
+func (a *WireGuardAnalyzer) ByteLimit() int { return 8192 }
 
 func (a *WireGuardAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
 	return &wgStream{ctx: ctx}
@@ -40,19 +40,38 @@ type wgIndexSlot struct {
 }
 
 type wgStream struct {
-	ctx     pkganalyzer.Context
-	invalid int
-	awgPkts int
-	ring    [8]wgIndexSlot
-	ringPos int
+	ctx            pkganalyzer.Context
+	invalid        int
+	awgPkts        int
+	ring           [24]wgIndexSlot
+	ringPos        int
+	// Mid-stream WireGuard / Cloudflare WARP transport data validation:
+	// require >=2 packets with identical receiver_index, reserved bytes, and
+	// strictly monotonic 8-byte LE counter to guarantee zero false positives.
+	dataSeen       bool
+	dataIsWARP     bool
+	dataReserved   [3]byte
+	dataRecvIdx    uint32
+	dataLastCtr    uint64
+	dataCount      int
+	// Cloudflare WARP initiation tracking (non-zero 3-byte client routing ID in p[1:4]).
+	warpInitSeen   bool
+	warpInitSender uint32
+	warpInitRes    [3]byte
 }
 
 func (s *wgStream) recordIndex(idx uint32, dir pkganalyzer.Direction) {
+	if idx == 0 || idx == 0xffffffff || idx == 0x01000000 {
+		return
+	}
 	s.ring[s.ringPos] = wgIndexSlot{used: true, index: idx, dir: dir}
 	s.ringPos = (s.ringPos + 1) % len(s.ring)
 }
 
 func (s *wgStream) matchesOppositeIndex(idx uint32, dir pkganalyzer.Direction) bool {
+	if idx == 0 || idx == 0xffffffff || idx == 0x01000000 {
+		return false
+	}
 	for _, slot := range s.ring {
 		if slot.used && slot.index == idx && slot.dir != dir {
 			return true
@@ -61,36 +80,131 @@ func (s *wgStream) matchesOppositeIndex(idx uint32, dir pkganalyzer.Direction) b
 	return false
 }
 
-// tryAmneziaWG detects AmneziaWG obfuscated WireGuard handshakes:
-// clients may prepend Jc random junk UDP packets, then send an Initiation
-// (>= 148B, custom 4-byte H1 magic) with a random 32-bit sender_index at [4:8],
-// which the server echoes verbatim at [8:12] of its Response (>= 92B, custom H2).
+// isTailscaleDisco reports whether p begins with the deterministic 6-byte
+// Tailscale Disco control magic ("TS💬" = 54 53 f0 9f 92 ac) plus a 32-byte sender key.
+func isTailscaleDisco(p []byte) bool {
+	return len(p) >= 38 &&
+		p[0] == 0x54 && p[1] == 0x53 &&
+		p[2] == 0xf0 && p[3] == 0x9f &&
+		p[4] == 0x92 && p[5] == 0xac
+}
+
+// tryCloudflareWARP detects Cloudflare WARP WireGuard handshakes and mid-stream
+// transport data carrying a non-zero 3-byte client routing ID in header bytes [1:4].
+// WARP frequently runs on UDP 2408, 500, 1701, or 4500, so it runs before port skips.
+func (s *wgStream) tryCloudflareWARP(dir pkganalyzer.Direction, p []byte) (upd *protocol.PropUpdate, done bool, handled bool) {
+	if len(p) < 32 {
+		return nil, false, false
+	}
+	if p[1] == 0 && p[2] == 0 && p[3] == 0 {
+		return nil, false, false
+	}
+	switch p[0] {
+	case wgTypeInit:
+		if dir == pkganalyzer.DirClientToServer && len(p) == 148 {
+			sender := binary.LittleEndian.Uint32(p[4:8])
+			if sender != 0 && sender != 0xffffffff {
+				s.warpInitSeen = true
+				s.warpInitSender = sender
+				s.warpInitRes = [3]byte{p[1], p[2], p[3]}
+				s.recordIndex(sender, dir)
+				return nil, false, true
+			}
+		}
+	case wgTypeResp:
+		if dir == pkganalyzer.DirServerToClient && len(p) == 92 && s.warpInitSeen {
+			receiver := binary.LittleEndian.Uint32(p[8:12])
+			if receiver == s.warpInitSender {
+				return &protocol.PropUpdate{
+					Op: protocol.UpdateReplace,
+					Props: protocol.Props{
+						"detected":      true,
+						"variant":       "cloudflare_warp",
+						"message_type":  wgTypeResp,
+						"stage":         "handshake_response",
+						"index_matched": true,
+					},
+				}, true, true
+			}
+		}
+	case wgTypeData:
+		if len(p) >= 32 && len(p)%16 == 0 {
+			recv := binary.LittleEndian.Uint32(p[4:8])
+			ctr := binary.LittleEndian.Uint64(p[8:16])
+			res := [3]byte{p[1], p[2], p[3]}
+			if recv != 0 && recv != 0xffffffff {
+				if !s.dataSeen {
+					s.dataSeen = true
+					s.dataIsWARP = true
+					s.dataReserved = res
+					s.dataRecvIdx = recv
+					s.dataLastCtr = ctr
+					s.dataCount = 1
+					return nil, false, true
+				}
+				if s.dataIsWARP && s.dataReserved == res && s.dataRecvIdx == recv && ctr > s.dataLastCtr && ctr-s.dataLastCtr <= 256 {
+					s.dataLastCtr = ctr
+					s.dataCount++
+					if s.dataCount >= 3 {
+						return &protocol.PropUpdate{
+							Op: protocol.UpdateReplace,
+							Props: protocol.Props{
+								"detected":     true,
+								"variant":      "cloudflare_warp",
+								"message_type": wgTypeData,
+								"stage":        "transport_data",
+							},
+						}, true, true
+					}
+					return nil, false, true
+				}
+			}
+		}
+	}
+	return nil, false, false
+}
+
+// tryAmneziaWG detects AmneziaWG (1.0/1.5/2.0) obfuscated WireGuard handshakes:
+// clients may prepend Jc random junk UDP packets, then send an Initiation with
+// S1 random prefix bytes + 148B WG Initiation (custom 4-byte H1 magic) carrying
+// a 32-bit sender_index at [S1+4 : S1+8], which the server echoes verbatim at
+// [S2+8 : S2+12] of its Response (S2 random prefix bytes + 92B WG Response, custom H2).
 func (s *wgStream) tryAmneziaWG(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
 	switch s.ctx.Flow.DstPort {
 	case 53, 67, 68, 123, 161, 443, 500, 1701, 4500, 5353:
 		return nil, true
 	}
 	s.awgPkts++
-	if s.awgPkts > 12 {
+	if s.awgPkts > 24 {
 		return nil, true
 	}
 	if len(p) < 92 || len(p) > 1280 {
 		return nil, false
 	}
-	// Skip QUIC Long Header and DTLS handshakes.
-	if (p[0]&0x80) != 0 && len(p) >= 6 && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x01 {
+	// Skip QUIC Long Header (RFC 9000 v1 / v2) and DTLS handshakes.
+	if (p[0]&0x80) != 0 && len(p) >= 6 &&
+		((p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x01) ||
+			(p[1] == 0x6b && p[2] == 0x33 && p[3] == 0x43 && p[4] == 0xcf)) {
 		return nil, true
 	}
 	if dir == pkganalyzer.DirClientToServer && len(p) >= 148 {
-		sender := binary.LittleEndian.Uint32(p[4:8])
-		if sender != 0 && sender != 0xffffffff && sender != 0x01000000 {
-			s.recordIndex(sender, dir)
+		s1 := len(p) - 148
+		// Record exact AmneziaWG S1-prefixed sender_index (offset S1+4).
+		s.recordIndex(binary.LittleEndian.Uint32(p[s1+4:s1+8]), dir)
+		// Also record offset 4 when S1 > 0 to support H1-only / trailing-pad variants.
+		if s1 > 0 {
+			s.recordIndex(binary.LittleEndian.Uint32(p[4:8]), dir)
 		}
 		return nil, false
 	}
 	if dir == pkganalyzer.DirServerToClient && len(p) >= 92 {
-		receiver := binary.LittleEndian.Uint32(p[8:12])
-		if receiver != 0 && receiver != 0xffffffff && s.matchesOppositeIndex(receiver, dir) {
+		s2 := len(p) - 92
+		receiverAtS2 := binary.LittleEndian.Uint32(p[s2+8 : s2+12])
+		matched := s.matchesOppositeIndex(receiverAtS2, dir)
+		if !matched && s2 > 0 {
+			matched = s.matchesOppositeIndex(binary.LittleEndian.Uint32(p[8:12]), dir)
+		}
+		if matched {
 			return &protocol.PropUpdate{
 				Op: protocol.UpdateReplace,
 				Props: protocol.Props{
@@ -98,6 +212,7 @@ func (s *wgStream) tryAmneziaWG(dir pkganalyzer.Direction, p []byte) (*protocol.
 					"variant":       "amneziawg",
 					"stage":         "handshake_response",
 					"index_matched": true,
+					"s2_padding":    s2,
 				},
 			}, true
 		}
@@ -111,7 +226,25 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 			return nil, true
 		}
 	}
-	if len(p) < 16 || p[1] != 0 || p[2] != 0 || p[3] != 0 {
+	if isTailscaleDisco(p) {
+		return &protocol.PropUpdate{
+			Op: protocol.UpdateReplace,
+			Props: protocol.Props{
+				"detected": true,
+				"variant":  "tailscale_disco",
+				"stage":    "disco_control",
+			},
+		}, true
+	}
+	if len(p) < 16 {
+		return s.tryAmneziaWG(dir, p)
+	}
+	// Check Cloudflare WARP (non-zero 3-byte client routing ID in reserved bytes [1:4])
+	// and also handle WARP server responses whose reserved bytes are zeroed.
+	if p[1] != 0 || p[2] != 0 || p[3] != 0 {
+		if upd, done, handled := s.tryCloudflareWARP(dir, p); handled {
+			return upd, done
+		}
 		return s.tryAmneziaWG(dir, p)
 	}
 	msgType := p[0]
@@ -134,7 +267,12 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		receiver := binary.LittleEndian.Uint32(p[8:12])
 		s.recordIndex(sender, dir)
 		props["stage"] = "handshake_response"
-		props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
+		if s.warpInitSeen && receiver == s.warpInitSender {
+			props["variant"] = "cloudflare_warp"
+			props["index_matched"] = true
+		} else {
+			props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
+		}
 	case wgTypeCookie:
 		if len(p) != 64 {
 			return s.tryAmneziaWG(dir, p)
@@ -145,15 +283,39 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 			return s.tryAmneziaWG(dir, p)
 		}
 		receiver := binary.LittleEndian.Uint32(p[4:8])
+		ctr := binary.LittleEndian.Uint64(p[8:16])
+		matched := s.matchesOppositeIndex(receiver, dir)
+		if !matched {
+			// Mid-stream WireGuard transport data without prior handshake:
+			// require >=2 packets with identical receiver_index and strictly
+			// monotonic 8-byte LE counter to prevent single-packet FPs.
+			if !s.dataSeen || s.dataIsWARP || s.dataRecvIdx != receiver {
+				s.dataSeen = true
+				s.dataIsWARP = false
+				s.dataRecvIdx = receiver
+				s.dataLastCtr = ctr
+				s.dataCount = 1
+				return nil, false
+			}
+			if ctr > s.dataLastCtr && ctr-s.dataLastCtr <= 1024 {
+				s.dataLastCtr = ctr
+				s.dataCount++
+			} else {
+				return s.tryAmneziaWG(dir, p)
+			}
+			if s.dataCount < 2 {
+				return nil, false
+			}
+		}
 		props["stage"] = "transport_data"
-		props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
+		props["index_matched"] = matched
 	default:
 		return s.tryAmneziaWG(dir, p)
 	}
 
 	s.invalid = 0
 	// Keep listening briefly after handshake_initiation so handshake_response can confirm
-	// index_matched (bounded by ByteLimit=4096); stop immediately on response/cookie/data.
+	// index_matched (bounded by ByteLimit=16384); stop immediately on response/cookie/data.
 	done := msgType != wgTypeInit
 	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: props}, done
 }
@@ -198,9 +360,19 @@ func isOpenVPNValidOpcode(op byte) bool {
 type ovpnUDPStream struct {
 	ctx        pkganalyzer.Context
 	sawCReset  bool
+	cOp        byte
+	cSessionID [8]byte
+	cNonZeroID bool
 	sawSReset  bool
 	pkts       int
 	confirmed  bool
+}
+
+func isNonZero8(b []byte) bool {
+	if len(b) < 8 {
+		return false
+	}
+	return binary.BigEndian.Uint64(b[:8]) != 0
 }
 
 func (s *ovpnUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
@@ -209,12 +381,7 @@ func (s *ovpnUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pro
 			return nil, true
 		}
 	}
-	// OpenVPN UDP initial HARD_RESET control packets are compact (14..128 bytes)
-	// and always start with key_id == 0 (low 3 bits of byte 0).
-	if len(p) < 14 || len(p) > 128 {
-		return nil, true
-	}
-	if s.ctx.Flow.DstPort == 443 && len(p) > 100 {
+	if len(p) < 14 || len(p) > 1400 {
 		return nil, true
 	}
 	op := p[0] >> 3
@@ -224,8 +391,48 @@ func (s *ovpnUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pro
 	}
 	s.pkts++
 	if dir == pkganalyzer.DirClientToServer && isOpenVPNClientReset(op) && keyID == 0 {
+		if op == 10 {
+			// P_CONTROL_HARD_RESET_CLIENT_V3 (OpenVPN tls-crypt-v2):
+			// carries a Wrapped Client Key (WKC) + 2-byte trailing WKC length,
+			// so packets range from ~120B up to 1400B.
+			if len(p) < 54 || !isNonZero8(p[1:9]) {
+				return nil, true
+			}
+			if s.ctx.Flow.DstPort == 443 {
+				wkcLen := int(binary.BigEndian.Uint16(p[len(p)-2:]))
+				if wkcLen < 64 || wkcLen > len(p)-50 {
+					return nil, true
+				}
+			}
+		} else {
+			// Classic V1/V2, tls-auth, and tls-crypt v1 HARD_RESET packets are compact (14..128B).
+			if len(p) > 128 || (s.ctx.Flow.DstPort == 443 && len(p) > 100) {
+				return nil, true
+			}
+		}
 		s.sawCReset = true
+		s.cOp = op
+		copy(s.cSessionID[:], p[1:9])
+		s.cNonZeroID = isNonZero8(p[1:9])
 	} else if dir == pkganalyzer.DirServerToClient && s.sawCReset && isOpenVPNServerReset(op) && keyID == 0 {
+		// Server HARD_RESET never carries a WKC and stays compact (14..140B).
+		if len(p) > 140 {
+			return nil, true
+		}
+		if s.cOp == 10 {
+			// tls-crypt-v2 server reply is always P_CONTROL_HARD_RESET_SERVER_V2 (op=8)
+			// with its own non-zero 8-byte session_id distinct from the client's.
+			if op != 8 || len(p) < 26 || !isNonZero8(p[1:9]) {
+				return nil, true
+			}
+			var sID [8]byte
+			copy(sID[:], p[1:9])
+			if sID == s.cSessionID {
+				return nil, true
+			}
+		} else if len(p) > 128 {
+			return nil, true
+		}
 		s.sawSReset = true
 		s.confirmed = true
 	} else if !s.sawCReset {
@@ -233,14 +440,18 @@ func (s *ovpnUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pro
 	}
 
 	if s.confirmed {
+		props := protocol.Props{
+			"detected": true,
+			"proto":    "udp",
+			"opcode":   int(op),
+			"packets":  s.pkts,
+		}
+		if s.cOp == 10 {
+			props["tls_crypt_v2"] = true
+		}
 		return &protocol.PropUpdate{
-			Op: protocol.UpdateReplace,
-			Props: protocol.Props{
-				"detected": true,
-				"proto":    "udp",
-				"opcode":   int(op),
-				"packets":  s.pkts,
-			},
+			Op:    protocol.UpdateReplace,
+			Props: props,
 		}, true
 	}
 	return nil, s.pkts >= 12
@@ -251,6 +462,7 @@ func (s *ovpnUDPStream) Close(_ bool) *protocol.PropUpdate { return nil }
 type ovpnTCPStream struct {
 	ctx       pkganalyzer.Context
 	sawCReset bool
+	cOp       byte
 	bufC      []byte
 	bufS      []byte
 }
@@ -269,10 +481,15 @@ func (s *ovpnTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, dat
 		}
 		pktLen := int(binary.BigEndian.Uint16(s.bufC[0:2]))
 		op := s.bufC[2] >> 3
-		if pktLen < 14 || pktLen > 2048 || !isOpenVPNClientReset(op) {
+		keyID := s.bufC[2] & 0x07
+		if pktLen < 14 || pktLen > 2048 || keyID != 0 || !isOpenVPNClientReset(op) {
+			return nil, true
+		}
+		if op != 10 && pktLen > 160 {
 			return nil, true
 		}
 		s.sawCReset = true
+		s.cOp = op
 		return nil, false
 	}
 
@@ -288,16 +505,21 @@ func (s *ovpnTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, dat
 	}
 	pktLen := int(binary.BigEndian.Uint16(s.bufS[0:2]))
 	op := s.bufS[2] >> 3
-	if pktLen < 14 || pktLen > 2048 || !isOpenVPNServerReset(op) {
+	keyID := s.bufS[2] & 0x07
+	if pktLen < 14 || pktLen > 256 || keyID != 0 || !isOpenVPNServerReset(op) {
 		return nil, true
 	}
+	props := protocol.Props{
+		"detected": true,
+		"proto":    "tcp",
+		"opcode":   int(op),
+	}
+	if s.cOp == 10 {
+		props["tls_crypt_v2"] = true
+	}
 	return &protocol.PropUpdate{
-		Op: protocol.UpdateReplace,
-		Props: protocol.Props{
-			"detected": true,
-			"proto":    "tcp",
-			"opcode":   int(op),
-		},
+		Op:    protocol.UpdateReplace,
+		Props: props,
 	}, true
 }
 
@@ -308,10 +530,11 @@ func (s *ovpnTCPStream) Close(_ bool) *protocol.PropUpdate {
 }
 
 // ============================================================================
-// IPsec / L2TP / PPTP Analyzer (UDP & TCP)
+// IPsec / L2TP / PPTP / ZeroTier Analyzer (UDP & TCP)
 // ============================================================================
 
-// IPsecAnalyzer detects IKEv1/IKEv2 (UDP 500 & NAT-T 4500), L2TP (UDP 1701), and PPTP (TCP 1723).
+// IPsecAnalyzer detects IKEv1/IKEv2 (UDP 500 & NAT-T 4500), L2TP (UDP 1701),
+// ZeroTier VL1 (UDP 9993 / P2P bidirectional 40-bit node address swap), and PPTP (TCP 1723).
 type IPsecAnalyzer struct{}
 
 var (
@@ -320,7 +543,7 @@ var (
 )
 
 func (a *IPsecAnalyzer) Name() string   { return "ipsec" }
-func (a *IPsecAnalyzer) ByteLimit() int { return 2048 }
+func (a *IPsecAnalyzer) ByteLimit() int { return 4096 }
 
 func (a *IPsecAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStream {
 	return &ipsecUDPStream{ctx: ctx}
@@ -331,18 +554,39 @@ func (a *IPsecAnalyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStr
 }
 
 type ipsecUDPStream struct {
-	ctx pkganalyzer.Context
+	ctx        pkganalyzer.Context
+	keepalives int
+	ztPkts     int
+	ztSeen     bool
+	ztCDst     [5]byte
+	ztCSrc     [5]byte
 }
 
-func (s *ipsecUDPStream) Feed(_ pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
-	// L2TPv2/v3 over UDP 1701: control bit + version 2 or 3.
+func isZero5(b [5]byte) bool {
+	return b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0
+}
+
+func (s *ipsecUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpdate, bool) {
+	// Skip RFC 3948 1-byte NAT-T keepalive packets (0xFF) instead of aborting early.
+	if len(p) == 1 && p[0] == 0xFF {
+		s.keepalives++
+		return nil, s.keepalives > 4
+	}
+
+	// L2TPv2/v3 over UDP 1701: control bit + version 2 or 3 (+ length check when L-bit set).
 	if s.ctx.Flow.DstPort == 1701 && len(p) >= 12 {
 		ver := p[1] & 0x0F
 		if (p[0]&0x80) != 0 && (ver == 2 || ver == 3) {
-			return &protocol.PropUpdate{
-				Op:    protocol.UpdateReplace,
-				Props: protocol.Props{"detected": true, "subtype": "l2tp", "version": int(ver)},
-			}, true
+			lengthOK := true
+			if (p[0] & 0x40) != 0 {
+				lengthOK = int(binary.BigEndian.Uint16(p[2:4])) == len(p)
+			}
+			if lengthOK {
+				return &protocol.PropUpdate{
+					Op:    protocol.UpdateReplace,
+					Props: protocol.Props{"detected": true, "subtype": "l2tp", "version": int(ver)},
+				}, true
+			}
 		}
 	}
 
@@ -372,7 +616,39 @@ func (s *ipsecUDPStream) Feed(_ pkganalyzer.Direction, p []byte) (*protocol.Prop
 			}, true
 		}
 	}
-	return nil, true
+
+	// ZeroTier VL1 deterministic bidirectional 40-bit node address swap (80-bit exact match).
+	// Header: [0:8] PacketID/IV, [8:13] DstAddr (5B), [13:18] SrcAddr (5B), [18] flags/hops (hops<=7).
+	switch s.ctx.Flow.DstPort {
+	case 53, 67, 68, 123, 161, 443, 500, 1701, 4500, 5353:
+		return nil, true
+	}
+	s.ztPkts++
+	if s.ztPkts > 6 || len(p) < 28 || (p[18]&0x1f) > 7 {
+		return nil, s.ztPkts > 6
+	}
+	var dstAddr, srcAddr [5]byte
+	copy(dstAddr[:], p[8:13])
+	copy(srcAddr[:], p[13:18])
+	if isZero5(dstAddr) || isZero5(srcAddr) || dstAddr == srcAddr {
+		return nil, s.ztPkts >= 6
+	}
+	if dir == pkganalyzer.DirClientToServer && !s.ztSeen {
+		s.ztSeen = true
+		s.ztCDst = dstAddr
+		s.ztCSrc = srcAddr
+		return nil, false
+	}
+	if dir == pkganalyzer.DirServerToClient && s.ztSeen && dstAddr == s.ztCSrc && srcAddr == s.ztCDst {
+		return &protocol.PropUpdate{
+			Op: protocol.UpdateReplace,
+			Props: protocol.Props{
+				"detected": true,
+				"subtype":  "zerotier",
+			},
+		}, true
+	}
+	return nil, s.ztPkts >= 6
 }
 
 func (s *ipsecUDPStream) Close(_ bool) *protocol.PropUpdate { return nil }

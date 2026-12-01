@@ -12,6 +12,13 @@ var callStatus = rpc.declare({
 	expect: {}
 });
 
+var callDashboard = rpc.declare({
+	object: 'opengfw',
+	method: 'dashboard',
+	params: ['limit'],
+	expect: {}
+});
+
 var callServiceAction = rpc.declare({
 	object: 'opengfw',
 	method: 'service_action',
@@ -272,7 +279,7 @@ function renderPipelineStrip(st) {
 			),
 			pipelineCard(
 				_('Layer 1 · Protocol Detection'),
-				'16 ' + _('protocols'),
+				'30+ ' + _('protocols'),
 				_('On-demand DPI analyzers & direct overrides'),
 				'#1976d2',
 				'layer1'
@@ -295,13 +302,31 @@ function renderPipelineStrip(st) {
 	]);
 }
 
+function fetchDashboard(limit) {
+	return callDashboard(limit).then(function(d) {
+		if (d && d.status) {
+			return [d.status, Array.isArray(d.timeseries) ? d.timeseries : []];
+		}
+		return Promise.all([
+			callStatus(),
+			callTimeSeries(limit).catch(function() { return []; })
+		]);
+	}).catch(function() {
+		return Promise.all([
+			callStatus(),
+			callTimeSeries(limit).catch(function() { return []; })
+		]);
+	});
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
-			callStatus(),
-			uci.load('opengfw'),
-			callTimeSeries(30).catch(function() { return []; })
-		]);
+			fetchDashboard(30),
+			uci.load('opengfw')
+		]).then(function(res) {
+			return [res[0][0], res[1], res[0][1]];
+		});
 	},
 
 	render: function(data) {
@@ -318,10 +343,7 @@ return view.extend({
 		]);
 
 		poll.add(function() {
-			return Promise.all([
-				callStatus(),
-				callTimeSeries(30).catch(function() { return []; })
-			]).then(function(res) {
+			return fetchDashboard(30).then(function(res) {
 				var el = document.getElementById('opengfw-status-box');
 				if (el) {
 					el.innerHTML = '';

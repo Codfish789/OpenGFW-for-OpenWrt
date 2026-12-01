@@ -118,13 +118,46 @@ func isKnownTCPProtocol(b []byte) bool {
 			return true
 		}
 	}
-	// SSH / SMB / SOCKS / RDP / MySQL / Redis / SMTP / FTP / BGP / BitTorrent
+	// SSH / SMB / SOCKS / RDP / PostgreSQL / MQTT / BGP / BitTorrent
 	if bytes.HasPrefix(b, []byte("SSH-")) ||
 		bytes.HasPrefix(b, []byte{0x00, 0x00}) ||
 		bytes.HasPrefix(b, []byte{0xfe, 'S', 'M', 'B'}) ||
 		(b[0] == 0x03 && b[1] == 0x00) || // TPKT / RDP
+		(len(b) >= 8 && bytes.Equal(b[:8], []byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f})) || // PostgreSQL SSLRequest
+		(len(b) >= 10 && b[0] == 0x10 && (bytes.Contains(b[:minInt(len(b), 16)], []byte("MQTT")) || bytes.Contains(b[:minInt(len(b), 16)], []byte("MQIsdp")))) || // MQTT CONNECT
 		(len(b) >= 19 && bytes.HasPrefix(b, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})) || // BGP-4 16-byte 0xFF marker
 		(len(b) >= 20 && b[0] == 19 && bytes.HasPrefix(b[1:], []byte("BitTorrent protocol"))) {
+		return true
+	}
+	return false
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// IsBitTorrentUTP validates a BEP-29 uTP (Micro Transport Protocol) 20-byte UDP header
+// so BitTorrent uTP streams are exempted on packet #1 without waiting for peer fan-out.
+func IsBitTorrentUTP(b []byte) bool {
+	if len(b) < 20 {
+		return false
+	}
+	ver := b[0] & 0x0F
+	pktType := b[0] >> 4
+	ext := b[1]
+	// RFC/BEP-29: version must be 1, type in {0=DATA,1=FIN,2=STATE,3=RESET,4=SYN}, ext in {0..3}.
+	if ver != 1 || pktType > 4 || ext > 3 {
+		return false
+	}
+	// SYN (4) and STATE (2) packets have strict compact structure: SYN is 20B (or small ext),
+	// and timestamp_diff_microseconds on SYN is always 0!
+	if pktType == 4 && len(b) <= 36 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+		return true
+	}
+	if pktType == 2 && len(b) >= 20 && len(b) <= 44 {
 		return true
 	}
 	return false
@@ -140,6 +173,14 @@ func isKnownUDPProtocol(b []byte) bool {
 	}
 	// BitTorrent Mainline DHT KRPC bencoded dictionary (d1:ad2:id... / d1:rd2:id...)
 	if len(b) >= 12 && (bytes.HasPrefix(b, []byte("d1:")) || bytes.HasPrefix(b, []byte("d2:"))) {
+		return true
+	}
+	// BitTorrent uTP (BEP-29) SYN/STATE header
+	if IsBitTorrentUTP(b) {
+		return true
+	}
+	// Tailscale Disco magic ("TS💬": 0x54 0x53 0xf0 0x9f 0x92 0xac — handled by wireguard/vpn analyzer)
+	if len(b) >= 38 && bytes.HasPrefix(b, []byte{0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac}) {
 		return true
 	}
 	// QUIC v1 / v2 / draft-29+ Long Header (bit7=1, bit6=1)
@@ -165,13 +206,16 @@ func isKnownUDPProtocol(b []byte) bool {
 	if len(b) == 48 && ((b[0]>>3)&0x07 == 3 || (b[0]>>3)&0x07 == 4) && ((b[0]&0x07) == 3 || (b[0]&0x07) == 4) {
 		return true
 	}
-	// Game / Accelerator wire protocols (Raw KCP, RakNet, Steam/Source, Discord Voice)
-	if gameaccel.IsRawKCP(b) || gameaccel.IsRakNet(b) || gameaccel.IsSteamOrSourceUDP(b) || gameaccel.IsDiscordVoiceDiscovery(b) {
+	// Game / Accelerator wire protocols (RakNet, Steam/Source, Discord Voice; Raw KCP only if game-sized
+	// so large-MTU overseas VLESS/VMess mKCP proxy tunnels are NOT mistakenly exempted!)
+	if gameaccel.IsRakNet(b) || gameaccel.IsSteamOrSourceUDP(b) || gameaccel.IsDiscordVoiceDiscovery(b) {
 		return true
 	}
-	// RTP/RTCP (version 2: top 2 bits == 10, payload type common range)
+	if gameaccel.IsRawKCP(b) && len(b) <= 600 {
+		return true
+	}
+	// RTP/RTCP moderate-entropy audio frames (high-entropy SRTP video is handled statefully via SSRC+seq below).
 	if len(b) >= 12 && (b[0]&0xC0) == 0x80 && (b[1]&0x7f) >= 96 && (b[1]&0x7f) <= 127 && len(b) <= 1350 {
-		// Only exempt moderate-entropy media frames, not 100% uniform high-entropy large tunnels.
 		if tlsanalyzer.ShannonEntropy(b) < 7.4 {
 			return true
 		}
@@ -311,6 +355,100 @@ func (a *UDPAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStrea
 	return &udpStream{ctx: ctx}
 }
 
+// UDPExemptTracker is a zero-allocation per-flow tracker shared by UDP-FET and
+// Hysteria 2 Salamander detectors to statefully identify high-entropy benign
+// UDP streams (SRTP encrypted video via constant SSRC + monotonic seq, and
+// mid-stream BitTorrent uTP BEP-29 via connection_id + monotonic seq_nr).
+type UDPExemptTracker struct {
+	srtpSet     bool
+	srtpSSRC    uint32
+	srtpLastSeq uint16
+	srtpHits    int
+
+	utpSet     bool
+	utpConnID  uint16
+	utpLastSeq uint16
+	utpHits    int
+}
+
+// Track inspects one UDP payload and returns (reason, true) once >=3 packets
+// structurally prove benign SRTP video or BitTorrent uTP.
+func (t *UDPExemptTracker) Track(p []byte) (string, bool) {
+	if t.trackSRTP(p) {
+		return "srtp_media_seq", true
+	}
+	if t.trackUTP(p) {
+		return "bittorrent_utp_seq", true
+	}
+	return "", false
+}
+
+func (t *UDPExemptTracker) trackSRTP(p []byte) bool {
+	if len(p) < 12 || (p[0]&0xC0) != 0x80 {
+		return false
+	}
+	pt := p[1] & 0x7F
+	if pt < 96 || pt > 127 {
+		return false
+	}
+	seq := uint16(p[2])<<8 | uint16(p[3])
+	ssrc := uint32(p[8])<<24 | uint32(p[9])<<16 | uint32(p[10])<<8 | uint32(p[11])
+	if ssrc == 0 {
+		return false
+	}
+	if !t.srtpSet {
+		t.srtpSet = true
+		t.srtpSSRC = ssrc
+		t.srtpLastSeq = seq
+		t.srtpHits = 1
+		return false
+	}
+	if ssrc == t.srtpSSRC {
+		diff := int16(seq - t.srtpLastSeq)
+		if diff > 0 && diff < 64 {
+			t.srtpLastSeq = seq
+			t.srtpHits++
+			return t.srtpHits >= 3
+		}
+	}
+	return false
+}
+
+func (t *UDPExemptTracker) trackUTP(p []byte) bool {
+	if len(p) < 20 {
+		return false
+	}
+	ver := p[0] & 0x0F
+	pktType := p[0] >> 4
+	ext := p[1]
+	if ver != 1 || pktType > 4 || ext > 3 {
+		return false
+	}
+	connID := uint16(p[2])<<8 | uint16(p[3])
+	seq := uint16(p[16])<<8 | uint16(p[17])
+	if !t.utpSet {
+		t.utpSet = true
+		t.utpConnID = connID
+		t.utpLastSeq = seq
+		t.utpHits = 1
+		return false
+	}
+	idMatch := connID == t.utpConnID || connID == t.utpConnID+1 || connID+1 == t.utpConnID
+	if idMatch {
+		if pktType == 2 { // ST_STATE ACK
+			t.utpHits++
+			return t.utpHits >= 3
+		}
+		diff := int16(seq - t.utpLastSeq)
+		if diff > 0 && diff < 64 {
+			t.utpLastSeq = seq
+			t.utpHits++
+			return t.utpHits >= 3
+		}
+	}
+	return false
+}
+
 type udpStream struct {
 	ctx              pkganalyzer.Context
 	pkts             int
@@ -321,6 +459,7 @@ type udpStream struct {
 	bidirectional    bool
 	sawClient        bool
 	sawServer        bool
+	exemptTracker    UDPExemptTracker
 }
 
 func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
@@ -366,10 +505,18 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	if len(payload) > s.maxPktLen {
 		s.maxPktLen = len(payload)
 	}
+	// Stateful SRTP video & BitTorrent uTP exemption (prevents 1200B high-entropy FPs).
+	if reason, ok := s.exemptTracker.Track(payload); ok {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"yes": false, "suspect": false, "known": true, "reason": reason},
+		}, true
+	}
 	// RFC 9000 QUIC 1-RTT Short Header invariant on UDP 443: bit7=0, bit6=1 (0x40..0x7F).
+	// Require 6 consecutive packets (vs 3) so random Salamander ciphertext cannot bypass by chance!
 	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 && (payload[0]&0xC0) == 0x40 {
 		s.quicShortHdrHits++
-		if s.pkts >= 3 && s.quicShortHdrHits == s.pkts {
+		if s.pkts >= 6 && s.quicShortHdrHits == s.pkts {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
 				Props: protocol.Props{"yes": false, "suspect": false, "known": true, "reason": "quic_1rtt_short_header"},
@@ -386,10 +533,9 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 		}, true
 	}
 
-	// Confirm UDP FET once at least 3 packets show full encryption.
-	// Anti-FP game discriminator: small encrypted game ticks (max <= 420B & avg <= 280B)
-	// are classified as `suspect` + `game_like` rather than hard `yes` in Smart mode.
-	if s.highEntHits >= 3 {
+	// Confirm UDP FET once at least 3 packets show full encryption (on UDP 443 wait until 6 pkts
+	// unless a packet clears the QUIC Short-Header prefix so normal mid-stream QUIC isn't tripped).
+	if s.highEntHits >= 3 && (s.ctx.Flow.DstPort != 443 || s.quicShortHdrHits < s.pkts || s.pkts >= 6) {
 		avgLen := s.totalBytes / s.pkts
 		gameLike := s.maxPktLen <= 420 && avgLen <= 280
 		yes := !gameLike
@@ -419,7 +565,7 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			},
 		}, true
 	}
-	if s.pkts >= 6 {
+	if s.pkts >= 8 {
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"yes": false, "suspect": false, "packets": s.pkts, "hits": s.highEntHits},

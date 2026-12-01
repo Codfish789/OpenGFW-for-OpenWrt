@@ -386,24 +386,80 @@ func CompileWithClassifier(
 		compiled = append(compiled, cr)
 	}
 
-	// Cross-layer guarantee: whenever REALITY, Hysteria 2, TUIC, AnyTLS, Game Accelerator
-	// correlation, or Pre-Route DNS-to-PBR is active, always activate the DNS analyzer so
-	// live DNS answers populate intel.Hub and distinguish accelerators from spoofed proxies.
-	_, needR := neededAnalyzers["reality"]
-	_, needH := neededAnalyzers["hysteria2"]
-	_, needT := neededAnalyzers["tuic"]
-	_, needA := neededAnalyzers["anytls"]
-	_, needG := neededAnalyzers["game_accel"]
-	if needR || needH || needT || needA || needG || hasPreRoute {
+	// Cross-layer guarantee:
+	//  1. Whenever Stage-2 TLS detectors (reality, vless, trojan, anytls, obfs, tor, mtproto, game_accel)
+	//     or Layer-0 domain whitelist/blacklist are active, activate Stage-1 `tls` parser ONCE so
+	//     SharedFlowState.TLS is populated and Layer-0 domain rules ALWAYS work on HTTPS!
+	//  2. Whenever Stage-2 QUIC detectors (hysteria2, tuic, vless) or Layer-0 domain lists are active,
+	//     activate Stage-1 `quic` parser ONCE so SharedFlowState.QUIC is populated and Layer-0 domain rules work on HTTP/3!
+	//  3. Whenever DNS-SNI correlation, dns_tunnel, or Pre-Route is active, activate `dns`.
+	hasDomainAccessLists := false
+	if intelHub != nil {
+		gs := intelHub.GeoStats()
+		hasDomainAccessLists = gs.WhitelistDomains > 0 || gs.BlacklistDomains > 0
+	}
+	needTLS := hasDomainAccessLists
+	for _, dep := range []string{"reality", "vless", "trojan", "anytls", "obfs", "tor", "mtproto", "game_accel"} {
+		if _, ok := neededAnalyzers[dep]; ok {
+			needTLS = true
+			break
+		}
+	}
+	if needTLS {
+		if a, ok := anMap["tls"]; ok {
+			neededAnalyzers["tls"] = a
+		}
+	}
+	needQUIC := hasDomainAccessLists
+	for _, dep := range []string{"hysteria2", "tuic", "vless"} {
+		if _, ok := neededAnalyzers[dep]; ok {
+			needQUIC = true
+			break
+		}
+	}
+	if needQUIC {
+		if a, ok := anMap["quic"]; ok {
+			neededAnalyzers["quic"] = a
+		}
+	}
+	if hasDomainAccessLists {
+		if a, ok := anMap["http"]; ok {
+			neededAnalyzers["http"] = a
+		}
+		if a, ok := anMap["dns"]; ok {
+			neededAnalyzers["dns"] = a
+		}
+	}
+	needDNS := hasPreRoute
+	for _, dep := range []string{"reality", "vless", "hysteria2", "tuic", "anytls", "game_accel", "dns_tunnel"} {
+		if _, ok := neededAnalyzers[dep]; ok {
+			needDNS = true
+			break
+		}
+	}
+	if needDNS {
 		if dnsA, ok := anMap["dns"]; ok {
 			neededAnalyzers["dns"] = dnsA
 		}
 	}
 
+	// Order activeList with Stage-1 shared parsers FIRST (`dns`, `tls`, `quic`, `http`) so
+	// forward iteration in tcpStream/udpStream ALWAYS populates SharedFlowState before Stage-2 detectors!
+	stage1Order := []string{"dns", "tls", "quic", "http"}
+	added := make(map[string]struct{}, len(neededAnalyzers))
 	activeList := make([]pkganalyzer.Analyzer, 0, len(neededAnalyzers))
+	for _, name := range stage1Order {
+		if a, ok := neededAnalyzers[name]; ok {
+			activeList = append(activeList, a)
+			added[name] = struct{}{}
+		}
+	}
 	for _, a := range availAnalyzers {
 		if _, ok := neededAnalyzers[a.Name()]; ok {
-			activeList = append(activeList, a)
+			if _, dup := added[a.Name()]; !dup {
+				activeList = append(activeList, a)
+				added[a.Name()] = struct{}{}
+			}
 		}
 	}
 
@@ -577,14 +633,11 @@ func extractObservedDomain(bag protocol.PropertyBag) string {
 	if bag == nil {
 		return ""
 	}
-	if p := bag["tls"]; p != nil {
-		if s := p.String("sni"); s != "" {
-			return s
-		}
-	}
-	if p := bag["quic"]; p != nil {
-		if s := p.String("sni"); s != "" {
-			return s
+	for _, key := range []string{"tls", "quic", "reality", "hysteria2", "tuic", "anytls", "vless"} {
+		if p := bag[key]; p != nil {
+			if s := p.String("sni"); s != "" {
+				return s
+			}
 		}
 	}
 	if p := bag["http"]; p != nil {
@@ -679,7 +732,8 @@ func (c *identCollector) Visit(node *ast.Node) {
 
 var preRouteDisallowedIDs = map[string]struct{}{
 	"classify": {},
-	"reality": {}, "hysteria2": {}, "tuic": {}, "anytls": {}, "mieru": {}, "game_accel": {},
+	"vless": {}, "reality": {}, "hysteria2": {}, "tuic": {}, "anytls": {}, "mieru": {}, "game_accel": {},
+	"obfs": {}, "tor": {}, "mtproto": {}, "dns_tunnel": {},
 	"fet": {}, "udp_fet": {}, "trojan": {}, "wireguard": {}, "openvpn": {}, "ipsec": {}, "l2tp": {},
 	"pptp": {}, "socks": {}, "ssh": {},
 	"port": {}, "port_in": {}, "proto": {},

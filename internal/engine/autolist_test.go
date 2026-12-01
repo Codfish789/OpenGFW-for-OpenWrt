@@ -110,7 +110,7 @@ func TestLayer3AutoAccessListEnforcementAndGuards(t *testing.T) {
 	if !hub.RemoveAutoAccessIP("blacklist", "dst", vps) || hub.IsBlacklistedIP(src, vps) {
 		t.Fatalf("RemoveAutoAccessIP failed for %s", vps)
 	}
-	// Safety guard M-6: loopback / router-local source IP must NEVER be auto-blacklisted.
+	// Safety guard: loopback / router-local source IP must NEVER be auto-blacklisted.
 	if hub.AddAutoAccessIP("blacklist", "src", net.ParseIP("127.0.0.1"), "test-guard", time.Hour) {
 		t.Fatalf("safety violation: loopback 127.0.0.1 was allowed in blacklist_src")
 	}

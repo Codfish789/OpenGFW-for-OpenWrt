@@ -16,6 +16,8 @@ type TransportProto uint8
 const (
 	ProtoTCP TransportProto = iota
 	ProtoUDP
+	ProtoESP
+	ProtoGRE
 )
 
 func (p TransportProto) String() string {
@@ -24,6 +26,10 @@ func (p TransportProto) String() string {
 		return "tcp"
 	case ProtoUDP:
 		return "udp"
+	case ProtoESP:
+		return "esp"
+	case ProtoGRE:
+		return "gre"
 	default:
 		return "unknown"
 	}

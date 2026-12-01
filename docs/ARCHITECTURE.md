@@ -12,7 +12,7 @@ flowchart TD
     W --> L0{"Layer 0: Access Lists\nStatic UCI/Files + Runtime Auto-List"}
     L0 -- "Whitelisted (IP/CIDR/Domain)" --> ALLOW["Accept & Offload to Kernel Fast-Path"]
     L0 -- "Blacklisted / Dynamic Block" --> DROP0["Block / TCP RST"]
-    L0 -- "Not Matched" --> L1["Layer 1: Selective Protocol Analyzers\n(DNS, TLS, QUIC, HTTP, REALITY, Hysteria 2, TUIC,\nAnyTLS, Mieru, Trojan, FET, VPN, Game Accel)"]
+    L0 -- "Not Matched" --> L1["Layer 1: 2-Stage Protocol Analyzers\n(Stage-1 Shared DNS/TLS/QUIC/HTTP -> Stage-2 21 Modules / 30+ Protocols)"]
     L1 --> INTEL["Cross-Layer Intel Hub\n(DNS-SNI-IP Cache, Port-Hop, O(log M) GeoIP, LRU GeoSite)"]
     L1 --> L2["Layer 2: Programmable Classifier\n(Ordered Rules: circumvention / accelerator / other / custom)"]
     INTEL --> L2
@@ -31,10 +31,11 @@ flowchart TD
    - Always evaluated first (at packet #1 for IPs/CIDRs and immediately upon SNI/Host/DNS extraction for domains).
    - **Priority order**: Global Whitelist (static + Layer-3 runtime) → Global Blacklist (static + Layer-3 runtime) → Runtime Dynamic Blocklist.
    - Built-in safety guards prevent auto-blacklisting loopback addresses, router interface IPs, private destination IPs, or any IP already whitelisted.
-2. **Layer 1 — Protocol Detection (`internal/analyzers/*`)**
-   - Runs bidirectional TCP reassembly (`gopacket/reassembly`) and bounded per-worker UDP LRU stream tracking.
-   - `policy.CompileWithClassifier` compiles only the analyzers referenced by active policy rules and enabled Layer-2 classifier rules, minimizing router CPU usage.
-   - `classic.DNSAnalyzer` passively captures `A`/`AAAA`/`CNAME` replies (including local `dnsmasq`/`AdGuardHome` responses) into `intel.Hub` to power DNS–SNI–IP verification and zero-reconnect DNS pre-routing.
+2. **Layer 1 — Two-Stage Protocol Detection (`internal/analyzers/*`)**
+   - **Stage-1 Shared Parsers (`dns`, `tls`, `quic`, `http`)** execute strictly first and populate per-flow lock-free `SharedFlowState` (`SharedTLSState`: SNI/ALPN/JA3/JA4/JA4S/ECH/ServerCertFlightBytes/PostHSRecords; `SharedQUICState`: InitialDecrypted/SNI/ALPN/JA4Q/RFC 9221 Transport Params) ONCE per flow, eliminating redundant multi-analyzer TLS/QUIC decryption and parsing.
+   - **Stage-2 Specialized Detectors** (`vless`, `reality`, `hysteria2`, `tuic`, `anytls`, `mieru`, `obfs`, `tor`, `mtproto`, `trojan`, `fet`, `udp_fet`, `wireguard`, `openvpn`, `ipsec`, `game_accel`, `socks`, `ssh`) consume `ctx.Shared` directly, alongside L3 ESP (proto 50) & GRE (proto 47) inspection in `worker.go`.
+   - Runs bidirectional TCP reassembly (`gopacket/reassembly`) and zero-alloc canonical bidirectional 5-tuple UDP LRU stream tracking (`udpFlowKey`), plus async non-blocking singleflight DNS/PTR verification (`intel.Hub`) so DPI workers never stall on network I/O.
+   - `policy.CompileWithClassifier` activates Stage-1 parsers whenever Layer-0 domain lists or Stage-2 detectors are active and compiles only the analyzers referenced by active policy rules and enabled Layer-2 classifier rules.
 3. **Layer 2 — Programmable Classifier & GeoIP/GeoSite (`internal/classifier`, `internal/intel/geodat.go`, `geoupdater.go`)**
    - Evaluates ordered classification rules combining Layer-1 detections, GeoIP include/exclude country & service categories, GeoSite `@attr`/`@!attr` tags, custom domains, CIDRs, and commercial game accelerator signatures.
    - **Unified `O(log M)` GeoIP Index**: Lazily parses V2Ray `geoip.dat` using a pure-Go protobuf wire decoder; upon reverse lookup (`LookupCodes`), merges all country/category CIDR sets via sweep-line into a single disjoint sorted IPv4/IPv6 flat interval index and releases raw protobuf payloads and per-code sets.

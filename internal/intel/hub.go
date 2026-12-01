@@ -107,6 +107,23 @@ type splitPairObs struct {
 	lastTouch time.Time
 }
 
+type tlsSplitObs struct {
+	sawUpload   bool
+	sawDownload bool
+	lastTouch   time.Time
+}
+
+type endpointRiskEntry struct {
+	signals   map[string]int // signalName -> max weight observed
+	flows     int
+	lastTouch time.Time
+}
+
+type dnsTunnelEntry struct {
+	hits      []time.Time
+	lastTouch time.Time
+}
+
 // Hub implements pkg/intel.Hub with strict memory bounds, concurrency caps,
 // startup warmup grace, offline IP/Domain lists, V2Ray geoip/geosite databases,
 // and runtime dynamic IP blocklisting.
@@ -119,15 +136,17 @@ type Hub struct {
 	localIfaceIPs map[string]struct{} // router's own interface IPs (protected from blacklist_src lockout)
 	verifySem     chan struct{}       // caps concurrent upstream lookups to prevent worker-starvation DoS
 
-	dnsMu         sync.RWMutex
-	ipIndex       map[string]*ipRecord
-	dynCDNPrefix  map[string]time.Time // /16 (IPv4) or /48 (IPv6) prefixes learned from local multi-tenant CDN DNS
+	dnsMu        sync.RWMutex
+	ipIndex      map[string]*ipRecord
+	dynCDNPrefix map[string]time.Time // /24 (IPv4) or /56 (IPv6) prefixes learned from local multi-tenant CDN DNS
 
-	verifyMu    sync.RWMutex
-	verifyCache map[string]*verifyEntry
+	verifyMu       sync.RWMutex
+	verifyCache    map[string]*verifyEntry
+	verifyInflight map[string]struct{}
 
-	ptrMu    sync.RWMutex
-	ptrCache map[string]*ptrEntry
+	ptrMu       sync.RWMutex
+	ptrCache    map[string]*ptrEntry
+	ptrInflight map[string]struct{}
 
 	akamaiPoPMu    sync.RWMutex
 	akamaiPoPZones map[string]*akamaiPoPEntry
@@ -143,6 +162,15 @@ type Hub struct {
 
 	splitMu    sync.Mutex
 	splitPairs map[string]splitPairObs
+
+	tlsSplitMu    sync.Mutex
+	tlsSplitPairs map[string]tlsSplitObs
+
+	endpointMu       sync.Mutex
+	endpointTrackers map[string]*endpointRiskEntry
+
+	dnsTunMu       sync.Mutex
+	dnsTunTrackers map[string]*dnsTunnelEntry
 
 	fanoutMu       sync.Mutex
 	fanoutTrackers map[string]*fanoutTracker
@@ -238,18 +266,23 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		resolver:      res,
 		cdnNets:       cdnNets,
 		localIfaceIPs: discoverLocalInterfaceIPs(),
-		verifySem:      make(chan struct{}, 8),
-		ipIndex:        make(map[string]*ipRecord, 256),
-		dynCDNPrefix:   make(map[string]time.Time, 64),
-		verifyCache:    make(map[string]*verifyEntry, 128),
-		ptrCache:       make(map[string]*ptrEntry, 128),
-		akamaiPoPZones: make(map[string]*akamaiPoPEntry, 64),
-		accelSessions:  make(map[string]accelSession, 32),
-		lookupCache:    make(map[string]*lookupEntry, 64),
-		hopTrackers:    make(map[string]*hopTracker, 128),
-		splitPairs:      make(map[string]splitPairObs, 64),
-		fanoutTrackers:  make(map[string]*fanoutTracker, 64),
-		udpSockTrackers: make(map[string]*fanoutTracker, 64),
+		verifySem:        make(chan struct{}, 8),
+		ipIndex:          make(map[string]*ipRecord, 256),
+		dynCDNPrefix:     make(map[string]time.Time, 64),
+		verifyCache:      make(map[string]*verifyEntry, 128),
+		verifyInflight:   make(map[string]struct{}, 16),
+		ptrCache:         make(map[string]*ptrEntry, 128),
+		ptrInflight:      make(map[string]struct{}, 16),
+		akamaiPoPZones:   make(map[string]*akamaiPoPEntry, 64),
+		accelSessions:    make(map[string]accelSession, 32),
+		lookupCache:      make(map[string]*lookupEntry, 64),
+		hopTrackers:      make(map[string]*hopTracker, 128),
+		splitPairs:       make(map[string]splitPairObs, 64),
+		tlsSplitPairs:    make(map[string]tlsSplitObs, 64),
+		endpointTrackers: make(map[string]*endpointRiskEntry, 128),
+		dnsTunTrackers:   make(map[string]*dnsTunnelEntry, 64),
+		fanoutTrackers:   make(map[string]*fanoutTracker, 64),
+		udpSockTrackers:  make(map[string]*fanoutTracker, 64),
 		ipLists:        make(map[string]*IPSet),
 		domainLists:    make(map[string]*DomainTrie),
 		geoLookupCache: make(map[string]pkgintel.IPGeoInfo, 256),
@@ -865,7 +898,9 @@ func (h *Hub) RecordDNS(domain string, ips []net.IP, ttl time.Duration) {
 		rec.domains[dom] = exp
 		rec.lastTouch = now
 		if isCDN {
-			if p := coarsePrefix(ip); p != "" && len(h.dynCDNPrefix) < 1024 {
+			// Learn tight /24 (IPv4) or /56 (IPv6) edge prefix rather than /16 (65,536 IPs)
+			// so unrelated VPS neighbors inside the same ISP/cloud /16 are never exempted.
+			if p := peerPrefix24(ip); p != "" && len(h.dynCDNPrefix) < 1024 {
 				h.dynCDNPrefix[p] = now.Add(6 * time.Hour)
 			}
 		}
@@ -957,8 +992,24 @@ func (h *Hub) VerifySNIConsistency(sni string, dstIP net.IP) (pkgintel.SNIConsis
 	}
 
 	// Fast path 2: shared CDN pool (static Cloudflare/Fastly anycast OR dynamically learned
-	// multi-tenant CDN dstIP/prefix from local DNS — NEVER blindly trusting borrowed SNI!).
+	// multi-tenant CDN dstIP/prefix from local DNS). If upstream verify ALREADY proved the SNI
+	// does NOT reside on this CDN provider, do not blindly trust a spoofed SNI on a CDN IP.
 	if h.IsKnownCDN(dstIP) {
+		if h.cfg.EnableUpstreamVerify && h.resolver != nil {
+			h.verifyMu.RLock()
+			ent, ok := h.verifyCache[dom]
+			h.verifyMu.RUnlock()
+			if ok && ent != nil && !ent.failed && time.Now().Before(ent.expiresAt) {
+				if !matchVerifyEntry(ent, dstIP) {
+					dstProv := ipCloudProvider(dstIP)
+					if dstProv != "" {
+						if _, same := ent.providers[dstProv]; !same && len(ent.ips) > 0 {
+							return pkgintel.SNIMismatch, "cdn_ip_spoofed_non_cdn_sni"
+						}
+					}
+				}
+			}
+		}
 		return pkgintel.SNIConsistent, "known_shared_cdn"
 	}
 
@@ -1049,54 +1100,74 @@ func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool)
 		return entry, true
 	}
 
-	// Non-blocking concurrency cap: if 8 upstream lookups are already in flight
-	// (e.g., during a bogus-SNI DoS flood), return unverified immediately so DPI
-	// workers are never starved into fail-open blindness.
-	select {
-	case h.verifySem <- struct{}{}:
-		defer func() { <-h.verifySem }()
-	default:
+	// Non-blocking async singleflight upstream DNS resolution:
+	// NEVER stall a DPI worker goroutine on 500ms+ network I/O (which would overflow
+	// w.ch and cause fail-open blindness on unrelated flows). By the time ServerHello
+	// arrives 1 RTT later (or on subsequent flows), verifyCache is warm in RAM!
+	h.verifyMu.Lock()
+	if entry, ok = h.verifyCache[dom]; ok && now.Before(entry.expiresAt) {
+		h.verifyMu.Unlock()
+		return entry, true
+	}
+	if _, busy := h.verifyInflight[dom]; busy {
+		h.verifyMu.Unlock()
 		return nil, false
 	}
+	select {
+	case h.verifySem <- struct{}{}:
+		h.verifyInflight[dom] = struct{}{}
+	default:
+		h.verifyMu.Unlock()
+		return nil, false
+	}
+	h.verifyMu.Unlock()
 
-	timeout := h.cfg.VerifyTimeout
-	if timeout > 500*time.Millisecond {
-		// Bound worst-case per-worker inline stall to 500ms.
-		timeout = 500 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	addrs, err := h.resolver.LookupIPAddr(ctx, dom)
-	if err != nil || len(addrs) == 0 {
-		neg := &verifyEntry{failed: true, expiresAt: now.Add(30 * time.Second)}
-		h.storeVerifyEntry(dom, neg, now)
-		return neg, true
-	}
-	entry = &verifyEntry{
-		ips:       make(map[string]struct{}, len(addrs)),
-		prefixes:  make(map[string]struct{}, len(addrs)),
-		providers: make(map[string]struct{}, 2),
-		expiresAt: now.Add(5 * time.Minute),
-	}
-	for _, a := range addrs {
-		if a.IP == nil {
-			continue
+	go func(targetDom string) {
+		defer func() {
+			h.verifyMu.Lock()
+			delete(h.verifyInflight, targetDom)
+			h.verifyMu.Unlock()
+			<-h.verifySem
+		}()
+		timeout := h.cfg.VerifyTimeout
+		if timeout <= 0 || timeout > 500*time.Millisecond {
+			timeout = 500 * time.Millisecond
 		}
-		if a.IP.To4() != nil {
-			entry.hasV4 = true
-		} else {
-			entry.hasV6 = true
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		ts := time.Now()
+		addrs, err := h.resolver.LookupIPAddr(ctx, targetDom)
+		if err != nil || len(addrs) == 0 {
+			h.storeVerifyEntry(targetDom, &verifyEntry{failed: true, expiresAt: ts.Add(30 * time.Second)}, ts)
+			return
 		}
-		entry.ips[a.IP.String()] = struct{}{}
-		if p := coarsePrefix(a.IP); p != "" {
-			entry.prefixes[p] = struct{}{}
+		built := &verifyEntry{
+			ips:       make(map[string]struct{}, len(addrs)),
+			prefixes:  make(map[string]struct{}, len(addrs)),
+			providers: make(map[string]struct{}, 2),
+			expiresAt: ts.Add(5 * time.Minute),
 		}
-		if prov := ipCloudProvider(a.IP); prov != "" {
-			entry.providers[prov] = struct{}{}
+		for _, a := range addrs {
+			if a.IP == nil {
+				continue
+			}
+			if a.IP.To4() != nil {
+				built.hasV4 = true
+			} else {
+				built.hasV6 = true
+			}
+			built.ips[a.IP.String()] = struct{}{}
+			if p := coarsePrefix(a.IP); p != "" {
+				built.prefixes[p] = struct{}{}
+			}
+			if prov := ipCloudProvider(a.IP); prov != "" {
+				built.providers[prov] = struct{}{}
+			}
 		}
-	}
-	h.storeVerifyEntry(dom, entry, now)
-	return entry, true
+		h.storeVerifyEntry(targetDom, built, ts)
+	}(dom)
+
+	return nil, false
 }
 
 func (h *Hub) recordAkamaiPoPZone(dstIP net.IP, dom string, now time.Time) bool {
@@ -1165,55 +1236,77 @@ func (h *Hub) lookupPTRProvider(dstIP net.IP, now time.Time) string {
 		return ent.provider
 	}
 
-	select {
-	case h.verifySem <- struct{}{}:
-		defer func() { <-h.verifySem }()
-	default:
+	// Non-blocking async singleflight reverse PTR lookup (eliminates 250ms inline worker stalls).
+	h.ptrMu.Lock()
+	if ent, ok = h.ptrCache[key]; ok && now.Before(ent.expiresAt) {
+		h.ptrMu.Unlock()
+		return ent.provider
+	}
+	if _, busy := h.ptrInflight[key]; busy {
+		h.ptrMu.Unlock()
 		return ""
 	}
+	select {
+	case h.verifySem <- struct{}{}:
+		h.ptrInflight[key] = struct{}{}
+	default:
+		h.ptrMu.Unlock()
+		return ""
+	}
+	h.ptrMu.Unlock()
 
-	timeout := h.cfg.VerifyTimeout
-	if timeout <= 0 || timeout > 250*time.Millisecond {
-		timeout = 250 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	go func(targetIP string) {
+		defer func() {
+			h.ptrMu.Lock()
+			delete(h.ptrInflight, targetIP)
+			h.ptrMu.Unlock()
+			<-h.verifySem
+		}()
+		timeout := h.cfg.VerifyTimeout
+		if timeout <= 0 || timeout > 250*time.Millisecond {
+			timeout = 250 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
 
-	names, err := h.resolver.LookupAddr(ctx, key)
-	prov := ""
-	if err == nil {
-		for _, raw := range names {
-			if p := ptrCloudProvider(raw); p != "" {
-				prov = p
-				break
-			}
-		}
-	}
-	ttl := 30 * time.Minute
-	if err != nil {
-		ttl = 5 * time.Minute
-	}
-	h.ptrMu.Lock()
-	if len(h.ptrCache) >= 2048 {
-		for k, v := range h.ptrCache {
-			if now.After(v.expiresAt) {
-				delete(h.ptrCache, k)
-			}
-		}
-		if len(h.ptrCache) >= 2048 {
-			dropped := 0
-			for k := range h.ptrCache {
-				delete(h.ptrCache, k)
-				dropped++
-				if dropped >= 256 {
+		names, err := h.resolver.LookupAddr(ctx, targetIP)
+		prov := ""
+		if err == nil {
+			for _, raw := range names {
+				if p := ptrCloudProvider(raw); p != "" {
+					prov = p
 					break
 				}
 			}
 		}
-	}
-	h.ptrCache[key] = &ptrEntry{provider: prov, expiresAt: now.Add(ttl)}
-	h.ptrMu.Unlock()
-	return prov
+		ttl := 30 * time.Minute
+		if err != nil {
+			ttl = 5 * time.Minute
+		}
+		ts := time.Now()
+		h.ptrMu.Lock()
+		if len(h.ptrCache) >= 2048 {
+			for k, v := range h.ptrCache {
+				if ts.After(v.expiresAt) {
+					delete(h.ptrCache, k)
+				}
+			}
+			if len(h.ptrCache) >= 2048 {
+				dropped := 0
+				for k := range h.ptrCache {
+					delete(h.ptrCache, k)
+					dropped++
+					if dropped >= 256 {
+						break
+					}
+				}
+			}
+		}
+		h.ptrCache[targetIP] = &ptrEntry{provider: prov, expiresAt: ts.Add(ttl)}
+		h.ptrMu.Unlock()
+	}(key)
+
+	return ""
 }
 
 func ptrCloudProvider(ptr string) string {
@@ -1638,8 +1731,8 @@ func (h *Hub) IsKnownCDN(ip net.IP) bool {
 			return true
 		}
 	}
-	// Check locally learned regional multi-tenant CDN /16 prefixes (e.g. Alikunlun/Wangsu/ByteDance PoPs).
-	if p := coarsePrefix(ip); p != "" {
+	// Check locally learned regional multi-tenant CDN /24 (or /56) prefixes (e.g. Alikunlun/Wangsu/ByteDance PoPs).
+	if p := peerPrefix24(ip); p != "" {
 		now := time.Now()
 		h.dnsMu.RLock()
 		exp, ok := h.dynCDNPrefix[p]
@@ -1910,6 +2003,177 @@ func (h *Hub) SweepExpired(now time.Time) {
 		}
 	}
 	h.accelSessMu.Unlock()
+
+	tlsSplitCutoff := now.Add(-15 * time.Second)
+	h.tlsSplitMu.Lock()
+	for k, obs := range h.tlsSplitPairs {
+		if obs.lastTouch.Before(tlsSplitCutoff) {
+			delete(h.tlsSplitPairs, k)
+		}
+	}
+	h.tlsSplitMu.Unlock()
+
+	epCutoff := now.Add(-5 * time.Minute)
+	h.endpointMu.Lock()
+	for k, ent := range h.endpointTrackers {
+		if ent.lastTouch.Before(epCutoff) {
+			delete(h.endpointTrackers, k)
+		}
+	}
+	h.endpointMu.Unlock()
+
+	dnsTunCutoff := now.Add(-2 * time.Minute)
+	h.dnsTunMu.Lock()
+	for k, ent := range h.dnsTunTrackers {
+		if ent.lastTouch.Before(dnsTunCutoff) {
+			delete(h.dnsTunTrackers, k)
+		}
+	}
+	h.dnsTunMu.Unlock()
+}
+
+// RecordEndpointSignal aggregates behavioral/heuristic proxy signals across multiple flows
+// to the same (srcIP, dstIP, dstPort) endpoint over a 5-minute window, enabling high-precision
+// multi-flow confirmation for encrypted tunnels (VLESS+TLS+XUDP, Vision, Trojan, AnyTLS, NaiveProxy)
+// while keeping single-flow false positives near zero.
+func (h *Hub) RecordEndpointSignal(srcIP, dstIP net.IP, dstPort uint16, signal string, weight int, now time.Time) (int, int, int) {
+	if h == nil || srcIP == nil || dstIP == nil || signal == "" || weight <= 0 || h.IsPrivateOrLocal(dstIP) {
+		return 0, 0, 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-5 * time.Minute)
+	key := srcIP.String() + "|" + dstIP.String() + ":" + strconv.Itoa(int(dstPort))
+
+	h.endpointMu.Lock()
+	defer h.endpointMu.Unlock()
+	if len(h.endpointTrackers) >= 2048 {
+		for k, v := range h.endpointTrackers {
+			if v.lastTouch.Before(cutoff) {
+				delete(h.endpointTrackers, k)
+			}
+		}
+		if len(h.endpointTrackers) >= 2048 {
+			dropped := 0
+			for k := range h.endpointTrackers {
+				delete(h.endpointTrackers, k)
+				dropped++
+				if dropped >= 256 {
+					break
+				}
+			}
+		}
+	}
+	ent, ok := h.endpointTrackers[key]
+	if !ok || ent.lastTouch.Before(cutoff) {
+		ent = &endpointRiskEntry{signals: make(map[string]int, 4)}
+		h.endpointTrackers[key] = ent
+	}
+	ent.lastTouch = now
+	ent.flows++
+	if prev, exists := ent.signals[signal]; !exists || weight > prev {
+		ent.signals[signal] = weight
+	}
+	total := 0
+	for _, w := range ent.signals {
+		total += w
+	}
+	// Repeat corroboration bonus: seeing the same behavioral signature across >=2 separate flows
+	// to the same non-CDN endpoint boosts confidence cleanly without single-flow FPs.
+	if ent.flows >= 2 {
+		bonus := (ent.flows - 1) * 15
+		if bonus > 30 {
+			bonus = 30
+		}
+		total += bonus
+	}
+	if total > 100 {
+		total = 100
+	}
+	return total, len(ent.signals), ent.flows
+}
+
+// RecordTLSSplitStream correlates paired concurrent TLS connections from the same client
+// to the same (dstIP, sni) within 4 seconds where one flow is upload-dominant and a sibling
+// flow is download-dominant (characteristic of encrypted VLESS+XHTTP / SplitHTTP over TLS/H2).
+func (h *Hub) RecordTLSSplitStream(srcIP, dstIP net.IP, sni string, isUploadDominant bool, now time.Time) bool {
+	if h == nil || srcIP == nil || dstIP == nil || h.IsPrivateOrLocal(dstIP) {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-4 * time.Second)
+	key := srcIP.String() + "|" + dstIP.String() + "|" + normalizeDomain(sni)
+
+	h.tlsSplitMu.Lock()
+	defer h.tlsSplitMu.Unlock()
+	if len(h.tlsSplitPairs) >= 2048 {
+		for k, v := range h.tlsSplitPairs {
+			if v.lastTouch.Before(cutoff) {
+				delete(h.tlsSplitPairs, k)
+			}
+		}
+	}
+	obs := h.tlsSplitPairs[key]
+	if obs.lastTouch.Before(cutoff) {
+		obs = tlsSplitObs{}
+	}
+	if isUploadDominant {
+		obs.sawUpload = true
+	} else {
+		obs.sawDownload = true
+	}
+	obs.lastTouch = now
+	h.tlsSplitPairs[key] = obs
+	return obs.sawUpload && obs.sawDownload
+}
+
+// RecordDNSTunnelQuery tracks high-entropy long-label DNS queries per (srcIP, baseZone)
+// over a 30-second sliding window to flag DNS tunneling tools (iodine, dnstt, dnscat2).
+func (h *Hub) RecordDNSTunnelQuery(srcIP net.IP, baseZone string, qtype uint16, now time.Time) (int, bool) {
+	if h == nil || srcIP == nil || baseZone == "" {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-30 * time.Second)
+	key := srcIP.String() + "|" + normalizeDomain(baseZone)
+
+	h.dnsTunMu.Lock()
+	defer h.dnsTunMu.Unlock()
+	if len(h.dnsTunTrackers) >= 1024 {
+		for k, v := range h.dnsTunTrackers {
+			if v.lastTouch.Before(cutoff) {
+				delete(h.dnsTunTrackers, k)
+			}
+		}
+	}
+	ent, ok := h.dnsTunTrackers[key]
+	if !ok {
+		ent = &dnsTunnelEntry{hits: make([]time.Time, 0, 12)}
+		h.dnsTunTrackers[key] = ent
+	}
+	ent.lastTouch = now
+	kept := ent.hits[:0]
+	for _, ts := range ent.hits {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	if len(kept) > 64 {
+		kept = kept[len(kept)-64:]
+	}
+	ent.hits = kept
+	// TXT(16)/NULL(10)/CNAME(5) heavy tunnels trigger at >= 6 queries/30s; standard A/AAAA at >= 10.
+	thresh := 10
+	if qtype == 10 || qtype == 16 || qtype == 5 {
+		thresh = 6
+	}
+	return len(kept), len(kept) >= thresh
 }
 
 func baseZone(d string) string {

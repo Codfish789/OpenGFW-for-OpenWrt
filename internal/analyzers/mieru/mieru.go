@@ -81,7 +81,12 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 			}
 			s.cBuf = append(s.cBuf, data[:rem]...)
 		}
-		if len(s.cBuf) < 48 {
+		if len(s.cBuf) < 72 {
+			// Mieru XChaCha20-Poly1305 TCP session initiation requires >= 72B (24B nonce + 16B tag + 32B metadata).
+			// Also skip byte 0 == 0x00 raw VLESS headers (handled deterministically by vless analyzer).
+			if len(s.cBuf) >= 2 && s.cBuf[0] == 0x00 {
+				return nil, true
+			}
 			return nil, false
 		}
 		m := fet.AnalyzeTCP(s.cBuf)
@@ -152,6 +157,7 @@ type udpStream struct {
 	hopRecorded   bool
 	portHopping   bool
 	distinctPorts int
+	exemptTracker fet.UDPExemptTracker
 }
 
 func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
@@ -184,12 +190,18 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	if len(payload) >= 600 {
 		s.largePkts++
 	}
+	// Stateful SRTP encrypted video & BitTorrent uTP exemption (prevents false port-hop/MTU alerts).
+	if reason, ok := s.exemptTracker.Track(payload); ok {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": reason},
+		}, true
+	}
 	m := fet.AnalyzeUDP(payload)
 	if m.IsFullyEncrypted {
 		s.highEntHits++
-		// Only record UDP port-hopping for large high-entropy tunnel packets (>=600B),
-		// never for small encrypted gaming ticks or BitTorrent/P2P DHT probes.
-		if !s.hopRecorded && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil && len(payload) >= 600 {
+		// Wait until >=3 verified non-SRTP/non-uTP encrypted packets before recording UDP port-hopping.
+		if !s.hopRecorded && s.highEntHits >= 3 && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil && len(payload) >= 600 {
 			s.hopRecorded = true
 			s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
 				s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),

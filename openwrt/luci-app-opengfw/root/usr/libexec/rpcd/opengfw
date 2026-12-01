@@ -25,6 +25,7 @@ case "$1" in
 		cat <<'EOF'
 {
   "status": {},
+  "dashboard": { "limit": 30 },
   "audit": { "limit": 100, "protocol": "", "category": "", "action": "", "query": "" },
   "routes": {},
   "targets": {},
@@ -62,6 +63,17 @@ EOF
 					"$PROG" ctl -s "$SOCK" status 2>/dev/null || echo '{"running":false}'
 				else
 					echo '{"running":false,"mode":"stopped","stats":{},"wan_targets":[],"active_routes_count":0}'
+				fi
+				;;
+			dashboard)
+				read -r input
+				json_load "$input"
+				json_get_var limit limit 30
+				case "$limit" in *[!0-9]*|"") limit=30 ;; esac
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -limit "$limit" dashboard 2>/dev/null || echo '{"status":{"running":false},"timeseries":[]}'
+				else
+					echo '{"status":{"running":false,"mode":"stopped","stats":{},"wan_targets":[],"active_routes_count":0},"timeseries":[]}'
 				fi
 				;;
 			audit)

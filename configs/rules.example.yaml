@@ -55,8 +55,21 @@
   expr: game_accel.detected == true
 
 # ---------------------------------------------------------------------------
-# 2. VLESS + REALITY Enhanced Detection (DNS-SNI-IP Correlation + TLS 1.3)
+# 2. VLESS (XUDP / XTLS-Vision / TLS-XHTTP / mKCP) & REALITY Detection
 # ---------------------------------------------------------------------------
+- name: block-vless-xudp-confirmed
+  protocol: vless
+  action: block
+  log: true
+  expr: vless.detected == true
+
+- name: strict-vless-xudp-suspect
+  protocol: vless
+  action: block
+  strict_only: true
+  log: true
+  expr: vless.suspect == true
+
 - name: block-vless-reality-confirmed
   protocol: reality
   action: block
@@ -118,6 +131,30 @@
   action: block
   log: true
   expr: mieru.detected == true
+
+- name: block-simple-obfs-snell
+  protocol: obfs
+  action: block
+  log: true
+  expr: obfs.detected == true || http.is_obfs_http == true
+
+- name: block-tor-tls
+  protocol: tor
+  action: block
+  log: true
+  expr: tor.detected == true
+
+- name: block-mtproto-faketls
+  protocol: mtproto
+  action: block
+  log: true
+  expr: mtproto.detected == true
+
+- name: block-dns-tunneling
+  protocol: dns_tunnel
+  action: block
+  log: true
+  expr: dns.tunnel_detected == true
 
 # ---------------------------------------------------------------------------
 # 4. Fully Encrypted Proxy Tunnels (Shadowsocks / SS-2022 / VMess / AmneziaWG)

@@ -270,6 +270,8 @@ func BuildNFTBlockEnforcerScript(rst bool) string {
 	}
 	b.WriteString("    ip saddr . ip daddr @blocked_pair_v4 counter drop\n")
 	b.WriteString("    ip6 saddr . ip6 daddr @blocked_pair_v6 counter drop\n")
+	b.WriteString("    ip daddr . ip saddr @blocked_pair_v4 counter drop\n")
+	b.WriteString("    ip6 daddr . ip6 saddr @blocked_pair_v6 counter drop\n")
 	b.WriteString("    ip daddr @blocked_v4 counter drop\n")
 	b.WriteString("    ip6 daddr @blocked_v6 counter drop\n")
 	b.WriteString("  }\n")

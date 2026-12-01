@@ -14,18 +14,19 @@ import (
 )
 
 // MainstreamCircumventionProtocols lists modern, actively used circumvention proxy/VPN
-// protocols. Legacy or GFW-cracked plaintext/enterprise protocols (socks, http_connect,
-// openvpn, ipsec, ssh) are intentionally excluded by default from the "circumvention" rule.
+// protocols. Legacy or enterprise protocols (socks, http_connect, openvpn, ipsec, ssh,
+// softether, sstp, anyconnect, tailscale, zerotier) are placed in "other" by default.
 var MainstreamCircumventionProtocols = []string{
-	"reality", "hysteria2", "tuic", "anytls", "xhttp",
-	"mieru", "trojan", "fet", "udp_fet", "wireguard",
+	"vless", "reality", "hysteria2", "tuic", "anytls", "xhttp",
+	"mieru", "trojan", "obfs", "tor", "mtproto", "dns_tunnel",
+	"fet", "udp_fet", "wireguard",
 }
 
 // DefaultRules returns the canonical built-in Layer-2 classification ruleset:
 //  1. circumvention (翻墙): Mainstream modern proxy protocols ONLY, with domestic CN IPs whitelisted!
 //  2. accelerator   (游戏加速器): Commercial game boosters, domestic accelerator relays & KCP/RakNet.
-//  3. other         (其他): Enterprise/legacy VPNs (IPsec/L2TP/PPTP, OpenVPN, SSH, SOCKS, HTTP CONNECT)
-//     and domestic non-accelerator encrypted flows.
+//  3. other         (其他): Enterprise/legacy/mesh VPNs (IPsec/L2TP/PPTP/ESP/GRE, OpenVPN,
+//     SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SSH, SOCKS, HTTP CONNECT) and domestic encrypted flows.
 func DefaultRules() []config.ClassifierRuleConfig {
 	return []config.ClassifierRuleConfig{
 		{
@@ -43,10 +44,13 @@ func DefaultRules() []config.ClassifierRuleConfig {
 			MatchAccelVendor: true,
 		},
 		{
-			Name:      "other",
-			Enabled:   true,
-			Category:  string(protocol.CategoryOther),
-			Protocols: []string{"ipsec", "ssh", "openvpn", "socks", "http_connect", "fet", "udp_fet", "wireguard"},
+			Name:     "other",
+			Enabled:  true,
+			Category: string(protocol.CategoryOther),
+			Protocols: []string{
+				"ipsec", "ssh", "openvpn", "softether", "sstp", "anyconnect",
+				"tailscale", "zerotier", "socks", "http_connect", "fet", "udp_fet", "wireguard",
+			},
 		},
 	}
 }
@@ -226,16 +230,29 @@ func (e *Engine) RequiredAnalyzers() []string {
 		}
 		for p := range r.protocols {
 			switch p {
-			case "xhttp", "http_connect":
+			case "xhttp", "http_connect", "softether", "sstp", "anyconnect":
 				add("http")
+			case "obfs":
+				add("obfs")
+				add("http")
+			case "dns_tunnel":
+				add("dns")
+			case "tailscale":
+				add("wireguard")
+				add("http")
+			case "zerotier":
+				add("ipsec")
 			default:
 				add(p)
 			}
 		}
 	}
-	// Always keep DNS + game_accel active when any Layer-2 rule runs for anti-FP correlation.
+	// Always keep Stage-1 parsers (dns, tls, quic) + game_accel active when any Layer-2 rule runs
+	// for shared zero-copy TLS/QUIC parsing, Layer-0 domain filtering, and anti-FP correlation.
 	if len(e.rules) > 0 {
 		add("dns")
+		add("tls")
+		add("quic")
 		add("game_accel")
 	}
 	return out
@@ -278,6 +295,7 @@ func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub 
 		matchedProto := ""
 		matchedReason := ""
 		matchedVendor := ""
+		matchedConfidence := ""
 
 		// 1. Check Layer-1 protocol / accelerator vendor match.
 		hasProtoFilter := len(r.protocols) > 0
@@ -286,12 +304,14 @@ func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub 
 				matchedProto = "game_accel"
 				matchedVendor = gameAccelVendor
 				matchedReason = bag["game_accel"].String("reason")
+				matchedConfidence = "high"
 			}
 			if matchedProto == "" && hasProtoFilter {
 				for _, p := range r.protoOrder {
-					if reason, ok := detected[p]; ok {
+					if info, ok := detected[p]; ok {
 						matchedProto = p
-						matchedReason = reason
+						matchedReason = info.reason
+						matchedConfidence = info.confidence
 						break
 					}
 				}
@@ -301,10 +321,12 @@ func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub 
 					matchedProto = "game_accel"
 					matchedVendor = v
 					matchedReason = "accel_vendor_" + v
+					matchedConfidence = "high"
 				} else if ok, v := hub.ClassifyClientAcceleratorRelay(meta.SrcIP, meta.DstIP, meta.DstPort); ok {
 					matchedProto = "game_accel"
 					matchedVendor = v
 					matchedReason = "accel_relay_" + v
+					matchedConfidence = "high"
 				}
 			}
 			if matchedProto == "" {
@@ -318,11 +340,12 @@ func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub 
 			}
 			sort.Strings(names)
 			matchedProto = names[0]
-			matchedReason = detected[matchedProto]
+			matchedReason = detected[matchedProto].reason
+			matchedConfidence = detected[matchedProto].confidence
 		}
 
-		// Prevent circumvention rule from matching verified game_accel flows (unless REALITY SNI spoof).
-		if r.category == string(protocol.CategoryCircumvention) && isGameAccelFlow && matchedProto != "reality" {
+		// Prevent circumvention rule from matching verified game_accel flows (unless REALITY SNI spoof or deterministic VLESS).
+		if r.category == string(protocol.CategoryCircumvention) && isGameAccelFlow && matchedProto != "reality" && matchedProto != "vless" {
 			continue
 		}
 
@@ -405,6 +428,9 @@ func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub 
 		if matchedProto == "" {
 			matchedProto = r.category
 		}
+		if matchedConfidence == "" {
+			matchedConfidence = "high"
+		}
 		return Result{
 			Detected:   true,
 			Category:   protocol.TrafficCategory(r.category),
@@ -413,7 +439,7 @@ func (e *Engine) Evaluate(meta protocol.FlowMeta, bag protocol.PropertyBag, hub 
 			Vendor:     matchedVendor,
 			GeoCountry: gi.Country,
 			GeoTags:    gi.Categories,
-			Confidence: "high",
+			Confidence: matchedConfidence,
 			Reason:     matchedReason,
 		}
 	}
@@ -431,71 +457,130 @@ func matchGeoCode(hub pkgintel.Hub, ip []byte, code string) bool {
 	return hub.MatchGeoIP(ip, code)
 }
 
-func collectDetectedProtocols(bag protocol.PropertyBag) map[string]string {
-	out := make(map[string]string, 4)
+type detectedProtoInfo struct {
+	reason     string
+	confidence string
+}
+
+func propConfidence(p protocol.Props) string {
+	if c := p.String("confidence"); c != "" && c != "none" {
+		return c
+	}
+	return "high"
+}
+
+func collectDetectedProtocols(bag protocol.PropertyBag) map[string]detectedProtoInfo {
+	out := make(map[string]detectedProtoInfo, 6)
 	if p := bag["game_accel"]; p != nil && p.Bool("detected") {
-		out["game_accel"] = p.String("reason")
+		out["game_accel"] = detectedProtoInfo{reason: p.String("reason"), confidence: propConfidence(p)}
+	}
+	if p := bag["vless"]; p != nil && p.Bool("detected") {
+		reason := p.String("reason")
+		if reason == "" {
+			reason = p.String("variant")
+		}
+		out["vless"] = detectedProtoInfo{reason: reason, confidence: propConfidence(p)}
 	}
 	if p := bag["reality"]; p != nil && p.Bool("detected") {
-		out["reality"] = p.String("reason")
+		out["reality"] = detectedProtoInfo{reason: p.String("reason"), confidence: propConfidence(p)}
 	}
 	if p := bag["hysteria2"]; p != nil && p.Bool("detected") {
-		out["hysteria2"] = p.String("reason")
+		out["hysteria2"] = detectedProtoInfo{reason: p.String("reason"), confidence: propConfidence(p)}
 	}
 	if p := bag["tuic"]; p != nil && p.Bool("detected") {
-		out["tuic"] = p.String("reason")
+		out["tuic"] = detectedProtoInfo{reason: p.String("reason"), confidence: propConfidence(p)}
 	}
 	if p := bag["anytls"]; p != nil && p.Bool("detected") {
-		out["anytls"] = p.String("reason")
+		out["anytls"] = detectedProtoInfo{reason: p.String("reason"), confidence: propConfidence(p)}
+	}
+	if p := bag["obfs"]; p != nil && p.Bool("detected") {
+		out["obfs"] = detectedProtoInfo{reason: p.String("variant"), confidence: propConfidence(p)}
+	}
+	if p := bag["tor"]; p != nil && p.Bool("detected") {
+		out["tor"] = detectedProtoInfo{reason: p.String("variant"), confidence: propConfidence(p)}
+	}
+	if p := bag["mtproto"]; p != nil && p.Bool("detected") {
+		out["mtproto"] = detectedProtoInfo{reason: p.String("variant"), confidence: propConfidence(p)}
+	}
+	if p := bag["dns"]; p != nil && p.Bool("tunnel_detected") {
+		out["dns_tunnel"] = detectedProtoInfo{reason: "dns_tunnel_" + p.String("tunnel_zone"), confidence: "high"}
 	}
 	if p := bag["http"]; p != nil {
 		if p.Bool("is_xhttp") || p.Bool("is_naive_proxy") {
 			if p.Bool("is_naive_proxy") {
-				out["xhttp"] = "naive_proxy_padding"
+				out["xhttp"] = detectedProtoInfo{reason: "naive_proxy_padding", confidence: "high"}
 			} else {
-				out["xhttp"] = "xhttp_split_stream"
+				out["xhttp"] = detectedProtoInfo{reason: "xhttp_split_stream", confidence: "high"}
 			}
 		}
+		if p.Bool("is_obfs_http") {
+			out["obfs"] = detectedProtoInfo{reason: "simple_obfs_http", confidence: "high"}
+		}
+		if p.Bool("is_softether") {
+			out["softether"] = detectedProtoInfo{reason: "softether_vpn_http", confidence: "high"}
+		}
+		if p.Bool("is_sstp") {
+			out["sstp"] = detectedProtoInfo{reason: "sstp_vpn_duplex", confidence: "high"}
+		}
+		if p.Bool("is_anyconnect") {
+			out["anyconnect"] = detectedProtoInfo{reason: "anyconnect_cstp", confidence: "high"}
+		}
+		if p.Bool("is_tailscale_derp") {
+			out["tailscale"] = detectedProtoInfo{reason: "tailscale_derp", confidence: "high"}
+		}
 		if p.Bool("is_connect") {
-			out["http_connect"] = "http_connect_tunnel"
+			out["http_connect"] = detectedProtoInfo{reason: "http_connect_tunnel", confidence: "high"}
 		}
 	}
 	if p := bag["trojan"]; p != nil && p.Bool("detected") {
-		out["trojan"] = p.String("reason")
+		out["trojan"] = detectedProtoInfo{reason: p.String("reason"), confidence: propConfidence(p)}
 	}
 	if p := bag["mieru"]; p != nil && p.Bool("detected") {
-		out["mieru"] = p.String("reason")
+		out["mieru"] = detectedProtoInfo{reason: p.String("reason"), confidence: propConfidence(p)}
 	}
 	if p := bag["wireguard"]; p != nil && p.Bool("detected") {
-		if v := p.String("variant"); v != "" {
-			out["wireguard"] = v
+		v := p.String("variant")
+		if v == "tailscale_disco" {
+			out["tailscale"] = detectedProtoInfo{reason: "tailscale_disco", confidence: "high"}
 		} else {
-			out["wireguard"] = "wireguard_handshake"
+			if v == "" {
+				v = "wireguard_handshake"
+			}
+			out["wireguard"] = detectedProtoInfo{reason: v, confidence: "high"}
 		}
 	}
 	if p := bag["openvpn"]; p != nil && p.Bool("detected") {
-		out["openvpn"] = "openvpn_handshake"
+		reason := "openvpn_handshake"
+		if p.Bool("tls_crypt_v2") {
+			reason = "openvpn_tls_crypt_v2"
+		}
+		out["openvpn"] = detectedProtoInfo{reason: reason, confidence: "high"}
 	}
 	if p := bag["socks"]; p != nil && p.Bool("detected") {
-		out["socks"] = "socks_proxy"
+		out["socks"] = detectedProtoInfo{reason: "socks_proxy", confidence: "high"}
 	}
 	if p := bag["fet"]; p != nil && p.Bool("yes") {
-		out["fet"] = p.String("reason")
+		out["fet"] = detectedProtoInfo{reason: p.String("reason"), confidence: "high"}
 	}
 	if p := bag["udp_fet"]; p != nil && p.Bool("yes") {
-		out["udp_fet"] = p.String("reason")
+		out["udp_fet"] = detectedProtoInfo{reason: p.String("reason"), confidence: "high"}
 	}
 	if p := bag["ipsec"]; p != nil && p.Bool("detected") {
-		out["ipsec"] = p.String("subtype")
+		sub := p.String("subtype")
+		if sub == "zerotier" {
+			out["zerotier"] = detectedProtoInfo{reason: "zerotier_vl1", confidence: "high"}
+		} else {
+			out["ipsec"] = detectedProtoInfo{reason: sub, confidence: "high"}
+		}
 	}
 	if p := bag["ssh"]; p != nil && p.Bool("detected") {
-		out["ssh"] = "ssh_banner"
+		out["ssh"] = detectedProtoInfo{reason: "ssh_banner", confidence: "high"}
 	}
 	return out
 }
 
 func extractSNI(bag protocol.PropertyBag) string {
-	for _, key := range []string{"tls", "quic", "reality", "hysteria2", "tuic", "anytls"} {
+	for _, key := range []string{"tls", "quic", "vless", "reality", "hysteria2", "tuic", "anytls", "obfs", "mtproto"} {
 		if p := bag[key]; p != nil {
 			if s := p.String("sni"); s != "" {
 				return s

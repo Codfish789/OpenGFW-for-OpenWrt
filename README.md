@@ -18,7 +18,7 @@ flowchart LR
     PKT["LAN / WAN 流量"] --> L0["Layer 0\n全局黑白名单\n(静态 UCI/文件 + 运行时自动名单)"]
     L0 -- "命中白名单" --> ALLOW["直接放行 (快通)"]
     L0 -- "命中黑名单" --> BLOCK0["立即阻断"]
-    L0 -- "未命中" --> L1["Layer 1\n协议深度检测\n(按需启用 16 类协议分析器)"]
+    L0 -- "未命中" --> L1["Layer 1\n两阶段协议深度检测\n(共享 TLS/QUIC 解析 + 21 个模块 / 30+ 协议)"]
     L1 --> L2["Layer 2\n可编程分类器 & GeoIP/GeoSite\n(翻墙 / 游戏加速器 / 其他 / 自定义)"]
     L2 --> L3["Layer 3\n策略路由与处置\n(阻断 / 多 WAN / 旁路由 IP / 放行 / 审计)"]
     L3 -. "可选 auto_list 反馈" .-> L0
@@ -27,7 +27,7 @@ flowchart LR
 ### 各层职责概览
 
 - **Layer 0 — 全局黑白名单（Access Lists）**：最高优先级执行，支持 IPv4/IPv6、CIDR、方向限定（`src:` / `dst:`）、泛域名（`*.example.com`）与精确域名（`full:`）。支持 UCI 结构化表格、批量文本文件（`/etc/opengfw/whitelist.txt`、`/etc/opengfw/blacklist.txt`）及由 Layer 3 规则动态写入的内存运行时名单（自动保护回环与路由器本机 IP）。
-- **Layer 1 — 协议深度检测（Protocol Detection）**：充分利用路由器第一跳网关的跨层优势（DNS 响应旁路捕获 + 双向流状态机 + QUIC Initial 解密），且仅按需实例化被当前规则或 Layer 2 分类器引用的分析器。
+- **Layer 1 — 两阶段协议深度检测（Protocol Detection）**：采用 **Stage-1 共享解析器（DNS/TLS/QUIC/HTTP，每条流仅解析/解密一次写入 `SharedFlowState`）→ Stage-2 专用协议检测器** 架构，消除多分析器重复解析开销；充分利用路由器第一跳网关优势（DNS 响应旁路捕获 + 异步非阻塞核验 + 双向流状态机 + 跨流端点风险融合），按需覆盖 21 个检测模块 / 30+ 主流协议。
 - **Layer 2 — 可编程流量分类器与 GeoIP/GeoSite**：内置 `circumvention`（翻墙，默认白名单国内 CN IP 且仅匹配主流翻墙协议）、`accelerator`（游戏加速器）与 `other`（其他隧道）三条规则；用户可自由增删、排序或组合协议、GeoIP 国家/地区/服务类别、GeoSite 标签、域名与 CIDR。内置纯 Go `O(log M)` 扁平区间 GeoIP 索引、定时 HTTPS 自动更新与 IP 归属反查工具。
 - **Layer 3 — 路由与策略处置（Routing & Policies）**：支持 `block` / `drop`（含 TCP RST 快速断连）、`route`（多 WAN 接口或局域网旁路由网关 IP 策略路由 + Pre-Route DNS 预分流）、`modify`（DNS Sinkhole 改写）、`allow` 与 `audit`（严格零阻断旁路观察）。每条规则均可独立配置 `auto_list` 将命中源/目标 IP 自动写入 Layer 0 运行时黑白名单。
 
@@ -37,14 +37,16 @@ flowchart LR
 
 | 类别 / 分析器 | 覆盖协议 | 核心检测机理 |
 |---|---|---|
-| **游戏加速器防误杀** (`game_accel`) | 网易 UU、雷神、奇游、迅游、Biubiu、腾讯网游加速器、GearUP、ExitLag、Mudfish 及 KCP / RakNet / Steam SDR / Discord 语音 | 跨层 DNS 厂商库 + 线级协议魔数与小包游戏帧画像，自动豁免于翻墙规则，支持独立分流至游戏 WAN |
-| **VLESS + REALITY** (`reality`) | VLESS+REALITY、伪造大站 SNI 隧道 | DNS–SNI–IP 实时一致性校验 + 受保护上游异步核验 + 共享 CDN/加速器防误报 + TLS 1.3 32B SessionID 熵值 + `ServerHello` / `JA4S` |
-| **Hysteria 2 / TUIC** (`hysteria2`, `tuic`) | Hysteria 2（QUIC / Salamander / 端口跳跃）、TUIC v4/v5 | 纯 Go RFC 9001/9369 QUIC Initial 解密（SNI/ALPN）+ 滑动窗口 UDP 端口跳跃 + MTU 感知 Salamander UDP-FET |
-| **AnyTLS / ShadowTLS v3** (`anytls`) | AnyTLS、ShadowTLS v3 填充 TLS 隧道 | 跨 TCP 分段 TLS 1.3 ApplicationData 填充突发序列 + SNI–IP 异常关联 + 共享 CDN 保护 |
+| **游戏加速器防误杀** (`game_accel`) | 网易 UU、雷神、奇游、迅游、Biubiu、腾讯网游加速器、GearUP、ExitLag、Mudfish 及游戏 KCP / RakNet / Steam SDR / Discord 语音 | 跨层 DNS 厂商库 + 线级协议魔数与小包游戏帧画像（与海外大包高熵代理 mKCP 严格区分），支持独立豁免或分流至游戏 WAN |
+| **VLESS / XUDP / Vision / mKCP** (`vless`) | 原生 VLESS（TCP / UDP / **XUDP `cmd=0x03`**）、VLESS+TLS+XTLS-Vision、VLESS+TLS+XUDP、加密 XHTTP/SplitHTTP、VLESS/VMess+mKCP（raw / wechat-video / dtls） | 零误报原生 VLESS+XUDP 帧解析（含 Protobuf Addons）+ 共享 TLS 握手后填充跃迁与双向 UDP-in-TLS 簇画像 + 跨流上传/下载配对 + 代理 mKCP 识别 |
+| **VLESS + REALITY / ShadowTLS** (`reality`) | VLESS+REALITY（含 443 端口与同云厂商 VPS）、ShadowTLS v3 | 异步非阻塞 DNS–SNI–IP 核验 + TLS 1.3 32B SessionID 熵值 + 伪造 Ed25519 证书帧长度分析（`180..820B`，兼容 ECH 与 PSK 复用免误报）+ 握手/数据 RTT 断层检测 |
+| **Hysteria 2 / TUIC / Juicity / MASQUE** (`hysteria2`, `tuic`) | Hysteria 2（QUIC / 后量子分片 Initial / Salamander / 端口跳跃）、TUIC v4/v5、Juicity、MASQUE | 共享纯 Go RFC 9001/9369 QUIC Initial 解密（支持后量子多包 CRYPTO 重组与 RFC 9221 `max_datagram_frame_size` 传输参数）+ 滑动窗口 UDP 端口跳跃 + SRTP/uTP 状态豁免防误报 |
+| **AnyTLS / ShadowTLS v3** (`anytls`) | AnyTLS、ShadowTLS v3 填充 TLS 隧道 | 共享 TLS 帧跟踪 + 同航班多记录填充突发（覆盖自有域名 443 端口）+ 共享 CDN 保护 |
 | **XHTTP / NaiveProxy** (`http`) | Xray XHTTP / SplitHTTP、NaiveProxy CONNECT 隧道 | 请求/响应 `X-Padding` + UUID 分流通道关联 + `CONNECT` 填充特征识别 |
-| **全加密代理流** (`fet`, `udp_fet`, `mieru`) | Shadowsocks、SS-2022、裸 VMess/VLESS、Mieru、AmneziaWG | 比特汉明重 + 包长自适应 Shannon 熵 + P2P/PCDN 扇出抑制 + 游戏/WebRTC/DTLS/STUN 豁免 |
-| **TLS-in-TLS 嵌套代理** (`trojan`) | Trojan、VMess+TLS、WS+TLS | 抗分片 TLS 记录帧跟踪 + 握手后应用层双向突发包长序列识别 |
-| **传统 VPN 与明文代理** (`wireguard`, `openvpn`, `ipsec`, `socks`, `ssh`) | WireGuard、AmneziaWG、OpenVPN（TCP/UDP）、IPsec（IKEv1/v2 & NAT-T）、L2TP、PPTP、SOCKS4/4a/5、HTTP CONNECT、SSH | 完整双向握手与索引关联状态机 |
+| **混淆代理 / 洋葱路由 / MTProto / DNS 隧道** (`obfs`, `tor`, `mtproto`, `dns`) | Shadowsocks/Snell `simple-obfs`（HTTP / TLS）、Tor（ORPort / Bridge TLS）、Telegram MTProto FakeTLS、DNS 隧道（iodine / dnstt） | `simple-obfs` 伪造 SessionTicket ClientHello 与无证书响应 + Tor 固定 AEAD 开销下 514B 单元周期性 + MTProto 64B Obfuscated2-in-TLS + 高熵长标签 DNS TXT/NULL/CNAME 突发检测 |
+| **全加密代理流** (`fet`, `udp_fet`, `mieru`) | Shadowsocks、SS-2022、裸 VMess/VLESS、Mieru（TCP/UDP） | 比特汉明重 + 包长自适应 Shannon 熵 + P2P/PCDN 扇出抑制 + 有状态 SRTP 加密视频（SSRC+递增序列）与 BitTorrent uTP/DHT/游戏帧豁免 |
+| **TLS-in-TLS 嵌套代理** (`trojan`) | Trojan、VMess+TLS、WS/gRPC+TLS | 零字节对齐 TLS 记录帧跟踪 + TLS 1.3 `NewSessionTicket` 抗错位过滤 + 12 轮滑窗双向突发包长序列识别 |
+| **主流与企业 / 组网 VPN** (`wireguard`, `openvpn`, `ipsec`, `http`) | WireGuard、**AmneziaWG（`S1/S2/Jc`）**、**Cloudflare WARP**、**Tailscale（Disco / DERP）**、**ZeroTier（VL1）**、OpenVPN（Classic / **`tls-crypt-v2`**）、SoftEther、SSTP、Cisco AnyConnect、IPsec（IKEv1/v2 / NAT-T / **ESP** / **GRE**）、L2TP、PPTP、SOCKS4/4a/5、HTTP CONNECT、SSH | 完整双向握手、索引/地址交换关联状态机及 L3 隧道（ESP proto 50 / GRE proto 47）检测 |
 
 ---
 

@@ -59,6 +59,11 @@ type AFPacketIO struct {
 	blockedCache   map[string]time.Time
 	blockedPairs   map[string]map[string]time.Time // remoteIP -> clientIP -> expiry
 	onBlock        func(net.IP, time.Duration)
+
+	// Fast-path accepted/finalized stream bypass cache: once DPI accepts a high-throughput
+	// stream (video/download), readLoop skips heap copy & gopacket decode for 120s!
+	fastMu        sync.RWMutex
+	fastSkipFlows map[uint32]int64 // canonical StreamID -> unix expiry seconds
 }
 
 // SetBlockNotifier registers a callback invoked whenever DPI auto-blocks an IP in nftables.
@@ -132,6 +137,7 @@ func NewAFPacketIO(cfg config.IOConfig, logger *slog.Logger) (*AFPacketIO, error
 		nftConn:         conn,
 		blockedCache:    make(map[string]time.Time, 256),
 		blockedPairs:    make(map[string]map[string]time.Time, 256),
+		fastSkipFlows:   make(map[uint32]int64, 1024),
 	}, nil
 }
 
@@ -212,6 +218,21 @@ func (a *AFPacketIO) Register(ctx context.Context, cb PacketCallback) error {
 			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, a.cfg.ReadBuffer)
 		}
 		_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: 250000})
+		// Attach Classic BPF filter in kernel: accept only IPv4 (0x0800), IPv6 (0x86DD),
+		// and 802.1Q/802.1ad VLANs (0x8100/0x88A8); drop ARP/STP/LLDP/EAPOL before userspace copy.
+		bpfProg := []unix.SockFilter{
+			{Code: 0x28, Jt: 0, Jf: 0, K: 12},     // ldh [12] (EtherType)
+			{Code: 0x15, Jt: 3, Jf: 0, K: 0x0800}, // jeq #0x0800 -> accept
+			{Code: 0x15, Jt: 2, Jf: 0, K: 0x86DD}, // jeq #0x86DD -> accept
+			{Code: 0x15, Jt: 1, Jf: 0, K: 0x8100}, // jeq #0x8100 -> accept
+			{Code: 0x15, Jt: 0, Jf: 1, K: 0x88A8}, // jeq #0x88A8 -> accept, else drop
+			{Code: 0x06, Jt: 0, Jf: 0, K: 65535},  // ret #65535 (accept)
+			{Code: 0x06, Jt: 0, Jf: 0, K: 0},      // ret #0 (drop)
+		}
+		_ = unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &unix.SockFprog{
+			Len:    uint16(len(bpfProg)),
+			Filter: &bpfProg[0],
+		})
 		sll := &unix.SockaddrLinklayer{
 			Protocol: protoBE,
 			Ifindex:  ifc.Index,
@@ -256,6 +277,38 @@ func (a *AFPacketIO) isRouterMgmtPacket(m ParsedPacketMeta) bool {
 		m.DstPort == 443 || m.SrcPort == 443
 }
 
+func (a *AFPacketIO) isFastSkipped(streamID uint32, nowSec int64) bool {
+	a.fastMu.RLock()
+	exp, ok := a.fastSkipFlows[streamID]
+	a.fastMu.RUnlock()
+	return ok && nowSec < exp
+}
+
+func (a *AFPacketIO) markFastSkip(streamID uint32, ttlSec int64) {
+	nowSec := time.Now().Unix()
+	exp := nowSec + ttlSec
+	a.fastMu.Lock()
+	if len(a.fastSkipFlows) >= 16384 {
+		for k, v := range a.fastSkipFlows {
+			if nowSec >= v {
+				delete(a.fastSkipFlows, k)
+			}
+		}
+		if len(a.fastSkipFlows) >= 16384 {
+			dropped := 0
+			for k := range a.fastSkipFlows {
+				delete(a.fastSkipFlows, k)
+				dropped++
+				if dropped >= 2048 {
+					break
+				}
+			}
+		}
+	}
+	a.fastSkipFlows[streamID] = exp
+	a.fastMu.Unlock()
+}
+
 func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, cb PacketCallback) {
 	buf := make([]byte, 65536)
 	for {
@@ -288,6 +341,28 @@ func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, cb Pac
 		}
 		if a.isRouterMgmtPacket(meta) {
 			continue
+		}
+		// Never fast-skip DNS (port 53) or TCP SYN (new connection on reused 5-tuple!).
+		isDNS := meta.SrcPort == 53 || meta.DstPort == 53
+		isTCPSYN := false
+		if meta.Proto == 6 {
+			l4Off := 20
+			if (ipPayload[0] >> 4) == 4 {
+				l4Off = int(ipPayload[0]&0x0F) * 4
+			} else if (ipPayload[0] >> 4) == 6 {
+				l4Off = 40
+			}
+			if len(ipPayload) >= l4Off+14 && (ipPayload[l4Off+13]&0x02) != 0 {
+				isTCPSYN = true
+			}
+		}
+		if !isDNS && !isTCPSYN && a.isFastSkipped(meta.StreamID, time.Now().Unix()) {
+			continue
+		}
+		if isTCPSYN {
+			a.fastMu.Lock()
+			delete(a.fastSkipFlows, meta.StreamID)
+			a.fastMu.Unlock()
 		}
 		pkt := &afPacket{
 			streamID: meta.StreamID,
@@ -370,7 +445,18 @@ func (a *AFPacketIO) pruneBlockedMapsLocked(now time.Time) {
 
 func (a *AFPacketIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecision) error {
 	ap, ok := pkt.(*afPacket)
-	if !ok || !a.useNFT {
+	if !ok {
+		return nil
+	}
+	// Fast-path offload in AF_PACKET mode: once DPI finalizes an accepted stream,
+	// skip userspace gopacket/reassembly for subsequent packets (never skip port 53 DNS).
+	if dec.Verdict == protocol.VerdictAcceptStream {
+		if ap.srcPort != 53 && ap.dstPort != 53 {
+			a.markFastSkip(ap.streamID, 120)
+		}
+		return nil
+	}
+	if !a.useNFT {
 		return nil
 	}
 	if dec.Verdict == protocol.VerdictRouteStream {
@@ -381,6 +467,9 @@ func (a *AFPacketIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecisio
 	}
 	if dec.Verdict != protocol.VerdictDrop && dec.Verdict != protocol.VerdictDropStream {
 		return nil
+	}
+	if dec.Verdict == protocol.VerdictDropStream {
+		a.markFastSkip(ap.streamID, 60)
 	}
 	srcPriv := IsPrivateOrSpecialIP(ap.srcIP)
 	dstPriv := IsPrivateOrSpecialIP(ap.dstIP)

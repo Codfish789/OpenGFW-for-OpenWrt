@@ -280,41 +280,124 @@ func hkdfExpandLabel(secret []byte, label string, length int) []byte {
 	return out[:length]
 }
 
-// CryptoReassembler reassembles fragmented QUIC CRYPTO frames by byte offset.
+// TransportParams holds key RFC 9000 / RFC 9221 QUIC Transport Parameters extracted
+// from TLS extension 0x0039 inside the decrypted QUIC Initial ClientHello.
+type TransportParams struct {
+	Present          bool
+	MaxIdleTimeout   uint64
+	InitialMaxData   uint64
+	DisableMigration bool
+	HasDatagram      bool
+	MaxDatagramSize  uint64
+}
+
+// ParseTransportParams decodes QUIC transport parameters (TLS extension 0x0039).
+func ParseTransportParams(b []byte) TransportParams {
+	var tp TransportParams
+	if len(b) == 0 {
+		return tp
+	}
+	pos := 0
+	for pos < len(b) {
+		id, n1, ok1 := readVarInt(b[pos:])
+		if !ok1 {
+			break
+		}
+		pos += n1
+		pLen, n2, ok2 := readVarInt(b[pos:])
+		if !ok2 || pos+n2+int(pLen) > len(b) {
+			break
+		}
+		pos += n2
+		val := b[pos : pos+int(pLen)]
+		pos += int(pLen)
+		tp.Present = true
+		switch id {
+		case 0x01: // max_idle_timeout
+			if v, _, ok := readVarInt(val); ok {
+				tp.MaxIdleTimeout = v
+			}
+		case 0x04: // initial_max_data
+			if v, _, ok := readVarInt(val); ok {
+				tp.InitialMaxData = v
+			}
+		case 0x0c: // disable_active_migration (zero-length presence flag)
+			tp.DisableMigration = true
+		case 0x20: // max_datagram_frame_size (RFC 9221 — Hysteria 2, TUIC, MASQUE, Juicity)
+			if v, _, ok := readVarInt(val); ok {
+				tp.HasDatagram = true
+				tp.MaxDatagramSize = v
+			}
+		}
+	}
+	return tp
+}
+
+type cryptoRange struct {
+	start int
+	end   int
+}
+
+// CryptoReassembler reassembles fragmented & potentially out-of-order QUIC CRYPTO frames
+// with exact gap/hole tracking so missing middle segments never produce zero-filled corrupt ClientHellos.
 type CryptoReassembler struct {
 	buf    []byte
-	filled int
+	ranges []cryptoRange
 }
 
 func (r *CryptoReassembler) Insert(offset uint64, data []byte) bool {
 	if offset > maxCryptoBytes || len(data) == 0 || int(offset)+len(data) > maxCryptoBytes {
 		return false
 	}
-	end := int(offset) + len(data)
+	start := int(offset)
+	end := start + len(data)
 	if end > len(r.buf) {
 		next := make([]byte, end)
 		copy(next, r.buf)
 		r.buf = next
 	}
-	copy(r.buf[int(offset):end], data)
-	if end > r.filled {
-		r.filled = end
+	copy(r.buf[start:end], data)
+
+	// Insert and coalesce covered byte interval [start, end).
+	r.ranges = append(r.ranges, cryptoRange{start: start, end: end})
+	// Keep small slice sorted and merged (typically 1..4 entries for PQ ClientHello).
+	for i := len(r.ranges) - 1; i > 0 && r.ranges[i].start < r.ranges[i-1].start; i-- {
+		r.ranges[i], r.ranges[i-1] = r.ranges[i-1], r.ranges[i]
 	}
+	merged := r.ranges[:0]
+	for _, cur := range r.ranges {
+		if len(merged) == 0 || cur.start > merged[len(merged)-1].end {
+			merged = append(merged, cur)
+		} else if cur.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = cur.end
+		}
+	}
+	r.ranges = merged
 	return true
 }
 
+// ContiguousLen returns the number of contiguous received bytes starting from offset 0.
+func (r *CryptoReassembler) ContiguousLen() int {
+	if len(r.ranges) == 0 || r.ranges[0].start != 0 {
+		return 0
+	}
+	return r.ranges[0].end
+}
+
 func (r *CryptoReassembler) TryClientHello() (tlsanalyzer.ClientHelloInfo, bool) {
-	if len(r.buf) < 42 || r.buf[0] != tlsanalyzer.HandshakeClientHi {
+	contig := r.ContiguousLen()
+	if contig < 42 || r.buf[0] != tlsanalyzer.HandshakeClientHi {
 		return tlsanalyzer.ClientHelloInfo{}, false
 	}
 	chLen := int(r.buf[1])<<16 | int(r.buf[2])<<8 | int(r.buf[3])
-	if chLen < 38 || 4+chLen > len(r.buf) {
+	if chLen < 38 || 4+chLen > contig {
 		return tlsanalyzer.ClientHelloInfo{}, false
 	}
 	return tlsanalyzer.ParseClientHello(r.buf[4 : 4+chLen])
 }
 
-// Analyzer extracts QUIC Initial metadata (SNI, ALPN, version, ECH).
+// Analyzer extracts QUIC Initial metadata (SNI, ALPN, JA4_q, Transport Params, version, ECH)
+// and populates SharedFlowState.QUIC ONCE per UDP flow for Stage-2 detectors.
 type Analyzer struct{}
 
 var _ pkganalyzer.UDPAnalyzer = (*Analyzer)(nil)
@@ -343,10 +426,31 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		s.invalid++
 		return nil, s.invalid >= 3 || s.pkts >= maxQUICPackets
 	}
+	if s.ctx.Shared != nil {
+		s.ctx.Shared.QUIC.InitialDecrypted = true
+		s.ctx.Shared.QUIC.Version = ver
+	}
 	for _, seg := range segs {
 		s.crypto.Insert(seg.Offset, seg.Data)
 	}
 	if ch, ok := s.crypto.TryClientHello(); ok {
+		ja4q := tlsanalyzer.ComputeJA4QUIC(ch)
+		tp := ParseTransportParams(ch.QUICTransportParams)
+		if s.ctx.Shared != nil {
+			sq := &s.ctx.Shared.QUIC
+			sq.ClientHelloParsed = true
+			sq.Version = ver
+			sq.SNI = ch.SNI
+			sq.ALPN = ch.ALPN
+			sq.JA4Q = ja4q
+			sq.HasECH = ch.HasECH
+			sq.HasTransportParams = tp.Present
+			sq.HasDatagram = tp.HasDatagram
+			sq.MaxDatagramSize = tp.MaxDatagramSize
+			sq.InitialMaxData = tp.InitialMaxData
+			sq.MaxIdleTimeout = tp.MaxIdleTimeout
+			sq.DisableMigration = tp.DisableMigration
+		}
 		return &protocol.PropUpdate{
 			Op: protocol.UpdateReplace,
 			Props: protocol.Props{
@@ -354,11 +458,15 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 				"version":           ver,
 				"sni":               ch.SNI,
 				"alpn":              ch.ALPN,
+				"ja4":               ja4q,
 				"ech":               ch.HasECH,
+				"has_datagram":      tp.HasDatagram,
+				"max_datagram_size": int(tp.MaxDatagramSize),
 				"non_standard_port": s.ctx.Flow.DstPort != 443,
 				"req": protocol.Props{
 					"sni":  ch.SNI,
 					"alpn": ch.ALPN,
+					"ja4":  ja4q,
 					"ech":  ch.HasECH,
 				},
 			},

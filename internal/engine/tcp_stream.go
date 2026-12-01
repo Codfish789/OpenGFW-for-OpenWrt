@@ -48,10 +48,12 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reass
 	}
 
 	pol := f.worker.getPolicy()
+	shared := &pkganalyzer.SharedFlowState{}
 	ctx := pkganalyzer.Context{
 		Flow:   meta,
 		Logger: f.worker.logger,
 		Intel:  f.worker.intel,
+		Shared: shared,
 	}
 
 	// Mid-stream TCP guard: if the first packet we observe for a TCP flow does NOT carry
@@ -81,6 +83,7 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reass
 		worker:   f.worker,
 		policy:   pol,
 		meta:     meta,
+		shared:   shared,
 		bag:      make(protocol.PropertyBag),
 		active:   entries,
 		virgin:   true,
@@ -99,6 +102,7 @@ type tcpStream struct {
 	worker     *worker
 	policy     pkgpolicy.Engine
 	meta       protocol.FlowMeta
+	shared     *pkganalyzer.SharedFlowState
 	bag        protocol.PropertyBag
 	active     []*tcpAnalyzerEntry
 	loggedRule map[string]struct{}
@@ -150,8 +154,10 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 
 	updated := false
 	dnsUpdated := false
-	for i := len(s.active) - 1; i >= 0; i-- {
-		entry := s.active[i]
+	// Forward iteration preserves deterministic Stage-1 -> Stage-2 ordering so shared parsers
+	// (dns, tls, http) populate s.shared BEFORE Stage-2 detectors (vless, reality, trojan, anytls, etc.) run.
+	kept := s.active[:0]
+	for _, entry := range s.active {
 		upd, closeUpd, done := s.feedEntry(entry, aDir, start, end, skip, data)
 		if applyPropUpdate(s.bag, entry.name, upd) {
 			updated = true
@@ -165,10 +171,11 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 				dnsUpdated = true
 			}
 		}
-		if done {
-			s.active = append(s.active[:i], s.active[i+1:]...)
+		if !done {
+			kept = append(kept, entry)
 		}
 	}
+	s.active = kept
 
 	if dnsUpdated {
 		s.worker.preRouteFromDNS(s.meta, s.bag, s.policy)

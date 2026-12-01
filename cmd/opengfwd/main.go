@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
 	"strings"
@@ -337,6 +338,24 @@ func cmdRun(args []string) error {
 		GeoUpdateFunc: geoUpdater.UpdateNow,
 		OnBlockIP:     onBlockIP,
 		OnUnblockIP:   onUnblockIP,
+		OnModeChange: func(m protocol.Mode) {
+			if runtime.GOOS != "linux" {
+				return
+			}
+			const fwHelper = "/usr/libexec/opengfw/fw-helper.sh"
+			if st, err := os.Stat(fwHelper); err != nil || st.IsDir() {
+				return
+			}
+			go func(modeStr string) {
+				cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(cctx, fwHelper, "apply")
+				cmd.Env = append(os.Environ(), "OPENGFW_MODE_OVERRIDE="+modeStr)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					logger.Warn("failed to sync firewall guard mode", slog.String("mode", modeStr), slog.Any("err", err), slog.String("out", strings.TrimSpace(string(out))))
+				}
+			}(string(m))
+		},
 	}, logger)
 	if err := apiSrv.Start(); err != nil {
 		return fmt.Errorf("start control API: %w", err)
@@ -421,6 +440,8 @@ func cmdCtl(args []string) error {
 	switch rem[0] {
 	case "status":
 		endpoint = "/api/v1/status"
+	case "dashboard":
+		endpoint = fmt.Sprintf("/api/v1/dashboard?limit=%d", *limit)
 	case "metrics":
 		endpoint = "/api/v1/metrics"
 	case "timeseries":

@@ -5,22 +5,27 @@
 
 function getShields() {
 	return [
-		['game_accel',   _('Game Accelerators (Anti-FP)'),     _('UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)'), false, true],
-		['reality',      _('VLESS + REALITY'),                 _('DNS-SNI-IP consistency + TLS 1.3 SessionID entropy'), true, false],
-		['hysteria2',    _('Hysteria 2 (QUIC / Salamander)'),  _('QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET'), true, false],
-		['tuic',         _('TUIC v4 / v5 (QUIC Proxy)'),       _('QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation'), true, false],
-		['anytls',       _('AnyTLS / ShadowTLS v3'),           _('Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)'), true, false],
-		['xhttp',        _('XHTTP / SplitHTTP / NaiveProxy'),  _('Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding'), false, false],
-		['mieru',        _('Mieru (TCP / UDP Proxy)'),         _('Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping'), true, false],
-		['fet',          _('TCP Fully Encrypted (FET)'),       _('Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP'), false, false],
-		['udp_fet',      _('UDP Fully Encrypted'),             _('AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)'), true, false],
-		['trojan',       _('Trojan / TLS-in-TLS'),             _('Post-handshake TLS-in-TLS burst sequence detection'), false, false],
-		['wireguard',    _('WireGuard / AmneziaWG VPN'),       _('Noise_IKpsk2 & AmneziaWG obfuscated handshake index correlation'), false, false],
-		['openvpn',      _('OpenVPN (TCP & UDP)'),             _('Control Hard-Reset handshake state machine'), false, false],
-		['ipsec',        _('IPsec / L2TP / PPTP'),             _('IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)'), false, false],
-		['socks',        _('SOCKS4 / SOCKS5 Proxy'),           _('Full SOCKS4/4a/5 state machine (addr/port/user)'), false, false],
-		['http_connect', _('HTTP CONNECT Tunnel'),             _('HTTP proxy CONNECT tunnel detection'), false, false],
-		['ssh',          _('Outbound SSH Tunnel'),             _('Bidirectional RFC 4253 SSH version banner detection'), false, false]
+		['game_accel',   _('Game Accelerators (Anti-FP)'),             _('UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)'), false, true],
+		['vless',        _('VLESS / XUDP / XTLS-Vision'),              _('Raw VLESS+XUDP wire parser, TLS Vision/XUDP multiplexed streams, encrypted XHTTP, and mKCP'), true, false],
+		['reality',      _('VLESS + REALITY'),                         _('DNS-SNI-IP consistency, TLS 1.3 SessionID entropy & forged Ed25519 cert flight (ECH-safe)'), true, false],
+		['hysteria2',    _('Hysteria 2 (QUIC / Salamander)'),          _('QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET'), true, false],
+		['tuic',         _('TUIC v4 / v5 / Juicity / MASQUE'),         _('QUIC Initial ALPN, RFC 9221 DATAGRAM transport parameters & SNI-IP correlation'), true, false],
+		['anytls',       _('AnyTLS / ShadowTLS v3'),                   _('Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)'), true, false],
+		['xhttp',        _('XHTTP / SplitHTTP / NaiveProxy'),          _('Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding'), false, false],
+		['mieru',        _('Mieru (TCP / UDP Proxy)'),                 _('Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping'), true, false],
+		['obfs',         _('simple-obfs / Snell'),                     _('Shadowsocks/Snell simple-obfs HTTP & forged SessionTicket TLS masquerading'), false, false],
+		['tor',          _('Tor (ORPort / Bridge TLS)'),               _('514-byte Tor cell periodicity over TLS ApplicationData with constant AEAD overhead'), false, false],
+		['mtproto',      _('Telegram MTProto Proxy'),                  _('MTProto FakeTLS (ee secret) 64-byte Obfuscated2-in-TLS detection'), false, false],
+		['dns_tunnel',   _('DNS Tunneling (iodine / dnstt)'),          _('High-entropy long-label DNS TXT/NULL/CNAME burst & subdomain tunneling detection'), true, false],
+		['fet',          _('TCP Fully Encrypted (FET)'),               _('Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP'), false, false],
+		['udp_fet',      _('UDP Fully Encrypted'),                     _('AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)'), true, false],
+		['trojan',       _('Trojan / TLS-in-TLS'),                     _('Post-handshake TLS-in-TLS burst sequence detection'), false, false],
+		['wireguard',    _('WireGuard / AmneziaWG / WARP / Tailscale'), _('Noise_IKpsk2, AmneziaWG S1/S2/Jc padding, Cloudflare WARP & Tailscale Disco'), false, false],
+		['openvpn',      _('OpenVPN (Classic / tls-crypt-v2)'),        _('TCP & UDP Hard-Reset handshake including tls-crypt-v2 WKC packets'), false, false],
+		['ipsec',        _('IPsec / L2TP / PPTP / ZeroTier / ESP / GRE'), _('IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723), ZeroTier VL1, ESP & GRE'), false, false],
+		['socks',        _('SOCKS4 / SOCKS5 Proxy'),                   _('Full SOCKS4/4a/5 state machine (addr/port/user)'), false, false],
+		['http_connect', _('HTTP CONNECT Tunnel'),                     _('HTTP proxy CONNECT tunnel detection'), false, false],
+		['ssh',          _('Outbound SSH Tunnel'),                     _('Bidirectional RFC 4253 SSH version banner detection'), false, false]
 	];
 }
 
@@ -65,7 +70,7 @@ return view.extend({
 		var header = E('div', {}, [
 			E('h2', {}, _('Layer 1: Protocol Detection & Direct Overrides')),
 			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:8px;' },
-				_('Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP flows for 16 proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to "Delegate to Layer 2 (Recommended)" for clean layered operation.')),
+				_('Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP/ESP/GRE flows across 21 detector modules covering 30+ proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to "Delegate to Layer 2 (Recommended)" for clean layered operation.')),
 			renderLayerStepper('layer1')
 		]);
 

@@ -90,22 +90,23 @@ func (t *appRecordTracker) consume(data []byte) []int {
 }
 
 type stream struct {
-	ctx            pkganalyzer.Context
-	chBuf          []byte
-	chParsed       bool
-	sni            string
-	tls13          bool
-	ja4            string
-	consistency    pkgintel.SNIConsistency
-	consDetail     string
-	serverSawApp   bool
-	clientAppCount int
-	clientAppSizes []int
-	serverAppCount int
-	serverAppSizes []int
-	cTrack         appRecordTracker
-	sTrack         appRecordTracker
-	emitted        bool
+	ctx                pkganalyzer.Context
+	chBuf              []byte
+	chParsed           bool
+	sni                string
+	tls13              bool
+	ja4                string
+	consistency        pkgintel.SNIConsistency
+	consDetail         string
+	serverSawApp       bool
+	clientAppCount     int
+	clientAppSizes     []int
+	serverAppCount     int
+	serverAppSizes     []int
+	maxSameFlightRecs  int
+	cTrack             appRecordTracker
+	sTrack             appRecordTracker
+	emitted            bool
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -119,31 +120,41 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		return nil, true
 	}
 
-	// Stage 1: Parse outer TLS ClientHello and check exemptions.
+	// Stage 1: Parse outer TLS ClientHello (reusing SharedFlowState.TLS when available).
 	if !s.chParsed {
-		if dir != pkganalyzer.DirClientToServer {
-			return nil, false
+		if s.ctx.Shared != nil && s.ctx.Shared.TLS.ClientHelloParsed {
+			st := &s.ctx.Shared.TLS
+			s.chParsed = true
+			s.sni = st.SNI
+			s.tls13 = st.TLS13
+			s.ja4 = st.JA4
+			_ = s.cTrack.consume(data)
+		} else {
+			if dir != pkganalyzer.DirClientToServer {
+				return nil, false
+			}
+			if len(s.chBuf)+len(data) > 16384 {
+				return nil, true
+			}
+			s.chBuf = append(s.chBuf, data...)
+			_ = s.cTrack.consume(data)
+			body, needMore, invalid := tlsanalyzer.ExtractClientHelloFromRecords(s.chBuf)
+			if invalid {
+				return nil, true
+			}
+			if needMore {
+				return nil, false
+			}
+			ch, ok := tlsanalyzer.ParseClientHello(body)
+			if !ok {
+				return nil, true
+			}
+			s.chParsed = true
+			s.chBuf = nil
+			s.sni = ch.SNI
+			s.tls13 = ch.SupportsTLS13()
+			s.ja4 = ch.JA4
 		}
-		if len(s.chBuf)+len(data) > 16384 {
-			return nil, true
-		}
-		s.chBuf = append(s.chBuf, data...)
-		body, needMore, invalid := tlsanalyzer.ExtractClientHelloFromRecords(s.chBuf)
-		if invalid {
-			return nil, true
-		}
-		if needMore {
-			return nil, false
-		}
-		ch, ok := tlsanalyzer.ParseClientHello(body)
-		if !ok {
-			return nil, true
-		}
-		s.chParsed = true
-		s.chBuf = nil
-		s.sni = ch.SNI
-		s.tls13 = ch.SupportsTLS13()
-		s.ja4 = ch.JA4
 
 		if s.ctx.Intel != nil {
 			if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, s.sni); matched {
@@ -184,11 +195,18 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			s.serverAppCount++
 		}
 	} else if s.serverSawApp {
+		paddedInFlight := 0
 		for _, sz := range recSizes {
 			if len(s.clientAppSizes) < 8 {
 				s.clientAppSizes = append(s.clientAppSizes, sz)
 			}
+			if sz >= 100 && sz <= 1500 {
+				paddedInFlight++
+			}
 			s.clientAppCount++
+		}
+		if paddedInFlight > s.maxSameFlightRecs {
+			s.maxSameFlightRecs = paddedInFlight
 		}
 	}
 
@@ -215,11 +233,15 @@ func (s *stream) evaluate() *protocol.PropUpdate {
 
 	// Signal 1: Padded multi-record AnyTLS client bootstrap signature:
 	// AnyTLS default padding scheme splits initial client frames into >=3 distinct TLS records
-	// with characteristic padded lengths (typical 100..1500B burst immediately followed by
-	// inner TLS ClientHello record + server padded response).
+	// packed into a single TCP flight (check-mark 'c' splits), followed by server padded bursts.
 	multiPaddedBurst := false
+	serverPadded := 0
+	for _, sz := range s.serverAppSizes {
+		if sz >= 100 && sz <= 1500 {
+			serverPadded++
+		}
+	}
 	if len(s.clientAppSizes) >= 3 {
-		// Skip TLS 1.3 Client Finished (typically 52-74B); look for >=2 subsequent padded frames.
 		padded := 0
 		for _, sz := range s.clientAppSizes[1:] {
 			if sz >= 100 && sz <= 1500 {
@@ -230,6 +252,21 @@ func (s *stream) evaluate() *protocol.PropUpdate {
 			multiPaddedBurst = true
 			score += 35
 			reason = "anytls_padded_record_burst"
+			// Same-flight >=3 padded records (characteristic of AnyTLS default padding scheme
+			// `2=400-500,c,500-1000,c,500-1000...`) plus symmetric server padded burst detects
+			// AnyTLS even on legitimate DNS-consistent domains on port 443!
+			if s.maxSameFlightRecs >= 3 && serverPadded >= 2 && !isCDN {
+				score += 40
+				reason = "anytls_same_flight_padded_burst"
+			} else if s.maxSameFlightRecs >= 2 && serverPadded >= 2 && !isCDN && s.ctx.Intel != nil {
+				epScore, distSigs, flows := s.ctx.Intel.RecordEndpointSignal(
+					s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, "anytls_padded_burst", 50, time.Now(),
+				)
+				if (flows >= 2 || distSigs >= 2) && epScore >= detectedThreshold {
+					score = epScore
+					reason = "anytls_multiflow_padded_burst"
+				}
+			}
 		}
 	}
 

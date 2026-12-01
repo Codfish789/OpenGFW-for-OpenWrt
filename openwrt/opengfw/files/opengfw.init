@@ -44,6 +44,22 @@ sanitize_mark() {
 	esac
 }
 
+scan_used_targets() {
+	local cfg="$1"
+	local enabled tid mk
+	config_get_bool enabled "$cfg" enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+	config_get tid "$cfg" table_id ""
+	config_get mk "$cfg" mark ""
+	tid="$(sanitize_uint "$tid" "")"
+	mk="$(sanitize_mark "$mk")"
+	[ -n "$tid" ] && USED_TABLE_IDS="${USED_TABLE_IDS} ${tid} "
+	if [ -n "$mk" ]; then
+		local mk_dec=$((mk))
+		USED_MARKS="${USED_MARKS} ${mk_dec} "
+	fi
+}
+
 append_target_yaml() {
 	local cfg="$1"
 	local enabled name ttype iface gw table_id mark ttl reset_tcp gran
@@ -77,11 +93,19 @@ append_target_yaml() {
 		fi
 	fi
 	if [ -z "$table_id" ]; then
+		while echo "$USED_TABLE_IDS" | grep -q " ${NEXT_TABLE_ID} "; do
+			NEXT_TABLE_ID=$((NEXT_TABLE_ID + 1))
+		done
 		table_id="$NEXT_TABLE_ID"
+		USED_TABLE_IDS="${USED_TABLE_IDS} ${table_id} "
 		NEXT_TABLE_ID=$((NEXT_TABLE_ID + 1))
 	fi
 	if [ -z "$mark" ]; then
+		while echo "$USED_MARKS" | grep -q " ${NEXT_MARK_VAL} "; do
+			NEXT_MARK_VAL=$((NEXT_MARK_VAL + 65536))
+		done
 		mark="$(printf '0x%08x' "$NEXT_MARK_VAL")"
+		USED_MARKS="${USED_MARKS} ${NEXT_MARK_VAL} "
 		NEXT_MARK_VAL=$((NEXT_MARK_VAL + 65536))
 	fi
 	cat >> "$CFG_FILE" <<EOF
@@ -119,17 +143,27 @@ append_schedule_clause() {
 protocol_match_expr() {
 	case "$1" in
 		game_accel)   echo "game_accel.detected == true" ;;
+		vless)        echo "vless.detected == true" ;;
 		reality)      echo "reality.detected == true" ;;
 		hysteria2)    echo "hysteria2.detected == true" ;;
 		tuic)         echo "tuic.detected == true" ;;
 		anytls)       echo "anytls.detected == true" ;;
 		xhttp)        echo "(http.is_xhttp == true || http.is_naive_proxy == true)" ;;
 		mieru)        echo "mieru.detected == true" ;;
+		obfs)         echo "(obfs.detected == true || http.is_obfs_http == true)" ;;
+		tor)          echo "tor.detected == true" ;;
+		mtproto)      echo "mtproto.detected == true" ;;
+		dns_tunnel)   echo "dns.tunnel_detected == true" ;;
 		fet)          echo "fet.yes == true" ;;
 		udp_fet)      echo "udp_fet.yes == true" ;;
 		trojan)       echo "trojan.detected == true" ;;
 		wireguard)    echo "wireguard.detected == true" ;;
 		openvpn)      echo "openvpn.detected == true" ;;
+		softether)    echo "http.is_softether == true" ;;
+		sstp)         echo "http.is_sstp == true" ;;
+		anyconnect)   echo "http.is_anyconnect == true" ;;
+		tailscale)    echo "(wireguard.variant == \"tailscale_disco\" || http.is_tailscale_derp == true)" ;;
+		zerotier)     echo "ipsec.subtype == \"zerotier\"" ;;
 		ipsec)        echo "ipsec.detected == true" ;;
 		socks)        echo "socks.detected == true" ;;
 		http_connect) echo "http.is_connect == true" ;;
@@ -505,7 +539,8 @@ append_access_entry_yaml() {
 }
 
 generate_runtime_configs() {
-	local mode hook_mode fw_backend dns_snoop rst qnum qsize ring_size log_level
+	local mode hook_mode fw_backend capture_mode capture_ifaces bypass_ifaces bypass_subnets
+	local dns_snoop rst qnum qsize ring_size log_level
 	local upstream_verify upstream_dns hop_thresh bypass_ports geoip_file geosite_file
 	local geo_auto_update geo_update_interval geoip_url geosite_url
 	local whitelist_file blacklist_file
@@ -518,6 +553,10 @@ generate_runtime_configs() {
 	config_get mode main mode "smart"
 	config_get hook_mode main hook_mode "prerouting"
 	config_get fw_backend main firewall_backend "auto"
+	config_get capture_mode main capture_mode "auto"
+	config_get capture_ifaces main capture_interfaces ""
+	config_get bypass_ifaces main bypass_interfaces ""
+	config_get bypass_subnets main bypass_subnets ""
 	config_get_bool dns_snoop main enable_dns_snoop 1
 	config_get_bool rst main rst 1
 	config_get qnum main queue_num "100"
@@ -552,6 +591,11 @@ generate_runtime_configs() {
 	case "$hook_mode" in prerouting|forward|local) ;; *) hook_mode="prerouting" ;; esac
 	fw_backend="$(sanitize_val "$fw_backend")"
 	case "$fw_backend" in auto|nftables|iptables) ;; *) fw_backend="auto" ;; esac
+	capture_mode="$(sanitize_val "$capture_mode")"
+	case "$capture_mode" in auto|nfqueue|afpacket) ;; *) capture_mode="auto" ;; esac
+	capture_ifaces="$(sanitize_val "$capture_ifaces")"
+	bypass_ifaces="$(sanitize_val "$bypass_ifaces")"
+	bypass_subnets="$(sanitize_val "$bypass_subnets")"
 	log_level="$(sanitize_val "$log_level")"
 	case "$log_level" in debug|info|warn|error) ;; *) log_level="info" ;; esac
 	qnum="$(sanitize_uint "$qnum" "100")"
@@ -577,6 +621,7 @@ generate_runtime_configs() {
 mode: "${mode}"
 rules_file: "${RULES_FILE}"
 io:
+  capture_mode: "${capture_mode}"
   queue_num: ${qnum}
   queue_size: ${qsize}
   read_buffer: 2097152
@@ -589,6 +634,11 @@ io:
   drop_mark: 0x00020000
   mark_mask: 0x00FF0000
   manage_firewall: true
+EOF
+	emit_yaml_csv_list "capture_interfaces" "$capture_ifaces"
+	emit_yaml_csv_list "bypass_interfaces" "$bypass_ifaces"
+	emit_yaml_csv_list "bypass_subnets" "$bypass_subnets"
+	cat >> "$CFG_FILE" <<EOF
 workers:
   count: 0
   queue_size: 128
@@ -648,6 +698,9 @@ routing:
   loose_rp_filter: $(bool_yaml "$loose_rp")
   targets:
 EOF
+	USED_TABLE_IDS=" "
+	USED_MARKS=" "
+	config_foreach scan_used_targets wan_target
 	NEXT_TABLE_ID=201
 	NEXT_MARK_VAL=196608
 	config_foreach append_target_yaml wan_target
@@ -706,12 +759,17 @@ EOF
 
 	# Layer 1 Per-Protocol Shield Rules (granular overrides & Strict-mode suspect heuristics)
 	emit_shield_rule "game_accel" "game_accel.detected == true" ""
+	emit_shield_rule "vless" "vless.detected == true" "vless.suspect == true"
 	emit_shield_rule "reality" "reality.detected == true" "reality.suspect == true"
 	emit_shield_rule "tuic" "tuic.detected == true" "tuic.suspect == true"
 	emit_shield_rule "hysteria2" "hysteria2.detected == true" "hysteria2.suspect == true"
 	emit_shield_rule "anytls" "anytls.detected == true" "anytls.suspect == true"
 	emit_shield_rule "xhttp" "http.is_xhttp == true || http.is_naive_proxy == true" ""
 	emit_shield_rule "mieru" "mieru.detected == true" "mieru.suspect == true"
+	emit_shield_rule "obfs" "obfs.detected == true || http.is_obfs_http == true" ""
+	emit_shield_rule "tor" "tor.detected == true" ""
+	emit_shield_rule "mtproto" "mtproto.detected == true" ""
+	emit_shield_rule "dns_tunnel" "dns.tunnel_detected == true" "dns.tunnel_suspect == true"
 	emit_shield_rule "fet" "fet.yes == true" ""
 	emit_shield_rule "udp_fet" "udp_fet.yes == true" "udp_fet.suspect == true"
 	emit_shield_rule "trojan" "trojan.detected == true" ""

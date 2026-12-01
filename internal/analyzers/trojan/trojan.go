@@ -12,13 +12,12 @@ import (
 
 const (
 	maxObserveBytes = 256 * 1024
-	maxTurns        = 5
+	maxTurns        = 14 // Sliding window covers Trojan/VMess/VLESS even after WS upgrade, gRPC SETTINGS, or NewSessionTicket!
 )
 
 // Analyzer detects TLS-in-TLS nested encrypted proxy tunnels (Trojan, VMess+TLS,
-// VLESS+WS+TLS without Vision padding) by inspecting post-handshake TLS
-// ApplicationData turn-length signatures characteristic of an inner TLS handshake
-// inside an already established outer TLS session.
+// VLESS+WS/gRPC+TLS) by tracking aligned outer TLS records from byte 0, filtering
+// TLS 1.3 NewSessionTicket records, and scanning a sliding 4-turn window (Turns 0..12).
 type Analyzer struct{}
 
 var _ pkganalyzer.TCPAnalyzer = (*Analyzer)(nil)
@@ -64,7 +63,6 @@ func (t *tlsRecordTracker) consume(data []byte) int {
 
 		ct := t.hdr[0]
 		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 || t.hdr[2] > 0x04 {
-			// Framing out of sync; count remaining segment bytes once without double-counting.
 			total += 5 + len(data)
 			break
 		}
@@ -79,22 +77,26 @@ func (t *tlsRecordTracker) consume(data []byte) int {
 	return total
 }
 
+type turnEntry struct {
+	dir      pkganalyzer.Direction
+	bytes    int
+	firstRec int
+	recCount int
+}
+
 type stream struct {
-	ctx        pkganalyzer.Context
-	first      bool
-	initBuf    [5]byte
-	initLen    int
-	outerDone  bool
-	counting   bool
-	emitted    bool
-	lastDir    pkganalyzer.Direction
-	turnCount  int
-	turns      [maxTurns]int
-	c2FirstRec int
-	c2RecCount int
-	s2cSawApp  bool
-	cTrack     tlsRecordTracker
-	sTrack     tlsRecordTracker
+	ctx           pkganalyzer.Context
+	first         bool
+	initBuf       [5]byte
+	initLen       int
+	outerDone     bool
+	counting      bool
+	emitted       bool
+	ticketSkipped bool
+	s2cSawApp     bool
+	turns         []turnEntry
+	cTrack        tlsRecordTracker
+	sTrack        tlsRecordTracker
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -112,18 +114,17 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			}
 			return nil, false
 		}
-		// Buffer split initial TCP ClientHello record headers (anti-evasion against 1..4B TCP splitting).
 		need := 5 - s.initLen
 		if len(data) < need {
 			copy(s.initBuf[s.initLen:], data)
 			s.initLen += len(data)
+			_ = s.cTrack.consume(data)
 			return nil, false
 		}
 		copy(s.initBuf[s.initLen:], data[:need])
 		s.initLen = 5
 		s.first = false
 
-		// Must start with a valid client TLS Handshake record.
 		if s.initBuf[0] != tlsanalyzer.RecordHandshake || s.initBuf[1] != 0x03 || s.initBuf[2] > 0x04 {
 			return nil, true
 		}
@@ -135,83 +136,81 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 				return nil, true
 			}
 		}
-	}
-
-	// Track transition from outer TLS handshake into encrypted application data.
-	if !s.counting {
-		if dir == pkganalyzer.DirServerToClient && hasAppDataRecord(data) {
-			s.s2cSawApp = true
-		}
-		if dir == pkganalyzer.DirClientToServer && (hasChangeCipherSpec(data) || (s.s2cSawApp && hasAppDataRecord(data))) {
-			s.outerDone = true
-			// Start counting post-handshake application data bursts after client Finished/CCS.
-			appBytes := s.cTrack.consume(data)
-			if appBytes > 80 {
-				s.counting = true
-				s.lastDir = dir
-				s.turns[0] = appBytes
-				s.turnCount = 1
-			}
-			return nil, false
-		}
-		if s.outerDone && dir == pkganalyzer.DirClientToServer && hasAppDataRecord(data) {
-			s.counting = true
-			s.lastDir = dir
-			s.turns[0] = s.cTrack.consume(data)
-			s.turnCount = 1
-			return nil, false
-		}
+		// Keep cTrack aligned from byte 0 through fragmented ClientHello!
+		_ = s.cTrack.consume(data)
 		return nil, false
 	}
 
-	// Accumulate directional burst lengths with TLS record framing (avoids MTU double-counting).
+	// Always advance directional TLS record trackers so multi-segment outer handshakes stay 100% aligned!
 	var appBytes int
 	if dir == pkganalyzer.DirClientToServer {
 		appBytes = s.cTrack.consume(data)
 	} else {
 		appBytes = s.sTrack.consume(data)
 	}
-	if appBytes == 0 {
-		return nil, false
-	}
-	if dir == s.lastDir {
-		s.turns[s.turnCount-1] += appBytes
-		if s.turnCount == 3 {
-			s.c2RecCount++
+
+	// Track transition from outer TLS handshake into encrypted application data.
+	if !s.counting {
+		if dir == pkganalyzer.DirServerToClient && appBytes > 0 {
+			s.s2cSawApp = true
+			return nil, false
 		}
-		// Allow Turn 3 (S2) to accumulate across multiple TLS records (e.g., headers + body / NewSessionTicket).
-		if s.turnCount == 4 {
-			if detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount); detected {
-				return s.emit(detected, score, reason), true
+		if dir == pkganalyzer.DirClientToServer && (hasChangeCipherSpec(data) || (s.s2cSawApp && appBytes > 0)) {
+			s.outerDone = true
+			if appBytes > 80 {
+				s.counting = true
+				s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
 			}
+			return nil, false
+		}
+		if s.outerDone && dir == pkganalyzer.DirClientToServer && appBytes > 0 {
+			s.counting = true
+			s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
+			return nil, false
 		}
 		return nil, false
 	}
 
-	// Direction flipped -> advance turn.
-	s.lastDir = dir
-	if s.turnCount == 4 {
-		// Turn 3 (S2) has now finished; emit final verdict.
-		detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount)
-		return s.emit(detected, score, reason), true
+	if appBytes == 0 {
+		return nil, false
 	}
-	if s.turnCount < maxTurns {
-		s.turns[s.turnCount] = appBytes
-		s.turnCount++
-		if s.turnCount == 3 {
-			s.c2FirstRec = appBytes
-			s.c2RecCount = 1
-		}
+
+	// TLS 1.3 NewSessionTicket immunity: servers routinely emit 120..560B NewSessionTicket
+	// records right after Client Finished (before the inner proxy response arrives).
+	// If Turn 0 is C->S and the very first S->C record is a compact ticket-sized burst (< 600B)
+	// followed by a larger S->C inner ServerHello burst, allow sliding-window matching AND
+	// avoid letting a solitary NewSessionTicket abort the stream prematurely.
+	if len(s.turns) == 1 && !s.ticketSkipped && dir == pkganalyzer.DirServerToClient && appBytes >= 100 && appBytes <= 560 {
+		s.ticketSkipped = true
+		s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
+		return nil, false
 	}
-	if s.turnCount == 4 {
-		if detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount); detected {
-			return s.emit(detected, score, reason), true
+
+	lastIdx := len(s.turns) - 1
+	if s.turns[lastIdx].dir == dir {
+		s.turns[lastIdx].bytes += appBytes
+		s.turns[lastIdx].recCount++
+		if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
+			return s.emit(true, score, reason, window), true
 		}
+		return nil, false
+	}
+
+	// Direction flipped -> evaluate completed turns before appending new turn.
+	if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
+		return s.emit(true, score, reason, window), true
+	}
+	if len(s.turns) >= maxTurns {
+		return s.emit(false, 0, "normal", lastFourSlice(s.turns)), true
+	}
+	s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
+	if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
+		return s.emit(true, score, reason, window), true
 	}
 	return nil, false
 }
 
-func (s *stream) emit(detected bool, score int, reason string) *protocol.PropUpdate {
+func (s *stream) emit(detected bool, score int, reason string, win []int) *protocol.PropUpdate {
 	s.emitted = true
 	return &protocol.PropUpdate{
 		Op: protocol.UpdateReplace,
@@ -220,17 +219,56 @@ func (s *stream) emit(detected bool, score int, reason string) *protocol.PropUpd
 			"detected": detected,
 			"score":    score,
 			"reason":   reason,
-			"turns":    s.turns[:4],
+			"turns":    win,
 		},
 	}
 }
 
 func (s *stream) Close(_ bool) *protocol.PropUpdate {
-	if !s.emitted && s.turnCount >= 4 {
-		detected, score, reason := evaluateTLSInTLSTurns(s.turns, s.c2FirstRec, s.c2RecCount)
-		return s.emit(detected, score, reason)
+	if !s.emitted && len(s.turns) >= 4 {
+		detected, score, reason, win := evaluateSlidingTurns(s.turns)
+		return s.emit(detected, score, reason, win)
 	}
 	return nil
+}
+
+func lastFourSlice(turns []turnEntry) []int {
+	out := make([]int, 0, 4)
+	start := 0
+	if len(turns) > 4 {
+		start = len(turns) - 4
+	}
+	for _, t := range turns[start:] {
+		out = append(out, t.bytes)
+	}
+	return out
+}
+
+// evaluateSlidingTurns scans all C->S aligned 4-turn windows (C1, S1, C2, S2) across Turns 0..12.
+// This catches classic direct Trojan (window at i=0), Trojan after TLS 1.3 NewSessionTicket,
+// and VMess/VLESS+WS/gRPC+TLS (inner TLS handshake at i=2..6 after WS Upgrade / gRPC SETTINGS).
+func evaluateSlidingTurns(turns []turnEntry) (bool, int, string, []int) {
+	if len(turns) < 4 {
+		return false, 0, "normal", nil
+	}
+	for i := 0; i+3 < len(turns); i++ {
+		if turns[i].dir != pkganalyzer.DirClientToServer {
+			continue
+		}
+		if turns[i+1].dir != pkganalyzer.DirServerToClient ||
+			turns[i+2].dir != pkganalyzer.DirClientToServer ||
+			turns[i+3].dir != pkganalyzer.DirServerToClient {
+			continue
+		}
+		arr := [4]int{turns[i].bytes, turns[i+1].bytes, turns[i+2].bytes, turns[i+3].bytes}
+		if det, sc, reason := evaluateTLSInTLSTurns(arr, turns[i+2].firstRec, turns[i+2].recCount); det {
+			if i > 0 {
+				reason = reason + "_delayed"
+			}
+			return true, sc, reason, arr[:]
+		}
+	}
+	return false, 0, "normal", nil
 }
 
 // evaluateTLSInTLSTurns identifies the classic inner-TLS-handshake turn signature
@@ -238,8 +276,8 @@ func (s *stream) Close(_ bool) *protocol.PropUpdate {
 //   Turn 0 (C->S): Trojan/proxy header (~60-120B) + inner TLS ClientHello (~200-750B) => [220..1200]
 //   Turn 1 (S->C): Inner TLS ServerHello + Certificate + Finished burst => [1400..8500]
 //   Turn 2 (C->S): Inner TLS Client Finished / ChangeCipherSpec + first inner HTTP request
-//   Turn 3 (S->C): Inner server response burst => [>= 100]
-func evaluateTLSInTLSTurns(t [maxTurns]int, c2FirstRec, c2RecCount int) (detected bool, score int, reason string) {
+//   Turn 3 (S->C): Inner server response burst => [>= 120]
+func evaluateTLSInTLSTurns(t [4]int, c2FirstRec, c2RecCount int) (detected bool, score int, reason string) {
 	c1, s1, c2, s2 := t[0], t[1], t[2], t[3]
 
 	// Primary signature: classic tightly bounded Turn-2 inner Finished / small GET.

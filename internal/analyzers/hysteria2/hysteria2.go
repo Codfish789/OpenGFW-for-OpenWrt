@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	maxObservePackets  = 10
-	detectedThreshold  = 70
-	suspectThreshold   = 45
+	maxObservePackets = 12
+	detectedThreshold = 70
+	suspectThreshold  = 45
 )
 
 // Analyzer provides multi-vector detection for Hysteria 2 and similar QUIC/UDP
@@ -39,8 +39,11 @@ type stream struct {
 	ctx              pkganalyzer.Context
 	pkts             int
 	quicParsed       bool
+	quicDecryptedAny bool // True as soon as packet #1 of a 2-packet PQ QUIC Initial decrypts!
 	quicShortHdrHits int
 	quicFixedBitHits int
+	quicFixedDirC    bool
+	quicFixedDirS    bool
 	nonQuicFixedHits int
 	crypto           quic.CryptoReassembler
 	salamanderHits   int
@@ -50,8 +53,11 @@ type stream struct {
 	portHopping      bool
 	sni              string
 	hasH3ALPN        bool
+	hasDatagram      bool
+	maxDatagramSize  uint64
 	sniConsistency   pkgintel.SNIConsistency
 	sniDetail        string
+	exemptTracker    fet.UDPExemptTracker
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
@@ -88,20 +94,35 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 	if len(payload) >= 1100 {
 		s.largePkts++
 	}
+	// Stateful SRTP video & BitTorrent uTP exemption so 1200B WebRTC/Zoom/Moonlight video
+	// and mid-stream BitTorrent uTP NEVER false-positive as Hysteria 2 Salamander!
+	if reason, ok := s.exemptTracker.Track(payload); ok {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": reason},
+		}, true
+	}
 
-	// RFC 9000 QUIC invariant on UDP 443: EVERY standard QUIC packet (Long Header Initial/
-	// 0-RTT/Handshake/Retry AND 1-RTT Short Header) carries Fixed Bit 0x40 ((b[0]&0x40)==0x40),
-	// whereas Salamander XORs byte 0 uniformly across 0..255 (P(bit6==1) = 0.50).
+	// RFC 9000 QUIC invariant on UDP 443: EVERY standard QUIC packet carries Fixed Bit 0x40.
+	// Bidirectional Fixed-Bit=1 flows confirm real QUIC at 3 packets (zero FP on HTTP/3);
+	// unidirectional floods require 7 consecutive Fixed-Bit=1 packets so Salamander cannot
+	// bypass UDP 443 on a 12.5% coin-flip (0.5^7 = 0.78%)!
 	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 {
 		if (payload[0] & 0xC0) == 0x40 {
 			s.quicShortHdrHits++
 		}
 		if (payload[0] & 0x40) == 0x40 {
 			s.quicFixedBitHits++
+			if dir == pkganalyzer.DirClientToServer {
+				s.quicFixedDirC = true
+			} else {
+				s.quicFixedDirS = true
+			}
 		} else {
 			s.nonQuicFixedHits++
 		}
-		if s.pkts >= 3 && s.quicFixedBitHits == s.pkts {
+		bidirQuic := s.quicFixedDirC && s.quicFixedDirS && s.pkts >= 3
+		if !s.quicDecryptedAny && s.quicFixedBitHits == s.pkts && (bidirQuic || s.pkts >= 7) {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
 				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "quic_443_fixed_bit"},
@@ -109,45 +130,62 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		}
 	}
 
-	// Path A: Try decrypting QUIC Initial packet to inspect embedded ClientHello SNI & ALPN.
+	// Path A: Consume Stage-1 SharedFlowState.QUIC (zero redundant decryption) or decrypt inline.
 	if dir == pkganalyzer.DirClientToServer && !s.quicParsed {
+		if s.ctx.Shared != nil && s.ctx.Shared.QUIC.InitialDecrypted {
+			s.quicDecryptedAny = true
+			if s.ctx.Shared.QUIC.ClientHelloParsed {
+				sq := &s.ctx.Shared.QUIC
+				s.quicParsed = true
+				s.sni = sq.SNI
+				s.hasDatagram = sq.HasDatagram
+				s.maxDatagramSize = sq.MaxDatagramSize
+				for _, a := range sq.ALPN {
+					if a == "h3" || a == "h3-29" {
+						s.hasH3ALPN = true
+						break
+					}
+				}
+				return s.finalizeQUIC(), true
+			}
+			// Fragmented Post-Quantum QUIC Initial (e.g. X25519MLKEM768) still waiting for packet #2:
+			// NEVER fall through to fet.AnalyzeUDP() where KnownProtocol would prematurely kill detection!
+			return nil, s.pkts >= maxObservePackets
+		}
+
 		_, _, _, segs, err := quic.DecryptInitial(payload)
 		if err == nil {
+			s.quicDecryptedAny = true
 			for _, seg := range segs {
 				s.crypto.Insert(seg.Offset, seg.Data)
 			}
 			if ch, ok := s.crypto.TryClientHello(); ok {
 				s.quicParsed = true
 				s.sni = ch.SNI
+				tp := quic.ParseTransportParams(ch.QUICTransportParams)
+				s.hasDatagram = tp.HasDatagram
+				s.maxDatagramSize = tp.MaxDatagramSize
 				for _, a := range ch.ALPN {
 					if a == "h3" || a == "h3-29" {
 						s.hasH3ALPN = true
 						break
 					}
 				}
-				if s.ctx.Intel != nil && s.sni != "" {
-					s.sniConsistency, s.sniDetail = s.ctx.Intel.VerifySNIConsistency(s.sni, s.ctx.Flow.DstIP)
-				}
-				// Record UDP port-hopping for suspicious non-443 or SNI-mismatched QUIC flows.
-				if !s.hopRecorded && s.ctx.Intel != nil && (s.ctx.Flow.DstPort != 443 || s.sniConsistency != pkgintel.SNIConsistent) {
-					s.hopRecorded = true
-					s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
-						s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
-					)
-				}
-				return s.emit(), true
+				return s.finalizeQUIC(), true
 			}
+			// Wait cleanly for subsequent QUIC Initial fragments (fixes 2-packet PQ Hysteria 2 bug!).
+			return nil, s.pkts >= maxObservePackets
 		}
 	}
 
 	// Path B: If not valid QUIC, test for Hysteria 2 Salamander obfuscation (UDP-FET).
-	if !s.quicParsed {
+	if !s.quicParsed && !s.quicDecryptedAny {
 		m := fet.AnalyzeUDP(payload)
 		if m.IsFullyEncrypted {
 			s.salamanderHits++
-			// Only count port-hopping for genuinely high-entropy encrypted UDP flows
-			// (never for cleartext/media/STUN/PCDN UDP port probing).
-			if !s.hopRecorded && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil && len(payload) >= 800 {
+			// Delay port-hopping registration until >=3 non-SRTP/non-uTP encrypted packets
+			// are confirmed so WebRTC SRTP video & BitTorrent uTP never poison port-hop state!
+			if !s.hopRecorded && s.salamanderHits >= 3 && dir == pkganalyzer.DirClientToServer && s.ctx.Intel != nil && len(payload) >= 800 {
 				s.hopRecorded = true
 				s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
 					s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
@@ -186,6 +224,19 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 	return nil, false
 }
 
+func (s *stream) finalizeQUIC() *protocol.PropUpdate {
+	if s.ctx.Intel != nil && s.sni != "" {
+		s.sniConsistency, s.sniDetail = s.ctx.Intel.VerifySNIConsistency(s.sni, s.ctx.Flow.DstIP)
+	}
+	if !s.hopRecorded && s.ctx.Intel != nil && (s.ctx.Flow.DstPort != 443 || s.sniConsistency != pkgintel.SNIConsistent) {
+		s.hopRecorded = true
+		s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
+			s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
+		)
+	}
+	return s.emit()
+}
+
 func (s *stream) emit() *protocol.PropUpdate {
 	score := 0
 	mode := "none"
@@ -216,6 +267,14 @@ func (s *stream) emit() *protocol.PropUpdate {
 			if mode == "none" {
 				mode = "quic_proxy"
 				reason = "h3_non_standard_port"
+			}
+		}
+		// Hysteria 2 & MASQUE advertise RFC 9221 max_datagram_frame_size >= 1200 in QUIC Transport Parameters.
+		if s.hasDatagram && s.maxDatagramSize >= 1200 && (nonStdPort || s.sniConsistency != pkgintel.SNIConsistent) {
+			score += 20
+			if reason == "normal" {
+				mode = "quic_datagram_proxy"
+				reason = "quic_datagram_tp_anomaly"
 			}
 		}
 	} else if s.salamanderHits >= 3 {

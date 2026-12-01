@@ -1197,3 +1197,66 @@ msgstr "第1層は第0層アクセスリストの後に実行され、TCP/UDP �
 
 msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection."
 msgstr "第2層の各トラフィックカテゴリにデフォルト動作（遮断・WAN/次ホップGW IP 振分・許可・監査）を割り当て、一致 IP を第0層アクセスリストへ自動連携し、ループ防止付きルーティング先を管理します。"
+
+msgid "VLESS / XUDP / XTLS-Vision"
+msgstr "VLESS / XUDP / XTLS-Vision"
+
+msgid "Raw VLESS+XUDP wire parser, TLS Vision/XUDP multiplexed streams, encrypted XHTTP, and mKCP"
+msgstr "生 VLESS+XUDP ワイヤパーサ、TLS Vision/XUDP 多重化ストリーム、暗号化 XHTTP および mKCP 検出"
+
+msgid "DNS-SNI-IP consistency, TLS 1.3 SessionID entropy & forged Ed25519 cert flight (ECH-safe)"
+msgstr "DNS-SNI-IP 整合性検証、TLS 1.3 SessionID エントロピーおよび偽造 Ed25519 証明書フライト長分析（ECH 対応）"
+
+msgid "TUIC v4 / v5 / Juicity / MASQUE"
+msgstr "TUIC v4 / v5 / Juicity / MASQUE"
+
+msgid "QUIC Initial ALPN, RFC 9221 DATAGRAM transport parameters & SNI-IP correlation"
+msgstr "QUIC Initial ALPN、RFC 9221 DATAGRAM トランスポートパラメータおよび SNI-IP 相関分析"
+
+msgid "simple-obfs / Snell"
+msgstr "simple-obfs / Snell 難読化プロキシ"
+
+msgid "Shadowsocks/Snell simple-obfs HTTP & forged SessionTicket TLS masquerading"
+msgstr "Shadowsocks / Snell の simple-obfs HTTP 偽装および偽造 SessionTicket TLS 難読化検出"
+
+msgid "Tor (ORPort / Bridge TLS)"
+msgstr "Tor（ORPort / ブリッジ TLS）"
+
+msgid "514-byte Tor cell periodicity over TLS ApplicationData with constant AEAD overhead"
+msgstr "TLS ApplicationData 固定 AEAD オーバーヘッド下での 514 バイト Tor セル周期性検出"
+
+msgid "Telegram MTProto Proxy"
+msgstr "Telegram MTProto プロキシ"
+
+msgid "MTProto FakeTLS (ee secret) 64-byte Obfuscated2-in-TLS detection"
+msgstr "MTProto FakeTLS（ee シークレット）TLS 内包 64 バイト Obfuscated2 初期化フレーム検出"
+
+msgid "DNS Tunneling (iodine / dnstt)"
+msgstr "DNS トンネリング（iodine / dnstt）"
+
+msgid "High-entropy long-label DNS TXT/NULL/CNAME burst & subdomain tunneling detection"
+msgstr "高エントロピー長ラベル DNS TXT/NULL/CNAME バーストおよびサブドメイントンネル検出"
+
+msgid "WireGuard / AmneziaWG / WARP / Tailscale"
+msgstr "WireGuard / AmneziaWG / WARP / Tailscale"
+
+msgid "Noise_IKpsk2, AmneziaWG S1/S2/Jc padding, Cloudflare WARP & Tailscale Disco"
+msgstr "Noise_IKpsk2、AmneziaWG S1/S2/Jc パディング、Cloudflare WARP および Tailscale Disco 検出"
+
+msgid "OpenVPN (Classic / tls-crypt-v2)"
+msgstr "OpenVPN（従来 / tls-crypt-v2）"
+
+msgid "TCP & UDP Hard-Reset handshake including tls-crypt-v2 WKC packets"
+msgstr "TCP / UDP Hard-Reset ハンドシェイク状態機械（tls-crypt-v2 WKC パケット対応）"
+
+msgid "IPsec / L2TP / PPTP / ZeroTier / ESP / GRE"
+msgstr "IPsec / L2TP / PPTP / ZeroTier / ESP / GRE"
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723), ZeroTier VL1, ESP & GRE"
+msgstr "IKEv1/IKEv2、NAT-T (4500)、L2TP (1701)、PPTP (1723)、ZeroTier VL1、ESP および GRE トンネル検出"
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP/ESP/GRE flows across 21 detector modules covering 30+ proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr "Layer 1 は Layer 0 アクセスリストの直後に実行され、21 個の検出モジュールで 30+ 種類のプロキシ・VPN・ゲームアクセラレータプロトコル（TCP/UDP/ESP/GRE）を解析し、結果を Layer 2 に渡します。階層構成を維持するため、直接上書きアクションは「Layer 2 に委任（推奨）」のままにすることを推奨します。"
+
+msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in \"other\"."
+msgstr "デフォルトでは、「検閲回避 (circumvention)」は主流の検閲回避・プロキシプロトコル（VLESS/XUDP、REALITY、Hysteria 2、TUIC/Juicity/MASQUE、AnyTLS、XHTTP、Mieru、Trojan、simple-obfs、Tor、MTProto、DNS トンネル、FET、UDP-FET、WireGuard/AmneziaWG/WARP）のみに一致し、GeoIP 除外 = cn により中国国内 IP を自動許可します。企業向け/メッシュ VPN（IPsec/ESP/GRE、OpenVPN、SoftEther、SSTP、AnyConnect、Tailscale、ZeroTier、SOCKS、HTTP CONNECT、SSH）はデフォルトで「その他 (other)」に分類されます。"

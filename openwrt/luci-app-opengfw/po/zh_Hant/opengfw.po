@@ -1197,3 +1197,66 @@ msgstr "第 1 層在第 0 層黑白名單之後執行，對 TCP/UDP 流量進行
 
 msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection."
 msgstr "為第 2 層的每個流量分類設定預設處置動作（阻斷、分流至 WAN 口或下一跳閘道 IP、放行或稽核），支援將命中 IP 自動回饋至第 0 層黑白名單，並管理多 WAN / 旁路由出口目標（自動防迴圈）。"
+
+msgid "VLESS / XUDP / XTLS-Vision"
+msgstr "VLESS / XUDP / XTLS-Vision"
+
+msgid "Raw VLESS+XUDP wire parser, TLS Vision/XUDP multiplexed streams, encrypted XHTTP, and mKCP"
+msgstr "原生 VLESS+XUDP 訊框解析、TLS Vision/XUDP 多工串流、加密 XHTTP 與 mKCP 偵測"
+
+msgid "DNS-SNI-IP consistency, TLS 1.3 SessionID entropy & forged Ed25519 cert flight (ECH-safe)"
+msgstr "DNS-SNI-IP 一致性驗證、TLS 1.3 SessionID 熵值與偽造 Ed25519 憑證訊框長度分析（相容 ECH）"
+
+msgid "TUIC v4 / v5 / Juicity / MASQUE"
+msgstr "TUIC v4 / v5 / Juicity / MASQUE"
+
+msgid "QUIC Initial ALPN, RFC 9221 DATAGRAM transport parameters & SNI-IP correlation"
+msgstr "QUIC Initial ALPN、RFC 9221 DATAGRAM 傳輸參數與 SNI-IP 關聯分析"
+
+msgid "simple-obfs / Snell"
+msgstr "simple-obfs / Snell 混淆代理"
+
+msgid "Shadowsocks/Snell simple-obfs HTTP & forged SessionTicket TLS masquerading"
+msgstr "Shadowsocks / Snell 之 simple-obfs HTTP 偽裝與偽造 SessionTicket TLS 混淆偵測"
+
+msgid "Tor (ORPort / Bridge TLS)"
+msgstr "Tor（洋蔥路由 ORPort / 橋接 TLS）"
+
+msgid "514-byte Tor cell periodicity over TLS ApplicationData with constant AEAD overhead"
+msgstr "基於 TLS ApplicationData 固定 AEAD 開銷下之 514 位元組 Tor 單元週期性特徵偵測"
+
+msgid "Telegram MTProto Proxy"
+msgstr "Telegram MTProto 代理"
+
+msgid "MTProto FakeTLS (ee secret) 64-byte Obfuscated2-in-TLS detection"
+msgstr "MTProto FakeTLS（ee 金鑰）TLS 內嵌 64 位元組 Obfuscated2 初始化訊框偵測"
+
+msgid "DNS Tunneling (iodine / dnstt)"
+msgstr "DNS 隱蔽通道（iodine / dnstt）"
+
+msgid "High-entropy long-label DNS TXT/NULL/CNAME burst & subdomain tunneling detection"
+msgstr "高熵長標籤 DNS TXT/NULL/CNAME 突發查詢與子網域通道偵測"
+
+msgid "WireGuard / AmneziaWG / WARP / Tailscale"
+msgstr "WireGuard / AmneziaWG / WARP / Tailscale"
+
+msgid "Noise_IKpsk2, AmneziaWG S1/S2/Jc padding, Cloudflare WARP & Tailscale Disco"
+msgstr "Noise_IKpsk2、AmneziaWG S1/S2/Jc 填充、Cloudflare WARP 與 Tailscale Disco 協定偵測"
+
+msgid "OpenVPN (Classic / tls-crypt-v2)"
+msgstr "OpenVPN（經典 / tls-crypt-v2）"
+
+msgid "TCP & UDP Hard-Reset handshake including tls-crypt-v2 WKC packets"
+msgstr "TCP 與 UDP Hard-Reset 交握狀態機（完整支援 tls-crypt-v2 WKC 封裝封包）"
+
+msgid "IPsec / L2TP / PPTP / ZeroTier / ESP / GRE"
+msgstr "IPsec / L2TP / PPTP / ZeroTier / ESP / GRE"
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723), ZeroTier VL1, ESP & GRE"
+msgstr "IKEv1/IKEv2、NAT-T (4500)、L2TP (1701)、PPTP (1723)、ZeroTier VL1、ESP 與 GRE 通道偵測"
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP/ESP/GRE flows across 21 detector modules covering 30+ proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr "Layer 1 緊接於 Layer 0 黑白名單之後執行，內建 21 個偵測模組涵蓋 30+ 代理、VPN 與遊戲加速器協定（TCP/UDP/ESP/GRE），並將辨識結果交由 Layer 2 分類。建議將直控動作維持為「交由 Layer 2 處理（推薦）」，以保持清晰的分層架構。"
+
+msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in \"other\"."
+msgstr "預設情況下，「翻牆 (circumvention)」僅比對主流代理與翻牆協定（VLESS/XUDP、REALITY、Hysteria 2、TUIC/Juicity/MASQUE、AnyTLS、XHTTP、Mieru、Trojan、simple-obfs、Tor、MTProto、DNS 通道、FET、UDP-FET、WireGuard/AmneziaWG/WARP），並透過 GeoIP 排除 = cn 自動放行中國大陸 IP；企業/組網 VPN（IPsec/ESP/GRE、OpenVPN、SoftEther、SSTP、AnyConnect、Tailscale、ZeroTier、SOCKS、HTTP CONNECT、SSH）預設歸入「其他 (other)」。"

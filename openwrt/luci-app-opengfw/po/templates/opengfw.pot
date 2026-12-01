@@ -1200,3 +1200,66 @@ msgstr ""
 
 msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection."
 msgstr ""
+
+msgid "VLESS / XUDP / XTLS-Vision"
+msgstr ""
+
+msgid "Raw VLESS+XUDP wire parser, TLS Vision/XUDP multiplexed streams, encrypted XHTTP, and mKCP"
+msgstr ""
+
+msgid "DNS-SNI-IP consistency, TLS 1.3 SessionID entropy & forged Ed25519 cert flight (ECH-safe)"
+msgstr ""
+
+msgid "TUIC v4 / v5 / Juicity / MASQUE"
+msgstr ""
+
+msgid "QUIC Initial ALPN, RFC 9221 DATAGRAM transport parameters & SNI-IP correlation"
+msgstr ""
+
+msgid "simple-obfs / Snell"
+msgstr ""
+
+msgid "Shadowsocks/Snell simple-obfs HTTP & forged SessionTicket TLS masquerading"
+msgstr ""
+
+msgid "Tor (ORPort / Bridge TLS)"
+msgstr ""
+
+msgid "514-byte Tor cell periodicity over TLS ApplicationData with constant AEAD overhead"
+msgstr ""
+
+msgid "Telegram MTProto Proxy"
+msgstr ""
+
+msgid "MTProto FakeTLS (ee secret) 64-byte Obfuscated2-in-TLS detection"
+msgstr ""
+
+msgid "DNS Tunneling (iodine / dnstt)"
+msgstr ""
+
+msgid "High-entropy long-label DNS TXT/NULL/CNAME burst & subdomain tunneling detection"
+msgstr ""
+
+msgid "WireGuard / AmneziaWG / WARP / Tailscale"
+msgstr ""
+
+msgid "Noise_IKpsk2, AmneziaWG S1/S2/Jc padding, Cloudflare WARP & Tailscale Disco"
+msgstr ""
+
+msgid "OpenVPN (Classic / tls-crypt-v2)"
+msgstr ""
+
+msgid "TCP & UDP Hard-Reset handshake including tls-crypt-v2 WKC packets"
+msgstr ""
+
+msgid "IPsec / L2TP / PPTP / ZeroTier / ESP / GRE"
+msgstr ""
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723), ZeroTier VL1, ESP & GRE"
+msgstr ""
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP/ESP/GRE flows across 21 detector modules covering 30+ proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr ""
+
+msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in \"other\"."
+msgstr ""

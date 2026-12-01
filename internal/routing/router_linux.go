@@ -552,6 +552,19 @@ func (b *linuxBackend) RemoveDynamicEntry(t protocol.WANTarget, key string, _ bo
 	return runCmd("ipset", "del", "ogfw_pbr4_"+sfx, elem, "-exist")
 }
 
+// RemoveStaleTargets cleans up ip rules and iptables/ipset references left behind
+// when a WAN routing target is deleted during live configuration hot-reload.
+func (b *linuxBackend) RemoveStaleTargets(removed []protocol.WANTarget) {
+	for _, t := range removed {
+		fwmarkExpr := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
+		tableStr := strconv.Itoa(t.TableID)
+		_ = runCmd("ip", "-4", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+		_ = runCmd("ip", "-6", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+		_ = runCmd("ip", "-4", "route", "flush", "table", tableStr)
+		_ = runCmd("ip", "-6", "route", "flush", "table", tableStr)
+	}
+}
+
 func (b *linuxBackend) Cleanup(targets []protocol.WANTarget) error {
 	if b.useNFT {
 		_ = runCmd("nft", "delete", "table", "inet", pbrNftTable)

@@ -183,11 +183,15 @@ func (w *worker) safeProcess(streamID uint32, p gopacket.Packet) (dec protocol.V
 
 func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDecision {
 	netLayer := p.NetworkLayer()
-	trLayer := p.TransportLayer()
-	if netLayer == nil || trLayer == nil {
+	if netLayer == nil {
 		return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
 	}
 	ipFlow := netLayer.NetworkFlow()
+	trLayer := p.TransportLayer()
+	if trLayer == nil {
+		// Detect L3 VPN encapsulation protocols that lack TCP/UDP headers: IPsec ESP (50) and GRE (47).
+		return w.handleL3Tunnel(ipFlow, netLayer)
+	}
 	switch tr := trLayer.(type) {
 	case *layers.TCP:
 		return w.handleTCP(ipFlow, p.Metadata(), tr)
@@ -212,6 +216,64 @@ func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDec
 	default:
 		return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
 	}
+}
+
+// handleL3Tunnel inspects non-TCP/UDP L3 VPN protocols (IPsec ESP proto 50 and GRE proto 47)
+// through Layer 0 -> Layer 1 (ipsec) -> Layer 2 -> Layer 3 so ESP/GRE tunnels are never blind spots.
+func (w *worker) handleL3Tunnel(ipFlow gopacket.Flow, netLayer gopacket.NetworkLayer) protocol.VerdictDecision {
+	var ipProto layers.IPProtocol
+	switch nl := netLayer.(type) {
+	case *layers.IPv4:
+		ipProto = nl.Protocol
+	case *layers.IPv6:
+		ipProto = nl.NextHeader
+	default:
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+	}
+
+	var trProto protocol.TransportProto
+	var subtype string
+	switch ipProto {
+	case layers.IPProtocolESP:
+		trProto = protocol.ProtoESP
+		subtype = "esp"
+	case layers.IPProtocolGRE:
+		trProto = protocol.ProtoGRE
+		subtype = "gre"
+	default:
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+	}
+
+	srcIP := append(net.IP(nil), ipFlow.Src().Raw()...)
+	dstIP := append(net.IP(nil), ipFlow.Dst().Raw()...)
+	meta := protocol.FlowMeta{
+		Proto:     trProto,
+		SrcIP:     srcIP,
+		DstIP:     dstIP,
+		FirstSeen: time.Now(),
+	}
+	pol := w.getPolicy()
+	if vd, final := w.checkDynamicBlock(meta, pol.Mode()); final {
+		return vd
+	}
+	if w.intel != nil && w.intel.IsPrivateOrLocal(dstIP) {
+		return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
+	}
+	bag := protocol.PropertyBag{
+		"ipsec": protocol.Props{"detected": true, "subtype": subtype},
+	}
+	if cls := w.getClassifier().Evaluate(meta, bag, w.intel); cls.Detected {
+		bag["classify"] = cls.ToProps()
+	}
+	res := pol.Evaluate(meta, bag)
+	if len(res.LogMatches) > 0 {
+		w.recordLogMatches(meta, res.LogMatches, nil, pol.Mode())
+	}
+	if res.Action != protocol.ActionMaybe && res.Action != protocol.ActionModify {
+		vd, _ := w.resolveDisposition(meta, res, pol.Mode())
+		return vd
+	}
+	return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
 }
 
 func (w *worker) checkDynamicBlock(meta protocol.FlowMeta, mode protocol.Mode) (protocol.VerdictDecision, bool) {
@@ -290,6 +352,13 @@ func (w *worker) preRouteFromDNS(meta protocol.FlowMeta, bag protocol.PropertyBa
 		limit = 16
 	}
 
+	// When NFQUEUE dns_snoop_out captures a router->LAN DNS reply without seeing the
+	// client->router query first, meta.SrcPort == 53 and meta.DstIP is the LAN client!
+	clientIP := meta.SrcIP
+	if meta.SrcPort == 53 && meta.DstPort != 53 && meta.DstIP != nil {
+		clientIP = meta.DstIP
+	}
+
 	for _, ipStr := range rawIPs[:limit] {
 		ip := net.ParseIP(ipStr)
 		if ip == nil || (w.intel != nil && w.intel.IsPrivateOrLocal(ip)) {
@@ -298,7 +367,7 @@ func (w *worker) preRouteFromDNS(meta protocol.FlowMeta, bag protocol.PropertyBa
 		probeMeta := protocol.FlowMeta{
 			StreamID: meta.StreamID,
 			Proto:    protocol.ProtoTCP,
-			SrcIP:    meta.SrcIP,
+			SrcIP:    clientIP,
 			DstIP:    ip,
 			DstPort:  443,
 		}
@@ -320,7 +389,7 @@ func (w *worker) preRouteFromDNS(meta protocol.FlowMeta, bag protocol.PropertyBa
 			w.audit.Record(pkgaudit.Event{
 				Timestamp:        time.Now(),
 				Transport:        "dns",
-				SrcIP:            meta.SrcIP.String(),
+				SrcIP:            clientIP.String(),
 				DstIP:            ipStr,
 				DetectedProtocol: "dns_preroute",
 				RuleName:         dec.RuleName,

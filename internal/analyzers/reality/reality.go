@@ -3,6 +3,8 @@
 package reality
 
 import (
+	"encoding/binary"
+	"strings"
 	"time"
 
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
@@ -16,37 +18,79 @@ const (
 	scoreDetectedThresh = 70
 	scoreSuspectThresh  = 45
 	highSessionEntropy  = 3.8 // 32-byte random/encrypted SessionID typically >= 4.2 bits/byte
+	extPreSharedKey     = 0x0029
 )
 
+// knownBigTechCertSuffixes lists high-profile domains frequently borrowed by VLESS+REALITY
+// whose real production TLS 1.3 full handshakes ALWAYS transmit a multi-certificate CA chain
+// (>= 1,800B), whereas REALITY's forged temporary Ed25519 certificate flight is only 180..820B.
+var knownBigTechCertSuffixes = []string{
+	"microsoft.com", "apple.com", "icloud.com", "amazon.com", "aws.amazon.com",
+	"yahoo.com", "google.com", "github.com", "cloudflare.com", "samsung.com",
+	"oracle.com", "nvidia.com", "paypal.com", "tesla.com", "bing.com",
+	"live.com", "office.com", "windows.com", "azure.com", "adobe.com",
+}
+
+func isKnownBigTechCertDomain(sni string) bool {
+	s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sni), "."))
+	if s == "" {
+		return false
+	}
+	for _, suf := range knownBigTechCertSuffixes {
+		if s == suf || strings.HasSuffix(s, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExtension(exts []uint16, target uint16) bool {
+	for _, e := range exts {
+		if e == target {
+			return true
+		}
+	}
+	return false
+}
+
 // Analyzer detects VLESS+REALITY, ShadowTLS v3, and SNI-spoofing TLS 1.3 tunnels
-// by correlating ClientHello & ServerHello (JA4/JA4S, TLS 1.3 SessionID echo) with
-// the router's live DNS-SNI-IP intelligence hub while exempting game accelerators.
+// by correlating ClientHello, ServerHello, TLS 1.3 Server Certificate Flight size,
+// and async DNS-SNI-IP intelligence while exempting ECH & commercial game accelerators.
 type Analyzer struct{}
 
 var _ pkganalyzer.TCPAnalyzer = (*Analyzer)(nil)
 
 func (a *Analyzer) Name() string   { return "reality" }
-func (a *Analyzer) ByteLimit() int { return maxBuffer * 2 }
+func (a *Analyzer) ByteLimit() int { return maxBuffer * 3 }
 
 func (a *Analyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
 	return &stream{ctx: ctx}
 }
 
 type stream struct {
-	ctx                pkganalyzer.Context
-	cBuf               []byte
-	sBuf               []byte
-	chDone             bool
-	ch                 tlsanalyzer.ClientHelloInfo
-	score              int
-	reason             string
-	consistency        pkgintel.SNIConsistency
-	nonStdPort         bool
-	tls13AuthSID       bool
-	serverTLS13        bool
-	serverSessionEcho  bool
-	ja4s               string
-	shadowTLSSuspect   bool
+	ctx               pkganalyzer.Context
+	cBuf              []byte
+	sBuf              []byte
+	chDone            bool
+	shDone            bool
+	hasPSK            bool
+	ch                tlsanalyzer.ClientHelloInfo
+	score             int
+	reason            string
+	consistency       pkgintel.SNIConsistency
+	consistencyDetail string
+	nonStdPort        bool
+	tls13AuthSID      bool
+	serverTLS13       bool
+	serverSessionEcho bool
+	serverCertBytes   int
+	echoScored        bool
+	certScored        bool
+	ja4s              string
+	shadowTLSSuspect  bool
+	chTime            time.Time
+	shTime            time.Time
+	dataRTTChecked    bool
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
@@ -57,30 +101,52 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		return nil, false
 	}
 
-	// Stage 1: Parse ClientHello
+	// Stage 1: Obtain ClientHello (zero-copy reuse from Stage-1 SharedFlowState.TLS when available).
 	if !s.chDone {
-		if dir != pkganalyzer.DirClientToServer {
-			return nil, false
+		if s.ctx.Shared != nil && s.ctx.Shared.TLS.ClientHelloParsed {
+			st := &s.ctx.Shared.TLS
+			s.ch = tlsanalyzer.ClientHelloInfo{
+				SNI:               st.SNI,
+				ALPN:              st.ALPN,
+				JA3:               st.JA3,
+				JA4:               st.JA4,
+				SessionID:         st.SessionID,
+				SessionIDEntropy:  st.SessionIDEntropy,
+				HasECH:            st.HasECH,
+				HasESNI:           st.HasESNI,
+				Extensions:        st.Extensions,
+				SupportedVersions: nil,
+			}
+			if st.TLS13 {
+				s.ch.SupportedVersions = []uint16{0x0304}
+			}
+			s.chTime = st.ClientHelloTime
+			s.chDone = true
+		} else {
+			if dir != pkganalyzer.DirClientToServer {
+				return nil, false
+			}
+			if len(s.cBuf)+len(data) > maxBuffer {
+				return nil, true
+			}
+			s.cBuf = append(s.cBuf, data...)
+			body, needMore, invalid := tlsanalyzer.ExtractClientHelloFromRecords(s.cBuf)
+			if invalid {
+				return nil, true
+			}
+			if needMore {
+				return nil, false
+			}
+			ch, ok := tlsanalyzer.ParseClientHello(body)
+			if !ok {
+				return nil, true
+			}
+			s.ch = ch
+			s.chTime = time.Now()
+			s.chDone = true
+			s.cBuf = nil
 		}
-		if len(s.cBuf)+len(data) > maxBuffer {
-			return nil, true
-		}
-		s.cBuf = append(s.cBuf, data...)
-
-		body, needMore, invalid := tlsanalyzer.ExtractClientHelloFromRecords(s.cBuf)
-		if invalid {
-			return nil, true
-		}
-		if needMore {
-			return nil, false
-		}
-		ch, ok := tlsanalyzer.ParseClientHello(body)
-		if !ok {
-			return nil, true
-		}
-		s.ch = ch
-		s.chDone = true
-		s.cBuf = nil
+		s.hasPSK = hasExtension(s.ch.Extensions, extPreSharedKey)
 
 		// Private/LAN TLS traffic and well-known public DoH/DoT resolvers are exempted.
 		if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP)) {
@@ -91,7 +157,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 					"suspect":         false,
 					"score":           0,
 					"confidence":      "none",
-					"sni":             ch.SNI,
+					"sni":             s.ch.SNI,
 					"sni_consistency": string(pkgintel.SNIConsistent),
 					"reason":          "private_or_public_dns_destination",
 				},
@@ -99,7 +165,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		}
 		// Verified commercial game accelerators & game services are exempted.
 		if s.ctx.Intel != nil {
-			if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ch.SNI); matched {
+			if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, s.ch.SNI); matched {
 				s.ctx.Intel.RecordClientAccelerator(s.ctx.Flow.SrcIP, vendor, time.Now())
 				return &protocol.PropUpdate{
 					Op: protocol.UpdateReplace,
@@ -108,7 +174,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 						"suspect":         false,
 						"score":           0,
 						"confidence":      "none",
-						"sni":             ch.SNI,
+						"sni":             s.ch.SNI,
 						"sni_consistency": string(pkgintel.SNIConsistent),
 						"reason":          "exempt_game_accel_" + vendor,
 					},
@@ -120,74 +186,189 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 
 		// Fast-path decision:
 		//  - Confirmed high-confidence mismatch (score >= 70) -> emit and finish immediately!
-		//  - Clean consistent SNI (score == 0 or consistent) -> emit and finish immediately!
-		//  - Borderline/suspect TLS 1.3 (e.g., bare-IP + non-std port) -> wait for ServerHello
-		//    to verify TLS 1.3 negotiation & SessionID echo (eliminates TLS 1.2 false positives!).
-		if s.score >= scoreDetectedThresh || s.consistency == pkgintel.SNIConsistent || s.score < 30 || !ch.SupportsTLS13() {
+		//  - Legitimate DNS-verified or non-TLS 1.3 or ECH flow -> emit and finish immediately!
+		//  - Keep listening through ServerHello + Server Cert Flight for:
+		//      (a) borderline / bare-IP TLS 1.3 candidates (including port 443 & async DNS warm-up!),
+		//      (b) same-cloud-provider fallback matches (e.g. Azure/AWS VPS borrowing microsoft/aws SNI)
+		//          where DNS did NOT directly resolve that IP, so we inspect the server cert flight size!
+		isSameCloudFallback := s.consistency == pkgintel.SNIConsistent &&
+			(strings.HasPrefix(s.consistencyDetail, "cloud_provider_") || strings.HasPrefix(s.consistencyDetail, "shared_cloud_"))
+		needServerInspect := s.ch.SupportsTLS13() && !s.ch.HasECH &&
+			(s.score >= 30 || (!s.hasPSK && isSameCloudFallback && isKnownBigTechCertDomain(s.ch.SNI)))
+		if s.score >= scoreDetectedThresh || !needServerInspect {
 			return s.buildProps(), true
 		}
 		return s.buildProps(), false
 	}
 
-	// Stage 2: Correlate ServerHello for borderline TLS 1.3 candidates.
-	if dir != pkganalyzer.DirServerToClient {
-		return nil, false
-	}
-	if len(s.sBuf)+len(data) > maxBuffer {
-		return s.buildProps(), true
-	}
-	s.sBuf = append(s.sBuf, data...)
-	body, needMore, invalid := tlsanalyzer.ExtractHandshakeFromRecords(s.sBuf, tlsanalyzer.HandshakeServerHi)
-	if invalid {
-		return s.buildProps(), true
-	}
-	if needMore {
-		return nil, false
-	}
-	sh, ok := tlsanalyzer.ParseServerHello(body)
-	if !ok {
-		return s.buildProps(), true
-	}
-	s.sBuf = nil
-	isTLS13 := sh.SelectedVersion == 0x0304
-	s.serverTLS13 = isTLS13
-	s.ja4s = sh.JA4S
-	if len(s.ch.SessionID) == 32 && len(sh.SessionID) == 32 && string(s.ch.SessionID) == string(sh.SessionID) {
-		s.serverSessionEcho = true
+	// Stage 2: Correlate ServerHello + Server Encrypted Handshake Cert Flight.
+	if !s.shDone {
+		if s.ctx.Shared != nil && s.ctx.Shared.TLS.ServerHelloParsed {
+			st := &s.ctx.Shared.TLS
+			s.serverTLS13 = st.ServerTLS13
+			s.serverSessionEcho = st.ServerSessionEcho
+			s.ja4s = st.JA4S
+			s.shTime = st.ServerHelloTime
+			s.serverCertBytes = st.ServerCertFlightBytes
+			s.shDone = true
+		} else {
+			if dir != pkganalyzer.DirServerToClient {
+				return nil, false
+			}
+			if len(s.sBuf)+len(data) > maxBuffer {
+				return s.buildProps(), true
+			}
+			s.sBuf = append(s.sBuf, data...)
+			body, needMore, invalid := tlsanalyzer.ExtractHandshakeFromRecords(s.sBuf, tlsanalyzer.HandshakeServerHi)
+			if invalid {
+				return s.buildProps(), true
+			}
+			if needMore {
+				return nil, false
+			}
+			sh, ok := tlsanalyzer.ParseServerHello(body)
+			if !ok {
+				return s.buildProps(), true
+			}
+			s.serverTLS13 = sh.SelectedVersion == 0x0304
+			s.ja4s = sh.JA4S
+			s.shTime = time.Now()
+			if len(s.ch.SessionID) == 32 && len(sh.SessionID) == 32 && string(s.ch.SessionID) == string(sh.SessionID) {
+				s.serverSessionEcho = true
+			}
+			s.serverCertBytes = countTrailingAppDataBytes(s.sBuf)
+			s.sBuf = nil
+			s.shDone = true
+		}
+
+		// Re-check SNI consistency now that 1 RTT has elapsed (async upstream DNS cache is warm!).
+		if s.consistency == pkgintel.SNIBareIP && s.ctx.Intel != nil && s.ch.SNI != "" {
+			if c2, d2 := s.ctx.Intel.VerifySNIConsistency(s.ch.SNI, s.ctx.Flow.DstIP); c2 != s.consistency {
+				s.consistency = c2
+				if c2 == pkgintel.SNIMismatch {
+					s.score = 85
+					s.reason = d2
+					return s.buildProps(), true
+				} else if c2 == pkgintel.SNIConsistent {
+					s.score = 0
+					s.reason = d2
+				}
+			}
+		}
+
+		if !s.serverTLS13 {
+			// VLESS+REALITY strictly requires TLS 1.3; clear suspect score for TLS 1.2 legacy servers!
+			s.score = 0
+			s.reason = "downgraded_tls12_not_reality"
+			return s.buildProps(), true
+		}
+
+		// Always evaluate ServerHello TLS 1.3 echo + any already-buffered server cert flight.
+		// If clearly confirmed (>= 70), return immediately; otherwise wait 1 more turn to capture full cert flight!
+		s.applyServerTLS13Scoring()
+		if s.score >= scoreDetectedThresh {
+			return s.buildProps(), true
+		}
+		return s.buildProps(), false
 	}
 
-	if !isTLS13 {
-		// VLESS+REALITY strictly requires TLS 1.3. A server negotiating TLS 1.2 cannot
-		// be REALITY -> clear suspect score to eliminate TLS 1.2 legacy server false positives!
-		s.score = 0
-		s.reason = "downgraded_tls12_not_reality"
-	} else if s.serverSessionEcho && s.tls13AuthSID && s.consistency == pkgintel.SNIBareIP && s.nonStdPort {
-		// Domestic China bare-IP non-443 TLS 1.3 SDK/PCDN nodes (e.g. NXDOMAIN synthetic SNIs)
-		// remain suspect-only (score 55) rather than confirmed REALITY; real REALITY either
-		// produces SNIMismatch or targets an overseas VPS IP!
-		if s.ctx.Intel != nil && s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP) {
+	// Stage 3: Capture remaining server handshake flight bytes before Client's first post-HS packet.
+	if dir == pkganalyzer.DirServerToClient {
+		if s.ctx.Shared != nil && s.ctx.Shared.TLS.ServerCertFlightBytes > s.serverCertBytes {
+			s.serverCertBytes = s.ctx.Shared.TLS.ServerCertFlightBytes
+		} else {
+			s.serverCertBytes += countTrailingAppDataBytes(data)
+		}
+		return nil, false
+	}
+
+	// Client sent post-handshake data -> Server Certificate Flight is now 100% complete!
+	if s.ctx.Shared != nil && s.ctx.Shared.TLS.ServerCertFlightBytes > 0 {
+		s.serverCertBytes = s.ctx.Shared.TLS.ServerCertFlightBytes
+	}
+	s.applyServerTLS13Scoring()
+
+	// ShadowTLS v3 RTT-discontinuity check (outer handshake relayed to real dest vs local proxy response).
+	if !s.dataRTTChecked && !s.chTime.IsZero() && !s.shTime.IsZero() {
+		s.dataRTTChecked = true
+		hsRTT := s.shTime.Sub(s.chTime)
+		postGap := time.Since(s.shTime)
+		if hsRTT >= 45*time.Millisecond && postGap > 0 && postGap*3 < hsRTT && s.consistency != pkgintel.SNIConsistent {
+			s.shadowTLSSuspect = true
+			s.score += 15
+			if s.score > 100 {
+				s.score = 100
+			}
+		}
+	}
+
+	return s.buildProps(), true
+}
+
+func (s *stream) applyServerTLS13Scoring() {
+	isDomestic := s.ctx.Intel != nil && s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP)
+
+	// 1. REALITY forged Ed25519 certificate flight detector (full handshake without PSK resumption):
+	//    Real big-tech CA chains are 1,800..6,000B; REALITY forged cert flights are 180..820B!
+	//    Catches VLESS+REALITY+XUDP on port 443 AND on same-cloud Azure/AWS VPS!
+	if !s.certScored && !s.hasPSK && s.serverCertBytes >= 180 && s.serverCertBytes <= 820 {
+		s.certScored = true
+		if isKnownBigTechCertDomain(s.ch.SNI) {
+			if s.score < 85 {
+				s.score = 85
+			}
+			s.reason = "reality_forged_small_cert_flight"
+			return
+		}
+		if s.consistency == pkgintel.SNIBareIP && !isDomestic {
+			s.score += 35
+			if s.score > 100 {
+				s.score = 100
+			}
+			s.reason = "bare_ip_small_cert_flight_tls13"
+			return
+		}
+	}
+
+	// 2. Classic non-standard-port bare-IP TLS 1.3 + SessionID echo corroboration.
+	if !s.echoScored && s.serverSessionEcho && s.tls13AuthSID && s.consistency == pkgintel.SNIBareIP && s.nonStdPort {
+		s.echoScored = true
+		if isDomestic {
 			if s.score >= scoreDetectedThresh {
 				s.score = 55
 			}
 			s.reason = "domestic_bare_ip_nonstd_tls13_suspect"
 		} else {
-			// Confirmed bidirectional TLS 1.3 + 32B SessionID echo + overseas bare IP + non-standard port.
 			s.score += 15
 			if s.score > 100 {
 				s.score = 100
 			}
 			s.reason = "bare_ip_nonstd_tls13_server_echo"
 		}
-	} else if isTLS13 && !s.serverSessionEcho && len(s.ch.SessionID) == 32 {
-		// Non-RFC8446 SessionID echo mismatch in TLS 1.3 can indicate custom TLS relay / ShadowTLS tampering.
-		s.shadowTLSSuspect = true
-		s.score += 10
-		if s.score > 100 {
-			s.score = 100
-		}
 	}
+}
 
-	return s.buildProps(), true
+func countTrailingAppDataBytes(data []byte) int {
+	total := 0
+	pos := 0
+	for pos+5 <= len(data) {
+		ct := data[pos]
+		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
+			break
+		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || recLen > 18432 {
+			break
+		}
+		if ct == tlsanalyzer.RecordAppData {
+			total += recLen
+		}
+		if pos+5+recLen > len(data) {
+			break
+		}
+		pos += 5 + recLen
+	}
+	return total
 }
 
 func (s *stream) scoreClientHello() {
@@ -200,12 +381,21 @@ func (s *stream) scoreClientHello() {
 	if s.ctx.Intel != nil && ch.SNI != "" {
 		consistency, consistencyDetail = s.ctx.Intel.VerifySNIConsistency(ch.SNI, s.ctx.Flow.DstIP)
 	}
+	s.consistencyDetail = consistencyDetail
+
+	// ECH (Encrypted Client Hello) outer SNIs (e.g. cloudflare-ech.com / public_name) legitimately
+	// differ from the user's queried inner domain -> prevent false SNI-mismatch triggers!
+	if ch.HasECH && consistency != pkgintel.SNIConsistent {
+		s.score = 0
+		s.reason = "ech_outer_sni_exempt"
+		s.consistency = pkgintel.SNIConsistent
+		s.nonStdPort = !isStandardTLSPort(s.ctx.Flow.DstPort)
+		s.tls13AuthSID = false
+		return
+	}
 
 	switch consistency {
 	case pkgintel.SNIMismatch:
-		// Both local DNS mismatch (`resolved_as_<non_cdn>`) and cross-provider upstream
-		// mismatch (`sni_ip_mismatch_upstream`, after same-/16, same-provider, and dynamic
-		// CDN filtering) are high-confidence VLESS+REALITY / SNI-spoofing signals.
 		score += 70
 		reason = consistencyDetail
 	case pkgintel.SNIBareIP:
@@ -218,13 +408,11 @@ func (s *stream) scoreClientHello() {
 		}
 	}
 
-	// VLESS+REALITY mandates TLS 1.3 and embeds its encrypted auth token in the 32-byte SessionID.
 	tls13HighEntropySID := ch.SupportsTLS13() && len(ch.SessionID) == 32 && ch.SessionIDEntropy >= highSessionEntropy
 	if tls13HighEntropySID && consistency != pkgintel.SNIConsistent {
 		score += 15
 	}
 
-	// Borrowed public SNI sent to an uncommon TCP port (not 443/8443/993/995/465/853).
 	nonStdPort := !isStandardTLSPort(s.ctx.Flow.DstPort)
 	if nonStdPort && ch.SNI != "" && consistency != pkgintel.SNIConsistent {
 		score += 15
@@ -233,7 +421,6 @@ func (s *stream) scoreClientHello() {
 		}
 	}
 
-	// Absence of SNI on TLS 1.3 with 32-byte high-entropy SessionID to a bare public IP.
 	if ch.SNI == "" && tls13HighEntropySID && s.ctx.Intel != nil && !s.ctx.Intel.HasAnyDNSRecord(s.ctx.Flow.DstIP) {
 		score += 40
 		reason = "nosni_bare_ip_tls13"
@@ -272,6 +459,7 @@ func (s *stream) buildProps() *protocol.PropUpdate {
 			"ja4s":                s.ja4s,
 			"server_tls13":        s.serverTLS13,
 			"server_session_echo": s.serverSessionEcho,
+			"server_cert_bytes":   s.serverCertBytes,
 			"shadowtls_suspect":   s.shadowTLSSuspect,
 			"sni_consistency":     string(s.consistency),
 			"sni_mismatch":        s.consistency == pkgintel.SNIMismatch,
@@ -292,7 +480,7 @@ func (s *stream) Close(_ bool) *protocol.PropUpdate {
 
 func isStandardTLSPort(p uint16) bool {
 	switch p {
-	case 443, 465, 587, 853, 993, 995, 5223, 5228, 8443:
+	case 443, 465, 587, 853, 990, 993, 995, 2053, 2083, 2087, 2096, 5061, 5222, 5223, 5228, 6443, 8443, 8883, 9443:
 		return true
 	default:
 		return false

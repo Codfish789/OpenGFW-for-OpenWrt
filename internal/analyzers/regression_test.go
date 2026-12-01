@@ -16,7 +16,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 )
 
-// Regression test for EVAS-01: splitting a fully encrypted TCP stream into tiny
+// Regression test: splitting a fully encrypted TCP stream into tiny
 // initial chunks (<16 bytes each) must NOT evade FET detection.
 func TestFETResistsSmallChunkSplittingEvasion(t *testing.T) {
 	hub := intel.NewHub(config.IntelConfig{}, nil)

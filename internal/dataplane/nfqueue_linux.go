@@ -138,9 +138,17 @@ func (n *NFQueueIO) Register(ctx context.Context, cb PacketCallback) error {
 			if a.Ct != nil {
 				ctMeta = ExtractConntrackMeta(*a.Ct)
 			}
+			sid := ctMeta.ID
+			if sid == 0 {
+				// Fallback to canonical bidirectional 5-tuple hash when nf_conntrack_netlink
+				// omits CTA_ID so UDP/TCP flows never collapse onto worker 0 / streamID 0.
+				if pm, ok := ComputeCanonicalStreamID(*a.Payload); ok {
+					sid = pm.StreamID
+				}
+			}
 			pkt := &nfPacket{
 				id:         *a.PacketID,
-				streamID:   ctMeta.ID,
+				streamID:   sid,
 				origCtMark: ctMeta.Mark,
 				data:       *a.Payload,
 			}

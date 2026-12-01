@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bytes"
 	"container/list"
 	"net"
 	"time"
@@ -22,12 +23,53 @@ type udpAnalyzerEntry struct {
 	quota    int
 }
 
+// udpFlowKey is a zero-allocation canonical bidirectional 5-tuple key for UDP streams.
+// Using the exact 5-tuple instead of 32-bit StreamID prevents hash collisions and prevents
+// catastrophic flow-thrashing when NFQUEUE lacks CTA_ID (ctMeta.ID == 0).
+type udpFlowKey struct {
+	aIP   [16]byte
+	bIP   [16]byte
+	aPort uint16
+	bPort uint16
+	isV6  bool
+}
+
+func makeUDPFlowKey(ipFlow, udpFlow gopacket.Flow) udpFlowKey {
+	srcRaw := ipFlow.Src().Raw()
+	dstRaw := ipFlow.Dst().Raw()
+	sp := udpFlow.Src().Raw()
+	dp := udpFlow.Dst().Raw()
+	var sPort, dPort uint16
+	if len(sp) >= 2 {
+		sPort = uint16(sp[0])<<8 | uint16(sp[1])
+	}
+	if len(dp) >= 2 {
+		dPort = uint16(dp[0])<<8 | uint16(dp[1])
+	}
+	var k udpFlowKey
+	k.isV6 = len(srcRaw) == 16
+	cmp := bytes.Compare(srcRaw, dstRaw)
+	if cmp < 0 || (cmp == 0 && sPort <= dPort) {
+		copy(k.aIP[:], srcRaw)
+		copy(k.bIP[:], dstRaw)
+		k.aPort = sPort
+		k.bPort = dPort
+	} else {
+		copy(k.aIP[:], dstRaw)
+		copy(k.bIP[:], srcRaw)
+		k.aPort = dPort
+		k.bPort = sPort
+	}
+	return k
+}
+
 type udpStream struct {
 	worker     *worker
 	policy     pkgpolicy.Engine
 	meta       protocol.FlowMeta
 	ipFlow     gopacket.Flow
 	udpFlow    gopacket.Flow
+	shared     *pkganalyzer.SharedFlowState
 	bag        protocol.PropertyBag
 	active     []*udpAnalyzerEntry
 	loggedRule map[string]struct{}
@@ -37,7 +79,7 @@ type udpStream struct {
 }
 
 type udpLRUEntry struct {
-	key    uint32
+	key    udpFlowKey
 	stream *udpStream
 }
 
@@ -48,7 +90,7 @@ type udpStreamManager struct {
 	nextStream func() int64
 	capacity   int
 	ll         *list.List
-	items      map[uint32]*list.Element
+	items      map[udpFlowKey]*list.Element
 }
 
 func newUDPStreamManager(w *worker, nextStream func() int64, capacity int) *udpStreamManager {
@@ -60,7 +102,7 @@ func newUDPStreamManager(w *worker, nextStream func() int64, capacity int) *udpS
 		nextStream: nextStream,
 		capacity:   capacity,
 		ll:         list.New(),
-		items:      make(map[uint32]*list.Element, 256),
+		items:      make(map[udpFlowKey]*list.Element, 256),
 	}
 }
 
@@ -84,10 +126,12 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 	}
 
 	pol := m.worker.getPolicy()
+	shared := &pkganalyzer.SharedFlowState{}
 	ctx := pkganalyzer.Context{
 		Flow:   meta,
 		Logger: m.worker.logger,
 		Intel:  m.worker.intel,
+		Shared: shared,
 	}
 
 	var entries []*udpAnalyzerEntry
@@ -110,6 +154,7 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 		meta:     meta,
 		ipFlow:   ipFlow,
 		udpFlow:  udpFlow,
+		shared:   shared,
 		bag:      make(protocol.PropertyBag),
 		active:   entries,
 		virgin:   true,
@@ -117,12 +162,13 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 	}
 }
 
-func (m *udpStreamManager) matchAndFeed(streamID uint32, ipFlow gopacket.Flow, udp *layers.UDP) protocol.VerdictDecision {
+func (m *udpStreamManager) matchAndFeed(_ uint32, ipFlow gopacket.Flow, udp *layers.UDP) protocol.VerdictDecision {
 	udpFlow := udp.TransportFlow()
+	fkey := makeUDPFlowKey(ipFlow, udpFlow)
 	var st *udpStream
 	dir := pkganalyzer.DirClientToServer
 
-	if elem, ok := m.items[streamID]; ok {
+	if elem, ok := m.items[fkey]; ok {
 		entry := elem.Value.(*udpLRUEntry)
 		fwd := entry.stream.ipFlow == ipFlow && entry.stream.udpFlow == udpFlow
 		rev := entry.stream.ipFlow == ipFlow.Reverse() && entry.stream.udpFlow == udpFlow.Reverse()
@@ -140,8 +186,8 @@ func (m *udpStreamManager) matchAndFeed(streamID uint32, ipFlow gopacket.Flow, u
 		}
 	} else {
 		st = m.newStream(ipFlow, udpFlow, udp)
-		elem := m.ll.PushFront(&udpLRUEntry{key: streamID, stream: st})
-		m.items[streamID] = elem
+		elem := m.ll.PushFront(&udpLRUEntry{key: fkey, stream: st})
+		m.items[fkey] = elem
 		if m.ll.Len() > m.capacity {
 			oldest := m.ll.Back()
 			if oldest != nil {
@@ -173,8 +219,10 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.Ver
 
 	updated := false
 	dnsUpdated := false
-	for i := len(s.active) - 1; i >= 0; i-- {
-		entry := s.active[i]
+	// Forward iteration preserves deterministic Stage-1 -> Stage-2 ordering so shared parsers
+	// (dns, quic) populate s.shared BEFORE Stage-2 detectors (hysteria2, tuic, vless, etc.) run.
+	kept := s.active[:0]
+	for _, entry := range s.active {
 		upd, done := entry.stream.Feed(dir, payload)
 		var closeUpd *protocol.PropUpdate
 		if entry.hasLimit {
@@ -196,10 +244,11 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.Ver
 				dnsUpdated = true
 			}
 		}
-		if done {
-			s.active = append(s.active[:i], s.active[i+1:]...)
+		if !done {
+			kept = append(kept, entry)
 		}
 	}
+	s.active = kept
 
 	if dnsUpdated {
 		s.worker.preRouteFromDNS(s.meta, s.bag, s.policy)

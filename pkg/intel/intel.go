@@ -206,4 +206,18 @@ type Hub interface {
 
 	// ListAutoAccessIPs returns active runtime auto-added entries filtered by kind ("whitelist"|"blacklist"|"").
 	ListAutoAccessIPs(kind string) []AutoListEntry
+
+	// RecordEndpointSignal aggregates behavioral/heuristic proxy evidence across multiple flows
+	// targeting the same (srcIP, dstIP, dstPort) endpoint within a sliding 5-minute window.
+	// Returns cumulative capped score, count of distinct signal types, and flow count.
+	RecordEndpointSignal(srcIP, dstIP net.IP, dstPort uint16, signal string, weight int, now time.Time) (totalScore int, distinctSignals int, flowCount int)
+
+	// RecordTLSSplitStream correlates paired concurrent TLS/QUIC connections from the same
+	// client to the same (dstIP, sni) where one stream is heavily upload-biased and a sibling
+	// stream is heavily download-biased (signature of encrypted VLESS+XHTTP / SplitHTTP over TLS).
+	RecordTLSSplitStream(srcIP, dstIP net.IP, sni string, isUploadDominant bool, now time.Time) bool
+
+	// RecordDNSTunnelQuery tracks high-entropy long-label DNS queries per (srcIP, baseZone)
+	// inside a sliding window to detect DNS tunneling tools (iodine, dnstt, dnscat2, slipstream).
+	RecordDNSTunnelQuery(srcIP net.IP, baseZone string, qtype uint16, now time.Time) (count int, detected bool)
 }
