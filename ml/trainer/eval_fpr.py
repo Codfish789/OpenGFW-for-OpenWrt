@@ -121,6 +121,9 @@ def evaluate_connection_level(
     strata_stats: Dict[str, Dict[str, int]] = {
         st: {"n": 0, "fp": 0} for st in REQUIRED_STRATA
     }
+    proxy_family_stats: Dict[str, Dict[str, int]] = {}
+    vpn_total = 0
+    vpn_recognized_as_vpn = 0
 
     for _, items in by_flow.items():
         truth = items[0][0].label_family
@@ -130,12 +133,21 @@ def evaluate_connection_level(
 
         if is_proxy_label(truth):
             proxy_total += 1
+            pf = proxy_family_stats.setdefault(truth, {"n": 0, "tp": 0, "exact_family": 0})
+            pf["n"] += 1
             if any_proxy_flag:
                 proxy_tp += 1
+                pf["tp"] += 1
+            if any(pred_fam == truth and prob >= min_prob for _, pred_fam, prob in items):
+                pf["exact_family"] += 1
         else:
             benign_total += 1
             if any_proxy_flag:
                 benign_fp += 1
+            if truth.startswith("vpn_"):
+                vpn_total += 1
+                if any(pred_fam.startswith("vpn_") and prob >= 0.50 for _, pred_fam, prob in items):
+                    vpn_recognized_as_vpn += 1
             st_bucket = strata_stats.setdefault(stratum, {"n": 0, "fp": 0})
             st_bucket["n"] += 1
             if any_proxy_flag:
@@ -151,6 +163,15 @@ def evaluate_connection_level(
             "fpr": (fp_st / n_st) if n_st > 0 else 0.0,
             "cp95_upper_bound": clopper_pearson_upper(fp_st, n_st, alpha=0.05) if n_st > 0 else 1.0,
         }
+    proxy_family_report = {
+        fam: {
+            "connections": v["n"],
+            "detected_as_proxy": v["tp"],
+            "proxy_tpr": (v["tp"] / v["n"]) if v["n"] > 0 else 0.0,
+            "exact_family_tpr": (v["exact_family"] / v["n"]) if v["n"] > 0 else 0.0,
+        }
+        for fam, v in sorted(proxy_family_stats.items())
+    }
 
     return {
         "proxy_connections": proxy_total,
@@ -162,7 +183,9 @@ def evaluate_connection_level(
         "cp95_upper_bound": cp95,
         "target_fpr_upper": TARGET_FPR_UPPER,
         "statistical_power_ok": benign_total >= REQUIRED_MIN_BENIGN_FLOWS and cp95 < TARGET_FPR_UPPER,
+        "vpn_recognition_rate": (vpn_recognized_as_vpn / vpn_total) if vpn_total > 0 else 0.0,
         "strata": strata_report,
+        "per_proxy_family": proxy_family_report,
     }
 
 

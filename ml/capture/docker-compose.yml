@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # 4-Container Dual-Hop Traffic Capture Lab with tc-netem WAN Impairments
-# Generates realistic PCAPs for modern proxy protocols (VLESS+XUDP, REALITY, Vision,
-# XHTTP, NaiveProxy, Hysteria2, TUIC v5, AnyTLS, SS-2022, Mieru) and hard-negative
-# enterprise VPN / gaming / WebRTC workloads with true dual-hop RTT delta (A_RTT - T_RTT).
+# Topology:
+#   Direct 1-hop benign : client (172.30.1.10) -> router-tap (172.30.1.2 / 172.30.2.2, Hop-1 netem) -> target-echo (172.30.2.30)
+#   Dual-hop proxy/VPN  : client (172.30.1.10) -> router-tap (Hop-1 netem) -> proxy-server (172.30.2.20 / 172.30.3.20, Hop-2 netem) -> target-echo (172.30.3.30)
 
 services:
-  # 1. Simulated LAN client generating browser/proxy/VPN/game/WebRTC workloads
   client:
     image: alpine:3.20
     container_name: ogml-client
@@ -15,11 +14,16 @@ services:
       lan_net:
         ipv4_address: 172.30.1.10
     volumes:
-      - ./scripts:/scripts:ro
+      - ./bin:/opt/bin:ro
+      - ./scripts:/scripts
       - ./pcaps:/pcaps
-    command: ["sh", "-c", "apk add --no-cache curl iproute2 iperf3 python3 tcpdump && sleep infinity"]
+    command: >
+      sh -c "sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories &&
+             apk add --no-cache curl iproute2 python3 openssl openvpn &&
+             ip route replace 172.30.2.0/24 via 172.30.1.2 &&
+             ip route replace 172.30.3.0/24 via 172.30.1.2 &&
+             sleep infinity"
 
-  # 2. Simulated OpenWrt router tap (applies tc-netem WAN latency/loss & records capture-point PCAPs)
   router-tap:
     image: alpine:3.20
     container_name: ogml-router-tap
@@ -35,34 +39,50 @@ services:
     volumes:
       - ./pcaps:/pcaps
     command: >
-      sh -c "apk add --no-cache iproute2 tcpdump nftables &&
-             tc qdisc replace dev eth1 root netem delay 45ms 12ms distribution normal loss 0.4% &&
+      sh -c "sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories &&
+             apk add --no-cache iproute2 tcpdump &&
+             ip route replace 172.30.3.0/24 via 172.30.2.20 &&
              sleep infinity"
 
-  # 3. Simulated overseas VPS running proxy/VPN servers (hop 1 -> hop 2 RTT delta)
   proxy-server:
     image: alpine:3.20
     container_name: ogml-proxy-server
     cap_add:
       - NET_ADMIN
+    sysctls:
+      - net.ipv4.ip_forward=1
     networks:
       wan_net:
         ipv4_address: 172.30.2.20
       inet_net:
         ipv4_address: 172.30.3.20
+    volumes:
+      - ./bin:/opt/bin:ro
+      - ./scripts:/scripts
     command: >
-      sh -c "apk add --no-cache iproute2 openssl python3 &&
-             tc qdisc replace dev eth1 root netem delay 65ms 15ms distribution normal &&
+      sh -c "sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories &&
+             apk add --no-cache iproute2 openssl python3 openvpn iptables &&
+             ip route replace 172.30.1.0/24 via 172.30.2.2 &&
+             iptables -t nat -A POSTROUTING -s 172.30.1.0/24 -o eth1 -j MASQUERADE || true;
              sleep infinity"
 
-  # 4. Simulated destination internet origin server (HTTPS / QUIC / WebRTC / Game UDP echo)
   target-echo:
     image: alpine:3.20
     container_name: ogml-target-echo
+    cap_add:
+      - NET_ADMIN
     networks:
+      wan_net:
+        ipv4_address: 172.30.2.30
       inet_net:
         ipv4_address: 172.30.3.30
-    command: ["sh", "-c", "apk add --no-cache python3 openssl iperf3 && sleep infinity"]
+    volumes:
+      - ./scripts:/scripts
+    command: >
+      sh -c "sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories &&
+             apk add --no-cache iproute2 python3 openssl &&
+             ip route replace 172.30.1.0/24 via 172.30.2.2 &&
+             sleep infinity"
 
 networks:
   lan_net:

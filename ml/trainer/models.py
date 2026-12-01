@@ -179,9 +179,10 @@ def supcon_osr_loss(
     targets: torch.Tensor,
     supcon_weight: float = 0.25,
     temp: float = 0.12,
+    class_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Combined label-smoothed cross-entropy + Supervised Contrastive loss for OSR."""
-    ce = F.cross_entropy(logits, targets, label_smoothing=0.03)
+    ce = F.cross_entropy(logits, targets, weight=class_weights, label_smoothing=0.02)
     if emb.shape[0] < 4:
         return ce
     sim = torch.matmul(emb, emb.T) / temp

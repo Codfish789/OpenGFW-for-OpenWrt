@@ -215,10 +215,17 @@ SidecarConfig parse_args(int argc, char** argv) {
 int main(int argc, char** argv) {
     SidecarConfig cfg = parse_args(argc, argv);
 
+#ifdef __linux__
+    struct sigaction sa{};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Do not set SA_RESTART so accept() wakes immediately on SIGTERM/SIGHUP.
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);
+#else
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
-#ifdef SIGHUP
-    std::signal(SIGHUP, handle_signal);
 #endif
 
     ogml::GBDTEngine gbdt;

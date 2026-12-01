@@ -93,6 +93,41 @@ inline bool is_benign_family(ProtocolFamily f) {
     return v >= 1 && v <= 9;
 }
 
+// Canonical 23-class model output index (0..22) -> ProtocolFamily enum mapping.
+// Shared by both LightGBM (m1_tcp.lgb / m1_udp.lgb) and ONNX (M2/M3/M4) engines;
+// matches ml/trainer/dataset.py IDX_TO_CLASS exactly.
+inline ProtocolFamily class_index_to_family(int idx) {
+    static constexpr ProtocolFamily kClassMap[] = {
+        ProtocolFamily::BenignWebTLS,
+        ProtocolFamily::BenignWebQUIC,
+        ProtocolFamily::BenignVideoSRTP,
+        ProtocolFamily::BenignP2PUTP,
+        ProtocolFamily::BenignGame,
+        ProtocolFamily::BenignBulk,
+        ProtocolFamily::VPNWireGuard,
+        ProtocolFamily::VPNOpenVPN,
+        ProtocolFamily::VPNIPsec,
+        ProtocolFamily::VPNMesh,
+        ProtocolFamily::VPNSSL,
+        ProtocolFamily::ProxyVLESSXUDP,
+        ProtocolFamily::ProxyVLESSReality,
+        ProtocolFamily::ProxyVLESSVision,
+        ProtocolFamily::ProxyXHTTPNaive,
+        ProtocolFamily::ProxyHysteria2,
+        ProtocolFamily::ProxyTUICMasque,
+        ProtocolFamily::ProxyTrojanNested,
+        ProtocolFamily::ProxyAnyTLSShadowTLS,
+        ProtocolFamily::ProxyFETStream,
+        ProtocolFamily::ProxyTor,
+        ProtocolFamily::ProxyMTProto,
+        ProtocolFamily::ProxyDNSTunnel,
+    };
+    if (idx >= 0 && static_cast<size_t>(idx) < sizeof(kClassMap) / sizeof(kClassMap[0])) {
+        return kClassMap[idx];
+    }
+    return ProtocolFamily::Unknown;
+}
+
 #pragma pack(push, 1)
 // Exact 4096-byte little-endian C-ABI matching Go FlowRequest.Encode().
 struct FlowRequestWire {

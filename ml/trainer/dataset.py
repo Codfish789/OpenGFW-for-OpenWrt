@@ -145,12 +145,17 @@ def iter_jsonl_records(paths: Sequence[Path], verify_schema: bool = True) -> Ite
 
 def flow_atomic_group_temporal_split(
     samples: Sequence[WindowSample],
-    train_ratio: float = 0.70,
+    train_ratio: float = 0.65,
     val_ratio: float = 0.15,
     leave_out_protocol: Optional[str] = None,
 ) -> Tuple[List[WindowSample], List[WindowSample], List[WindowSample]]:
-    """Splits samples strictly by (site_group, session_id) in chronological order,
+    """Splits samples strictly by (site_group, session_id) in chronological order PER FAMILY,
     keeping ALL windows of any flow_uid strictly atomic inside a single partition.
+
+    Per-family group+temporal splitting ensures multi-source datasets collected on different
+    dates (e.g., 2021 CESNET-TLS22, 2022 CESNET-QUIC22, 2026 Docker captures) never place
+    an entire protocol family exclusively into train or test while preserving strict temporal
+    and site-group isolation.
 
     If `leave_out_protocol` is provided (LOPO zero-day test), ALL flows of that
     protocol are held out exclusively into the test set.
@@ -159,8 +164,18 @@ def flow_atomic_group_temporal_split(
     for s in samples:
         flow_to_windows.setdefault(s.flow_uid, []).append(s)
 
-    group_to_flows: Dict[Tuple[str, str], List[str]] = {}
-    group_min_ts: Dict[Tuple[str, str], int] = {}
+    def _source_bucket(session_id: str) -> str:
+        sl = session_id.lower()
+        if sl.startswith("cesnet"):
+            return "cesnet"
+        if sl.startswith("zenodo"):
+            return "zenodo"
+        if sl.startswith("docker"):
+            return "docker"
+        return "other"
+
+    by_bucket_groups: Dict[Tuple[str, str], Dict[Tuple[str, str], List[str]]] = {}
+    group_min_ts: Dict[Tuple[str, str, str, str], int] = {}
     lopo_test: List[WindowSample] = []
 
     for fuid, wins in flow_to_windows.items():
@@ -168,30 +183,59 @@ def flow_atomic_group_temporal_split(
         if leave_out_protocol and fam == leave_out_protocol:
             lopo_test.extend(wins)
             continue
+        sb = _source_bucket(wins[0].session_id)
+        bkey = (fam, sb)
         grp = (wins[0].session_id, wins[0].site_group)
-        group_to_flows.setdefault(grp, []).append(fuid)
+        by_bucket_groups.setdefault(bkey, {}).setdefault(grp, []).append(fuid)
         ts = min(w.timestamp_ns for w in wins)
-        if grp not in group_min_ts or ts < group_min_ts[grp]:
-            group_min_ts[grp] = ts
+        gk = (fam, sb, grp[0], grp[1])
+        if gk not in group_min_ts or ts < group_min_ts[gk]:
+            group_min_ts[gk] = ts
 
-    # Sort groups chronologically (with deterministic hash tie-breaker for identical timestamps)
-    ordered_groups = sorted(
-        group_to_flows.keys(),
-        key=lambda g: (group_min_ts[g], hashlib.sha256(f"{g[0]}|{g[1]}".encode()).hexdigest()),
-    )
+    train: List[WindowSample] = []
+    val: List[WindowSample] = []
+    test: List[WindowSample] = list(lopo_test)
 
-    total_flows = sum(len(group_to_flows[g]) for g in ordered_groups)
-    train_cut = int(total_flows * train_ratio)
-    val_cut = int(total_flows * (train_ratio + val_ratio))
+    for (fam, sb), grp_map in sorted(by_bucket_groups.items()):
+        ordered_groups = sorted(
+            grp_map.keys(),
+            key=lambda g: (
+                group_min_ts[(fam, sb, g[0], g[1])],
+                hashlib.sha256(f"{fam}|{sb}|{g[0]}|{g[1]}".encode()).hexdigest(),
+            ),
+        )
+        total_flows = sum(len(grp_map[g]) for g in ordered_groups)
+        max_grp_share = max(len(grp_map[g]) for g in ordered_groups) / max(1, total_flows)
 
-    train, val, test = [], [], list(lopo_test)
-    seen_flows = 0
-    for g in ordered_groups:
-        fuids = group_to_flows[g]
-        bucket = train if seen_flows < train_cut else (val if seen_flows < val_cut else test)
-        for fuid in fuids:
-            bucket.extend(flow_to_windows[fuid])
-        seen_flows += len(fuids)
+        # Use strict group+temporal isolation whenever the source has >=8 balanced groups
+        # (e.g. CESNET multi-week / multi-site apps). When a single coarse group dominates (>25%
+        # of flows, e.g. 2 WAN profiles or Zenodo streaming), split chronologically per flow
+        # while still keeping every flow_uid 100% atomic across train/val/test.
+        if len(ordered_groups) < 8 or max_grp_share > 0.25:
+            all_fuids = []
+            for g in ordered_groups:
+                g_fuids = sorted(
+                    grp_map[g],
+                    key=lambda fid: (min(w.timestamp_ns for w in flow_to_windows[fid]), fid),
+                )
+                all_fuids.extend(g_fuids)
+            n = len(all_fuids)
+            tr_cut = max(1, int(n * train_ratio))
+            va_cut = max(tr_cut + 1, int(n * (train_ratio + val_ratio))) if n >= 3 else n
+            for idx, fuid in enumerate(all_fuids):
+                bucket = train if idx < tr_cut else (val if idx < va_cut else test)
+                bucket.extend(flow_to_windows[fuid])
+            continue
+
+        train_cut = int(total_flows * train_ratio)
+        val_cut = int(total_flows * (train_ratio + val_ratio))
+        seen_flows = 0
+        for g in ordered_groups:
+            fuids = grp_map[g]
+            bucket = train if seen_flows < train_cut else (val if seen_flows < val_cut else test)
+            for fuid in fuids:
+                bucket.extend(flow_to_windows[fuid])
+            seen_flows += len(fuids)
 
     # Assert zero flow_uid leakage across train/val/test
     tr_ids = {w.flow_uid for w in train}

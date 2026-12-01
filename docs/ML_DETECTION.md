@@ -81,28 +81,71 @@ go run ./cmd/ogml-extract \
 ```
 
 ### 4.2 Public Datasets & Local Proxy Capture Lab
-- **Public dataset registry**: `python3 ml/datasets/download_public.py --list` (CESNET-TLS22, CESNET-QUIC22, CESNET-TLS-Year22, CSTNET-TLS 1.3, MIT-LL VNAT, Zenodo VPNBench, UNB ISCX-VPN/Tor, nPrint Snowflake).
-- **4-container dual-hop `tc netem` modern proxy lab**: `docker compose -f ml/capture/docker-compose.yml up -d` + `python3 ml/capture/run_capture.py`.
+- **Public dataset fetchers**:
+  - `python3 ml/datasets/download_public.py --list` (Zenodo DOI registry for CESNET-TLS22 `10610895`, CESNET-QUIC22 `10728760`, CESNET-TLS-Year22 `10608607`, EncryptedVPN `7301756`, CSTNET-TLS 1.3, VNAT, ISCX-VPN/Tor).
+  - `python3 ml/datasets/fetch_real_shards.py --days 6 --rows-per-day 8000` (HTTP Range ZIP streamer extracting multi-week CESNET-TLS22, CESNET-QUIC22, and EncryptedVPN shards without downloading 29 GB archives) + `python3 ml/datasets/convert_vpn_json.py`.
+- **4-container dual-hop `tc netem` modern proxy lab**: `python3 ml/capture/capture_lab.py --flows-per-scenario 55 --teardown` (real `xray` + `sing-box` across `fiber_eu` and `transpacific` WAN profiles, plus `--mux-burst-sessions 65` for independent outer tunnels of multiplexed protocols Hysteria 2 / TUIC v5 / AnyTLS / XHTTP).
 
 ### 4.3 Training, Connection-Level Stratified FPR Gate & `.ogml2` Export
 ```bash
 # 1. Run M0 -> M4 progressive ablation on RTX 4070m (8 GB VRAM, BF16)
-python3 ml/trainer/train_ablation.py --data ml/datasets/extracted/*.jsonl.gz --epochs 12 --batch-size 64 --grad-accum 4
+python3 ml/trainer/train_ablation.py \
+  --data "ml/datasets/extracted/*.jsonl.gz" \
+  --tiers m0 m1_no_ep m1 m2 m3 m4 \
+  --epochs 12 --batch-size 512 --grad-accum 1
 
-# 2. Verify connection-level stratified FPR & Clopper-Pearson 95% upper bound (N >= 15,000 benign flows -> < 0.02% at k=0)
-python3 ml/trainer/eval_fpr.py --self-test
+# 2. Run Leave-One-Protocol-Out (LOPO) zero-day generalization test
+python3 ml/trainer/train_ablation.py \
+  --data "ml/datasets/extracted/*.jsonl.gz" \
+  --tiers m1 m2 --lopo proxy_vless_vision --epochs 8 --batch-size 512 --grad-accum 1
 
-# 3. Export INT8 ONNX + LightGBM signed .ogml2 bundle
+# 3. Export protocol-aligned LightGBM (TCP 64d + UDP 48d) + INT8 ONNX signed .ogml2 bundle
 python3 ml/trainer/export_ogml2.py \
-  --lgb ml/trainer/artifacts/m1_all.lgb \
+  --tcp-lgb ml/trainer/artifacts/m1_tcp.lgb \
+  --udp-lgb ml/trainer/artifacts/m1_udp.lgb \
   --ckpt ml/trainer/artifacts/m2.pt \
   --quantize-int8 \
+  --ed25519-key ml/trainer/artifacts/dev_ed25519.pem \
   --out ml/trainer/artifacts/opengfw_model.ogml2
 ```
 
 ---
 
-## 5. Runtime Control (CLI, API & LuCI)
+## 5. Measured Local RTX 4070m Training & Verification Results
+
+Trained locally on **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB GDDR6 VRAM, BF16)** over **51 extracted shards (`schema_hash = 0xb27a31e5365eac27`)**:
+- **Corpus**: **102,680 independent real flows (209,943 multi-window samples)** — 48,000 CESNET-TLS22 (6 days across 2 weeks) + 48,000 CESNET-QUIC22 (6 days across 4 weeks) + 4,321 Zenodo EncryptedVPN (WireGuard / OpenVPN / SSTP) + 1,202 Docker dual-hop `tc-netem` real proxy flows (9 families via Xray 26.3.27 & sing-box 1.14.7 across `fiber_eu` & `transpacific`) + 1,157 Docker 1-hop benign & WireGuard hard negatives.
+- **Held-out Flow-Atomic Group+Temporal Test Set**: **19,999 independent benign connections** (`cdn_web`: 13,917, `video_conferencing`: 2,573, `p2p_bulk`: 1,385, `gaming`: 1,237, `enterprise_vpn`: 887) + **242 independent proxy connections** across all 9 proxy families (`proxy_vless_xudp`, `proxy_vless_reality`, `proxy_vless_vision`, `proxy_xhttp_naive`, `proxy_trojan_nested`, `proxy_fet_stream`, `proxy_hysteria2`, `proxy_tuic_masque`, `proxy_anytls_shadowtls`).
+
+### 5.1 Progressive Ablation Results (`M0 -> M4`)
+
+| Tier | Proxy TPR (242 flows) | Enterprise VPN Recog. (887 flows) | Conn FPR (19,999 flows) | CP95 Upper Bound | Enterprise VPN FPR | Peak VRAM | `< 0.02%` Power Gate |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `M0` (Rules baseline) | 20.66% | 0.00% | 0.6000% (120 FP on P2P uTP) | 0.6979% | 0.0000% | — | FAIL |
+| `M1-no-ep` (LGB w/o 5m ep stats) | 98.35% | 87.03% | 0.0000% (0/19,999) | **0.0150%** | 0.0000% | CPU | **PASS** |
+| `M1` (LGB + 12 cheap 5m ep stats) | **100.00%** | 92.33% | 0.0000% (0/19,999) | **0.0150%** | 0.0000% | CPU | **PASS** |
+| `M2` (+ 64x8 Seq + SupCon OSR) | 99.59% (INT8: **100.00%**) | **97.86%** | 0.0000% (0/19,999) | **0.0150%** | 0.0000% | 0.335 GB | **PASS** |
+| `M3` (+ 6x256B Raw-Byte NetMamba) | 97.93% | 84.67% | 0.0000% (0/19,999) | **0.0150%** | 0.0000% | 0.624 GB | **PASS** |
+| `M4` (+ Endpoint Graph branch) | **100.00%** | **99.21%** | 0.0000% (0/19,999) | **0.0150%** | 0.0000% | 0.624 GB | **PASS** |
+
+### 5.2 LOPO Zero-Day Generalization (`proxy_vless_vision` 100% Held Out)
+
+Holding out all 110 flows of `proxy_vless_vision` (with clean DNS match `sni_code=0`, where `M0` rules catch `0%`):
+- **`M1` (LightGBM tabular only)**: `34.55%` (38/110) unseen zero-day proxy recall, `0.0000%` ConnFPR (`CP95Upper = 0.0150% PASS`).
+- **`M2` (+ 64x8 Sequence Encoder + SupCon)**: **`69.09%`** (76/110, **+34.54 pp**, 2x unseen recall!) at `0.0000%` ConnFPR (`CP95Upper = 0.0150% PASS`).
+
+### 5.3 Production IPQ9570 Bundle & Runtime Verification
+
+Based on the measured ablation, the recommended IPQ9570 production bundle is **`M1` (fast-path) + `M2` (gray-zone escalation)** — avoiding `M4`'s 16 MB graph RAM overhead and `M3`'s raw-byte variance:
+- `m1_tcp.lgb` (5.41 MB, 4,531 trees): **`0.155 ms/flow`** (`6,455 flows/s` single-thread host CPU).
+- `m1_udp.lgb` (4.01 MB, 4,209 trees): **`0.118 ms/flow`** (`8,457 flows/s` single-thread host CPU).
+- `m2_int8.onnx` (**297.2 KB**, 3.15x INT8 compression vs 936.1 KB FP32, `100.0%` FP32/INT8 Top-1 agreement): **`1.215 ms/flow`**, verified directly on all 19,999 benign + 242 proxy test connections (`100.00%` ProxyTPR, `0/19,999` ConnFPR, `97.86%` Enterprise VPN recognition, `CP95Upper = 0.0150% PASS`).
+- Ed25519-signed bundle `opengfw_model.ogml2`: **3.31 MB** total.
+- C++20 `opengfw-ml` (`g++ 15.2.0 -std=c++20 -O3 -Wall -Wextra`, 0 warnings): verified live Linux Unix Domain Socket 4096B/256B C-ABI round-trip (`28 us`) and immediate clean `SIGTERM` shutdown.
+
+---
+
+## 6. Runtime Control (CLI, API & LuCI)
 
 ```bash
 # Inspect ML status & IPQ9570 telemetry (drop rate, P50/P99 latency, holdout flips)

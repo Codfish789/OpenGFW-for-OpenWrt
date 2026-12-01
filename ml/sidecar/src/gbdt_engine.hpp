@@ -125,46 +125,14 @@ private:
                 second_i = static_cast<int>(i);
             }
         }
-        res.family = map_class_index(best_i);
-        res.top2_family = map_class_index(second_i);
+        res.family = class_index_to_family(best_i);
+        res.top2_family = class_index_to_family(second_i);
         res.prob = static_cast<float>(std::clamp(best_p, 0.0, 1.0));
         res.top2_prob = static_cast<float>(std::clamp(second_p, 0.0, 1.0));
         res.margin = res.prob - res.top2_prob;
         // Escalate gray-zone flows (between 0.15 and min_prob, or low margin) to M2/M3/M4.
         res.escalate = (res.prob >= 0.15f && (res.prob < min_prob || res.margin < min_margin));
         return res;
-    }
-
-    static ProtocolFamily map_class_index(int idx) {
-        static constexpr ProtocolFamily kClassMap[] = {
-            ProtocolFamily::BenignWebTLS,
-            ProtocolFamily::BenignWebQUIC,
-            ProtocolFamily::BenignVideoSRTP,
-            ProtocolFamily::BenignP2PUTP,
-            ProtocolFamily::BenignGame,
-            ProtocolFamily::BenignBulk,
-            ProtocolFamily::VPNWireGuard,
-            ProtocolFamily::VPNOpenVPN,
-            ProtocolFamily::VPNIPsec,
-            ProtocolFamily::VPNMesh,
-            ProtocolFamily::VPNSSL,
-            ProtocolFamily::ProxyVLESSXUDP,
-            ProtocolFamily::ProxyVLESSReality,
-            ProtocolFamily::ProxyVLESSVision,
-            ProtocolFamily::ProxyXHTTPNaive,
-            ProtocolFamily::ProxyHysteria2,
-            ProtocolFamily::ProxyTUICMasque,
-            ProtocolFamily::ProxyTrojanNested,
-            ProtocolFamily::ProxyAnyTLSShadowTLS,
-            ProtocolFamily::ProxyFETStream,
-            ProtocolFamily::ProxyTor,
-            ProtocolFamily::ProxyMTProto,
-            ProtocolFamily::ProxyDNSTunnel,
-        };
-        if (idx >= 0 && static_cast<size_t>(idx) < sizeof(kClassMap) / sizeof(kClassMap[0])) {
-            return kClassMap[idx];
-        }
-        return ProtocolFamily::Unknown;
     }
 
     // Calibrated built-in M1 scorer matching Go bridge fallback when no external LightGBM

@@ -31,3 +31,21 @@ rules.local.yaml
 *.swo
 .DS_Store
 Thumbs.db
+
+# ML training environment, raw datasets, captures & large checkpoints
+ml/.venv/
+ml/datasets/raw/
+ml/datasets/extracted/
+ml/capture/pcaps/
+ml/capture/bin/
+ml/capture/scripts/
+ml/**/__pycache__/
+ml/trainer/artifacts/*.pt
+ml/trainer/artifacts/*.onnx
+ml/trainer/artifacts/*.lgb
+ml/trainer/artifacts/*.ogml2
+ml/trainer/artifacts/*.pem
+ml/trainer/artifacts/*.pub.hex
+ml/trainer/artifacts/manifest.json
+ml/trainer/artifacts/manifest.sig.json
+ml/trainer/artifacts/lopo_*/

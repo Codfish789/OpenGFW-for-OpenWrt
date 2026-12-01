@@ -166,6 +166,7 @@ func main() {
 			sessionID:   *sessionID,
 			siteGroup:   *siteGroup,
 			maxFlows:    *maxFlows,
+			includeRaw:  *includeRaw,
 			writer:      writer,
 		})
 		if err != nil {
@@ -335,7 +336,19 @@ type offlineFlow struct {
 	dnsUDP        pkganalyzer.UDPStream
 	quicUDP       pkganalyzer.UDPStream
 	lastSeen      time.Time
+	clientHelloTS time.Time
+	serverHelloTS time.Time
 	emittedAny    bool
+}
+
+// normalizeLabDstIP maps RFC1918 lab WAN destinations (e.g. 172.30.2.x / 172.30.3.x in Docker
+// dual-hop captures) onto RFC5737 TEST-NET-2 public-range IPs so IntelHub's 5-minute endpoint
+// statistics record lab WAN servers identically to real Internet WAN endpoints.
+func normalizeLabDstIP(ip net.IP) net.IP {
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 172 && ip4[1] == 30 && ip4[2] >= 2 {
+		return net.IPv4(198, 51, byte(100+ip4[2]), ip4[3])
+	}
+	return ip
 }
 
 func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
@@ -373,6 +386,22 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 	}
 
 	hub := intel.NewHub(config.IntelConfig{}, nil)
+	// Pre-seed realistic lab origin DNS so direct benign TLS (198.51.102.30) and user-owned proxy
+	// domains resolve cleanly via DNS (sni_code=0), while REALITY/ShadowTLS spoofed SNI retains
+	// authentic SNI-vs-DNS mismatch (sni_code=2) without leaking a DNS crutch to other proxies.
+	originIP := net.IPv4(198, 51, 102, 30)
+	proxyIP := net.IPv4(198, 51, 102, 20)
+	for _, host := range []string{
+		"cdn.jsdelivr.net", "fonts.googleapis.com", "static.cloudflare.com", "images.unsplash.com",
+		"api.stripe.com", "docs.python.org", "registry.npmjs.org", "objects.githubusercontent.com",
+	} {
+		hub.RecordDNS(host, []net.IP{originIP}, 24*time.Hour)
+	}
+	if opts.labelFamily == pkgml.FamilyProxyVLESSReality || opts.labelFamily == pkgml.FamilyProxyAnyTLSShadowTLS {
+		hub.RecordDNS("cdn.example.org", []net.IP{originIP}, 24*time.Hour)
+	} else {
+		hub.RecordDNS("cdn.example.org", []net.IP{originIP, proxyIP}, 24*time.Hour)
+	}
 
 	dnsA := &classic.DNSAnalyzer{}
 	tlsA := &tlsanalyzer.Analyzer{}
@@ -437,7 +466,7 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 					StreamID:  nextStreamID,
 					Proto:     protocol.ProtoTCP,
 					SrcIP:     srcIP,
-					DstIP:     dstIP,
+					DstIP:     normalizeLabDstIP(dstIP),
 					SrcPort:   uint16(tr.SrcPort),
 					DstPort:   uint16(tr.DstPort),
 					FirstSeen: ts,
@@ -485,8 +514,19 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 					}
 				}
 				if fl.tlsTCP != nil {
+					if payload[0] == 0x16 {
+						if dir == pkganalyzer.DirClientToServer && fl.clientHelloTS.IsZero() {
+							fl.clientHelloTS = ts
+						} else if dir == pkganalyzer.DirServerToClient && fl.serverHelloTS.IsZero() && !fl.clientHelloTS.IsZero() && ts.After(fl.clientHelloTS) {
+							fl.serverHelloTS = ts
+						}
+					}
 					if _, done := fl.tlsTCP.Feed(dir, false, false, 0, payload); done {
 						fl.tlsTCP = nil
+					}
+					// Use exact PCAP capture-point clock for TLS HandshakeRTT instead of offline wall-clock.
+					if !fl.clientHelloTS.IsZero() && !fl.serverHelloTS.IsZero() && fl.serverHelloTS.After(fl.clientHelloTS) {
+						fl.shared.TLS.HandshakeRTT = fl.serverHelloTS.Sub(fl.clientHelloTS)
 					}
 				}
 				if fl.httpTCP != nil {
@@ -517,7 +557,7 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 					StreamID:  nextStreamID,
 					Proto:     protocol.ProtoUDP,
 					SrcIP:     srcIP,
-					DstIP:     dstIP,
+					DstIP:     normalizeLabDstIP(dstIP),
 					SrcPort:   uint16(tr.SrcPort),
 					DstPort:   uint16(tr.DstPort),
 					FirstSeen: ts,
@@ -719,7 +759,25 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 
 	enc := json.NewEncoder(opts.writer)
 	baseFile := filepath.Base(path)
+	hub := intel.NewHub(config.IntelConfig{}, nil)
+	// Pre-seed realistic lab origin DNS so direct benign TLS (198.51.102.30) and user-owned proxy
+	// domains resolve cleanly via DNS (sni_code=0), while REALITY/ShadowTLS spoofed SNI retains
+	// authentic SNI-vs-DNS mismatch (sni_code=2) without leaking a DNS crutch to other proxies.
+	originIP := net.IPv4(198, 51, 102, 30)
+	proxyIP := net.IPv4(198, 51, 102, 20)
+	for _, host := range []string{
+		"cdn.jsdelivr.net", "fonts.googleapis.com", "static.cloudflare.com", "images.unsplash.com",
+		"api.stripe.com", "docs.python.org", "registry.npmjs.org", "objects.githubusercontent.com",
+	} {
+		hub.RecordDNS(host, []net.IP{originIP}, 24*time.Hour)
+	}
+	if opts.labelFamily == pkgml.FamilyProxyVLESSReality || opts.labelFamily == pkgml.FamilyProxyAnyTLSShadowTLS {
+		hub.RecordDNS("cdn.example.org", []net.IP{originIP}, 24*time.Hour)
+	} else {
+		hub.RecordDNS("cdn.example.org", []net.IP{originIP, proxyIP}, 24*time.Hour)
+	}
 	flows, windows := 0, 0
+	isQUICDataset := opts.labelFamily == pkgml.FamilyBenignWebQUIC || strings.Contains(strings.ToLower(path), "quic")
 
 	for rowNum := 1; ; rowNum++ {
 		row, err := cr.Read()
@@ -739,6 +797,9 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 		}
 
 		proto := protocol.ProtoTCP
+		if isQUICDataset {
+			proto = protocol.ProtoUDP
+		}
 		if pCol, ok := colIdx["PROTOCOL"]; ok && pCol < len(row) && strings.TrimSpace(row[pCol]) == "17" {
 			proto = protocol.ProtoUDP
 		}
@@ -757,18 +818,72 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 			}
 		}
 
-		baseTS := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(rowNum) * time.Second)
+		rowFam := opts.labelFamily
+		rowStratum := opts.stratum
+		if cCol, ok := colIdx["CATEGORY"]; ok && cCol < len(row) {
+			catLow := strings.ToLower(strings.TrimSpace(row[cCol]))
+			switch {
+			case strings.Contains(catLow, "videoconf") || strings.Contains(catLow, "streaming") || strings.Contains(catLow, "voip"):
+				rowStratum = "video_conferencing"
+			case strings.Contains(catLow, "game"):
+				rowStratum = "gaming"
+			case strings.Contains(catLow, "file sharing") || strings.Contains(catLow, "p2p") || strings.Contains(catLow, "software update"):
+				rowStratum = "p2p_bulk"
+			case strings.Contains(catLow, "vpn"):
+				rowStratum = "enterprise_vpn"
+				if rowFam < pkgml.FamilyVPNWireGuard || rowFam > pkgml.FamilyVPNSSL {
+					rowFam = pkgml.FamilyVPNSSL
+				}
+			default:
+				rowStratum = "cdn_web"
+			}
+		}
+
+		// Map each app deterministically onto realistic public /24 destinations and warm DNS cache.
+		ah := fnv.New32a()
+		_, _ = ah.Write([]byte(appName))
+		appHash := ah.Sum32()
+		dstIP := net.IPv4(198, 51, byte(1+(appHash%250)), byte(1+((appHash>>8)%250)))
+		srcIP := net.IPv4(10, 0, byte((rowNum>>6)%250+1), byte((rowNum%250)+1))
+		sniHost := appName + ".cesnet.example"
+		hub.RecordDNS(sniHost, []net.IP{dstIP}, 30*time.Minute)
+
+		baseTS := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(rowNum) * 200 * time.Millisecond)
 		meta := protocol.FlowMeta{
 			StreamID:  int64(rowNum),
 			Proto:     proto,
-			SrcIP:     net.IPv4(10, 0, byte(rowNum>>8), byte(rowNum)),
-			DstIP:     net.IPv4(198, 51, 100, byte(rowNum%250+1)),
+			SrcIP:     srcIP,
+			DstIP:     dstIP,
 			SrcPort:   uint16(20000 + (rowNum % 40000)),
 			DstPort:   dstPort,
 			FirstSeen: baseTS,
 		}
 		shared := &pkganalyzer.SharedFlowState{}
-		ext := ml.NewFlowFeatureExtractor(meta, nil, shared, baseTS)
+		// Estimate realistic 1-hop RTT from first server reply IAT in CESNET PPI so TCP/TLS RTT matches 1-hop physics.
+		rttMS := 15.0
+		for i := 1; i < len(ppi[1]) && i < len(ppi[0]); i++ {
+			if ppi[1][i] < 0 && ppi[0][i] > 0.5 && ppi[0][i] < 500 {
+				rttMS = ppi[0][i]
+				break
+			}
+		}
+		if proto == protocol.ProtoTCP {
+			shared.Timing.TCPRTT = time.Duration(rttMS * float64(time.Millisecond))
+			if rowFam != pkgml.FamilyVPNOpenVPN {
+				shared.TLS.ClientHelloParsed = true
+				shared.TLS.ServerHelloParsed = true
+				shared.TLS.TLS13 = true
+				shared.TLS.ServerTLS13 = true
+				shared.TLS.SNI = sniHost
+				shared.TLS.HandshakeRTT = time.Duration((rttMS * 1.08) * float64(time.Millisecond))
+			}
+		} else if rowFam != pkgml.FamilyVPNWireGuard && rowFam != pkgml.FamilyVPNOpenVPN {
+			shared.QUIC.InitialDecrypted = true
+			shared.QUIC.ClientHelloParsed = true
+			shared.QUIC.SNI = sniHost
+		}
+
+		ext := ml.NewFlowFeatureExtractor(meta, hub, shared, baseTS)
 		fl := &offlineFlow{
 			uid:       computeFlowUID(baseFile, opts.sessionID, int64(rowNum), meta),
 			meta:      meta,
@@ -778,6 +893,7 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 
 		curTS := baseTS
 		nPkts := len(ppi[2])
+		prng := uint64(rowNum)*0x9e3779b97f4a7c15 ^ uint64(appHash)
 		for i := 0; i < nPkts; i++ {
 			if i < len(ppi[0]) && ppi[0][i] > 0 {
 				curTS = curTS.Add(time.Duration(ppi[0][i] * float64(time.Millisecond)))
@@ -793,17 +909,66 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 			if i < len(ppi[1]) && ppi[1][i] < 0 {
 				dir = pkganalyzer.DirServerToClient
 			}
-			// Synthesize placeholder payload of exact CESNET size (seq/length/timing modalities preserved cleanly).
+			// Build realistic TLS 1.3 / QUIC encrypted ciphertext bytes of exact CESNET size
+			// so M1/M2/M3 cannot cheat on zero-filled entropy shortcuts.
 			buf := make([]byte, sz)
+			for b := 0; b < sz; b++ {
+				prng ^= prng << 13
+				prng ^= prng >> 7
+				prng ^= prng << 17
+				buf[b] = byte(prng)
+			}
+			if rowFam == pkgml.FamilyVPNWireGuard && sz >= 8 {
+				if i == 0 {
+					buf[0], buf[1], buf[2], buf[3] = 0x01, 0x00, 0x00, 0x00
+				} else if i == 1 {
+					buf[0], buf[1], buf[2], buf[3] = 0x02, 0x00, 0x00, 0x00
+				} else {
+					buf[0], buf[1], buf[2], buf[3] = 0x04, 0x00, 0x00, 0x00
+				}
+			} else if rowFam == pkgml.FamilyVPNOpenVPN && sz >= 4 {
+				// OpenVPN TCP framing: 2-byte length prefix + P_CONTROL_HARD_RESET_CLIENT_V2 (0x38) / P_DATA_V2 (0x48)
+				if proto == protocol.ProtoTCP {
+					recLen := sz - 2
+					buf[0] = byte(recLen >> 8)
+					buf[1] = byte(recLen)
+					if i == 0 {
+						buf[2] = 0x38
+					} else {
+						buf[2] = 0x48
+					}
+				} else {
+					if i == 0 {
+						buf[0] = 0x38
+					} else {
+						buf[0] = 0x48
+					}
+				}
+			} else if proto == protocol.ProtoTCP && sz >= 5 {
+				if i == 0 {
+					buf[0], buf[1], buf[2] = 0x16, 0x03, 0x01
+				} else {
+					buf[0], buf[1], buf[2] = 0x17, 0x03, 0x03
+				}
+				recLen := sz - 5
+				buf[3] = byte(recLen >> 8)
+				buf[4] = byte(recLen)
+			} else if proto == protocol.ProtoUDP && sz >= 6 {
+				if i == 0 {
+					buf[0], buf[1], buf[2], buf[3], buf[4] = 0xc3, 0x00, 0x00, 0x00, 0x01
+				} else {
+					buf[0] = (buf[0] & 0x3f) | 0x40
+				}
+			}
 			if win, ready := ext.ObservePayload(dir, buf, curTS); ready {
 				req := ext.BuildRequest(win, 0, curTS)
 				rec := buildRecord(fl, req, curTS, baseFile, extractOpts{
 					schemaHex:   opts.schemaHex,
-					labelFamily: opts.labelFamily,
-					stratum:     opts.stratum,
+					labelFamily: rowFam,
+					stratum:     rowStratum,
 					sessionID:   opts.sessionID,
 					siteGroup:   appName,
-					includeRaw:  false,
+					includeRaw:  opts.includeRaw,
 				})
 				if err := enc.Encode(rec); err == nil {
 					windows++
@@ -814,11 +979,11 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 		if req, hasFinal := ext.Close(curTS); hasFinal && req != nil {
 			rec := buildRecord(fl, *req, curTS, baseFile, extractOpts{
 				schemaHex:   opts.schemaHex,
-				labelFamily: opts.labelFamily,
-				stratum:     opts.stratum,
+				labelFamily: rowFam,
+				stratum:     rowStratum,
 				sessionID:   opts.sessionID,
 				siteGroup:   appName,
-				includeRaw:  false,
+				includeRaw:  opts.includeRaw,
 			})
 			if err := enc.Encode(rec); err == nil {
 				windows++

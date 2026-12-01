@@ -175,8 +175,8 @@ public:
                     outs[i].prob = std::clamp(p1, 0.0f, 1.0f);
                     outs[i].top2_prob = std::clamp(p2, 0.0f, 1.0f);
                     outs[i].margin = outs[i].prob - outs[i].top2_prob;
-                    outs[i].family = static_cast<ProtocolFamily>(b1);
-                    outs[i].top2_family = static_cast<ProtocolFamily>(b2);
+                    outs[i].family = class_index_to_family(b1);
+                    outs[i].top2_family = class_index_to_family(b2);
                     if (emb_ptr != nullptr) {
                         std::memcpy(outs[i].embedding.data(), emb_ptr + i * 16, 16 * sizeof(float));
                     }

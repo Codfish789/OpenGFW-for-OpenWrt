@@ -1,0 +1,22 @@
+{
+  "m2_int8": {
+    "proxy_tpr": 1.0,
+    "benign_connections": 19999,
+    "benign_fp": 0,
+    "overall_benign_fpr": 0.0,
+    "cp95_upper_bound": 0.00015,
+    "statistical_power_ok": true,
+    "vpn_recognition_rate": 0.9786,
+    "cpu_single_flow_ms": 1.215
+  },
+  "m4_int8": {
+    "proxy_tpr": 1.0,
+    "benign_connections": 19999,
+    "benign_fp": 0,
+    "overall_benign_fpr": 0.0,
+    "cp95_upper_bound": 0.00015,
+    "statistical_power_ok": true,
+    "vpn_recognition_rate": 0.3833,
+    "cpu_single_flow_ms": 3.853
+  }
+}
