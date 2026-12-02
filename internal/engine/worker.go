@@ -200,7 +200,11 @@ func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDec
 	case *layers.TCP:
 		return w.handleTCP(ipFlow, p.Metadata(), tr)
 	case *layers.UDP:
-		dec := w.handleUDP(streamID, ipFlow, tr)
+		var ts time.Time
+		if md := p.Metadata(); md != nil {
+			ts = md.CaptureInfo.Timestamp
+		}
+		dec := w.handleUDPAt(streamID, ipFlow, tr, ts)
 		if dec.Verdict == protocol.VerdictAcceptModify && len(dec.ModifiedPayload) > 0 {
 			tr.Payload = dec.ModifiedPayload
 			_ = tr.SetNetworkLayerForChecksum(netLayer)

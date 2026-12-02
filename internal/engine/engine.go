@@ -48,6 +48,16 @@ type Options struct {
 	Logger     *slog.Logger
 }
 
+type trackedFlowEntry struct {
+	meta   protocol.FlowMeta
+	shared *pkganalyzer.SharedFlowState
+	seenAt time.Time
+}
+
+type timestampedPacket interface {
+	Timestamp() time.Time
+}
+
 // Engine coordinates sharded flow-pinned DPI workers and the PacketIO callback.
 type Engine struct {
 	io         dataplane.PacketIO
@@ -63,7 +73,7 @@ type Engine struct {
 	classifier atomic.Pointer[classifier.Engine]
 
 	flowMu    sync.RWMutex
-	flowMeta  map[uint64]protocol.FlowMeta
+	flowCtx   map[uint64]trackedFlowEntry
 	flowOrder [maxTrackedMLFlows]uint64
 	flowPos   int
 
@@ -109,7 +119,7 @@ func New(opts Options) (*Engine, error) {
 		onBlockIP: onBlockIP,
 		logger:    logger,
 		workers:   make([]*worker, numWorkers),
-		flowMeta:  make(map[uint64]protocol.FlowMeta, 512),
+		flowCtx:   make(map[uint64]trackedFlowEntry, 512),
 	}
 	e.policy.Store(&policyHolder{engine: opts.Policy})
 	if opts.Classifier != nil {
@@ -162,26 +172,51 @@ func (e *Engine) UpdateClassifier(c *classifier.Engine) {
 	}
 }
 
-func (e *Engine) trackFlowMeta(meta protocol.FlowMeta, _ *pkganalyzer.SharedFlowState) {
+func (e *Engine) trackFlowMeta(meta protocol.FlowMeta, shared *pkganalyzer.SharedFlowState) {
 	if meta.StreamID <= 0 {
 		return
 	}
 	id := uint64(meta.StreamID)
+	seen := meta.FirstSeen
+	if seen.IsZero() {
+		seen = time.Now()
+	}
 	e.flowMu.Lock()
 	if old := e.flowOrder[e.flowPos]; old != 0 && old != id {
-		delete(e.flowMeta, old)
+		delete(e.flowCtx, old)
 	}
 	e.flowOrder[e.flowPos] = id
 	e.flowPos = (e.flowPos + 1) % maxTrackedMLFlows
-	e.flowMeta[id] = meta
+	e.flowCtx[id] = trackedFlowEntry{meta: meta, shared: shared, seenAt: seen}
 	e.flowMu.Unlock()
 }
 
-func (e *Engine) lookupFlowMeta(streamID uint64) (protocol.FlowMeta, bool) {
+func (e *Engine) lookupFlowEntry(streamID uint64) (trackedFlowEntry, bool) {
 	e.flowMu.RLock()
-	meta, ok := e.flowMeta[streamID]
+	entry, ok := e.flowCtx[streamID]
 	e.flowMu.RUnlock()
-	return meta, ok
+	return entry, ok
+}
+
+// countDstIPBlastRadius counts how many OTHER distinct tracked connections shared the same
+// destination IP within the 10-minute ban horizon, quantifying potential whole-IP collateral damage.
+func (e *Engine) countDstIPBlastRadius(dstIP net.IP, excludeStreamID uint64, now time.Time) int {
+	if dstIP == nil {
+		return 0
+	}
+	cutoff := now.Add(-10 * time.Minute)
+	count := 0
+	e.flowMu.RLock()
+	for id, entry := range e.flowCtx {
+		if id == excludeStreamID || entry.seenAt.Before(cutoff) {
+			continue
+		}
+		if entry.meta.DstIP != nil && entry.meta.DstIP.Equal(dstIP) {
+			count++
+		}
+	}
+	e.flowMu.RUnlock()
+	return count
 }
 
 // handleAsyncMLPrediction processes asynchronous streaming predictions returned by the
@@ -195,10 +230,11 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 	if e.mlBridge == nil || pred.Status == pkgml.StatusAbstain {
 		return
 	}
-	meta, ok := e.lookupFlowMeta(pred.StreamID)
+	entry, ok := e.lookupFlowEntry(pred.StreamID)
 	if !ok {
 		return
 	}
+	meta := entry.meta
 	cfg := e.mlBridge.Config()
 	pol := e.policy.Load().engine
 	polMode := protocol.ModeSmart
@@ -244,25 +280,32 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 		return
 	}
 
-	// Orthogonal Shadow switch: observe non-benign detections without any enforcement!
+	// Orthogonal Shadow switch: observe non-benign detections without any enforcement,
+	// and measure collateral blast radius (other flows sharing the same DstIP within 10 min).
 	if cfg.Shadow {
-		if pred.Status == pkgml.StatusClassified && !pred.Family.IsBenignFamily() && e.audit != nil {
-			e.audit.Record(pkgaudit.Event{
-				Timestamp:        time.Now(),
-				Transport:        meta.Proto.String(),
-				SrcIP:            meta.SrcIP.String(),
-				SrcPort:          meta.SrcPort,
-				DstIP:            meta.DstIP.String(),
-				DstPort:          meta.DstPort,
-				DetectedProtocol: "ml_" + pred.Family.String(),
-				GeoCountry:       geoCountry,
-				GeoTags:          geoTags,
-				RuleName:         "ml-shadow-observe",
-				Action:           "shadow",
-				Enforced:         false,
-				Detail:           detail,
-				Mode:             polMode,
-			})
+		if pred.Status == pkgml.StatusClassified && !pred.Family.IsBenignFamily() {
+			blastFlows := e.countDstIPBlastRadius(meta.DstIP, pred.StreamID, time.Now())
+			e.mlBridge.RecordShadowBlastRadius(uint64(blastFlows))
+			isCDN := e.intel != nil && meta.DstIP != nil && e.intel.IsKnownCDN(meta.DstIP)
+			shadowDetail := fmt.Sprintf("%s blast_radius_flows=%d cdn=%v", detail, blastFlows, isCDN)
+			if e.audit != nil {
+				e.audit.Record(pkgaudit.Event{
+					Timestamp:        time.Now(),
+					Transport:        meta.Proto.String(),
+					SrcIP:            meta.SrcIP.String(),
+					SrcPort:          meta.SrcPort,
+					DstIP:            meta.DstIP.String(),
+					DstPort:          meta.DstPort,
+					DetectedProtocol: "ml_" + pred.Family.String(),
+					GeoCountry:       geoCountry,
+					GeoTags:          geoTags,
+					RuleName:         "ml-shadow-observe",
+					Action:           "shadow",
+					Enforced:         false,
+					Detail:           shadowDetail,
+					Mode:             polMode,
+				})
+			}
 		}
 		return
 	}
@@ -272,6 +315,14 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 	}
 	bag := protocol.PropertyBag{
 		"ml": pred.ToProps(false),
+	}
+	if entry.shared != nil {
+		if entry.shared.TLS.SNI != "" {
+			bag["tls"] = protocol.Props{"sni": entry.shared.TLS.SNI}
+		}
+		if entry.shared.QUIC.SNI != "" {
+			bag["quic"] = protocol.Props{"sni": entry.shared.QUIC.SNI}
+		}
 	}
 	if cls := e.classifier.Load().Evaluate(meta, bag, e.intel); cls.Detected {
 		bag["classify"] = cls.ToProps()
@@ -338,11 +389,23 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 	}
 	switch dec.Action {
 	case protocol.ActionBlock, protocol.ActionDrop:
-		if e.intel != nil && meta.DstIP != nil {
-			_ = e.intel.BlockIP(meta.DstIP, "ml:"+dec.RuleName, 10*time.Minute)
-		}
-		if e.onBlockIP != nil && meta.DstIP != nil {
-			e.onBlockIP(meta.DstIP, 10*time.Minute)
+		// Safe blast-radius guard: default block_scope="flow" avoids banning shared/CDN IPs
+		// for 10 minutes on an async verdict. Even under opt-in block_scope="ip", known CDN IPs
+		// are never whole-IP banned to eliminate shared-IP collateral outages.
+		if cfg.BlockScope == "ip" && meta.DstIP != nil {
+			isCDN := e.intel != nil && e.intel.IsKnownCDN(meta.DstIP)
+			if !isCDN {
+				if e.intel != nil {
+					_ = e.intel.BlockIP(meta.DstIP, "ml:"+dec.RuleName, 10*time.Minute)
+				}
+				if e.onBlockIP != nil {
+					e.onBlockIP(meta.DstIP, 10*time.Minute)
+				}
+			} else {
+				e.logger.Warn("ml async whole-ip block skipped for shared CDN destination",
+					slog.String("dst_ip", meta.DstIP.String()),
+					slog.String("rule", dec.RuleName))
+			}
 		}
 	case protocol.ActionRoute:
 		if e.router != nil && dec.RouteTarget != "" {
@@ -413,6 +476,17 @@ func (e *Engine) dispatch(ctx context.Context, pkt protocol.Packet) bool {
 	}
 
 	gp := gopacket.NewPacket(raw, layerType, gopacket.DecodeOptions{Lazy: true, NoCopy: true})
+	capTS := time.Now()
+	if tp, ok := pkt.(timestampedPacket); ok {
+		if t := tp.Timestamp(); !t.IsZero() {
+			capTS = t
+		}
+	}
+	if md := gp.Metadata(); md != nil {
+		md.CaptureInfo.Timestamp = capTS
+		md.CaptureInfo.CaptureLength = len(raw)
+		md.CaptureInfo.Length = len(raw)
+	}
 	idx := int(pkt.StreamID() % uint32(len(e.workers)))
 	wp := &workerPacket{
 		streamID: pkt.StreamID(),

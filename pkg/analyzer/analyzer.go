@@ -88,6 +88,7 @@ type SharedTimingState struct {
 	SYNTime            time.Time     // First C->S TCP SYN (capture-point timestamp)
 	SYNACKTime         time.Time     // First S->C TCP SYN+ACK
 	ClientACKTime      time.Time     // First C->S TCP ACK completing handshake
+	LastPacketTime     time.Time     // Capture-point timestamp of the current/most recent packet
 	TCPRTT             time.Duration // T_RTT = SYNACKTime - SYNTime
 	FirstAppClientTime time.Time     // First post-handshake C->S application payload
 	FirstAppServerTime time.Time     // First post-handshake S->C application reply

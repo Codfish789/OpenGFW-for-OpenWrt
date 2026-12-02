@@ -107,6 +107,13 @@ func newUDPStreamManager(w *worker, nextStream func() int64, capacity int) *udpS
 }
 
 func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.UDP) *udpStream {
+	return m.newStreamAt(ipFlow, udpFlow, udp, time.Now())
+}
+
+func (m *udpStreamManager) newStreamAt(ipFlow, udpFlow gopacket.Flow, udp *layers.UDP, ts time.Time) *udpStream {
+	if ts.IsZero() {
+		ts = time.Now()
+	}
 	srcIP := append(net.IP(nil), ipFlow.Src().Raw()...)
 	dstIP := append(net.IP(nil), ipFlow.Dst().Raw()...)
 	meta := protocol.FlowMeta{
@@ -116,7 +123,7 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 		DstIP:     dstIP,
 		SrcPort:   uint16(udp.SrcPort),
 		DstPort:   uint16(udp.DstPort),
-		FirstSeen: time.Now(),
+		FirstSeen: ts,
 	}
 	if m.worker.audit != nil {
 		m.worker.audit.IncStream()
@@ -127,6 +134,7 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 
 	pol := m.worker.getPolicy()
 	shared := &pkganalyzer.SharedFlowState{}
+	shared.Timing.LastPacketTime = ts
 	ctx := pkganalyzer.Context{
 		Flow:   meta,
 		Logger: m.worker.logger,
@@ -166,7 +174,10 @@ func (m *udpStreamManager) newStream(ipFlow, udpFlow gopacket.Flow, udp *layers.
 	return st
 }
 
-func (m *udpStreamManager) matchAndFeed(_ uint32, ipFlow gopacket.Flow, udp *layers.UDP) protocol.VerdictDecision {
+func (m *udpStreamManager) matchAndFeed(_ uint32, ipFlow gopacket.Flow, udp *layers.UDP, ts time.Time) protocol.VerdictDecision {
+	if ts.IsZero() {
+		ts = time.Now()
+	}
 	udpFlow := udp.TransportFlow()
 	fkey := makeUDPFlowKey(ipFlow, udpFlow)
 	var st *udpStream
@@ -184,12 +195,12 @@ func (m *udpStreamManager) matchAndFeed(_ uint32, ipFlow gopacket.Flow, udp *lay
 			}
 		} else {
 			entry.stream.closeRemaining()
-			entry.stream = m.newStream(ipFlow, udpFlow, udp)
+			entry.stream = m.newStreamAt(ipFlow, udpFlow, udp, ts)
 			m.ll.MoveToFront(elem)
 			st = entry.stream
 		}
 	} else {
-		st = m.newStream(ipFlow, udpFlow, udp)
+		st = m.newStreamAt(ipFlow, udpFlow, udp, ts)
 		elem := m.ll.PushFront(&udpLRUEntry{key: fkey, stream: st})
 		m.items[fkey] = elem
 		if m.ll.Len() > m.capacity {
@@ -203,10 +214,13 @@ func (m *udpStreamManager) matchAndFeed(_ uint32, ipFlow gopacket.Flow, udp *lay
 		}
 	}
 
-	return st.feed(dir, udp.Payload)
+	return st.feed(dir, udp.Payload, ts)
 }
 
-func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte) protocol.VerdictDecision {
+func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time) protocol.VerdictDecision {
+	if s.shared != nil && !ts.IsZero() {
+		s.shared.Timing.LastPacketTime = ts
+	}
 	if s.finalized {
 		return s.finalDec
 	}
@@ -351,5 +365,9 @@ func (s *udpStream) closeRemaining() {
 }
 
 func (w *worker) handleUDP(streamID uint32, ipFlow gopacket.Flow, udp *layers.UDP) protocol.VerdictDecision {
-	return w.udpManager.matchAndFeed(streamID, ipFlow, udp)
+	return w.udpManager.matchAndFeed(streamID, ipFlow, udp, time.Now())
+}
+
+func (w *worker) handleUDPAt(streamID uint32, ipFlow gopacket.Flow, udp *layers.UDP, ts time.Time) protocol.VerdictDecision {
+	return w.udpManager.matchAndFeed(streamID, ipFlow, udp, ts)
 }

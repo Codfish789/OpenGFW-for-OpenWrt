@@ -605,9 +605,10 @@ func (s *tcpStream) feedTLSTunnel(dir pkganalyzer.Direction, data []byte) (*prot
 
 	// 1. Encrypted XHTTP / SplitHTTP over TLS paired-stream check:
 	//    When a stream crosses >= 6 post-HS records and >= 1.5KB total with extreme directionality
-	//    (>=85% upload or >=85% download), correlate against sibling stream on same (src,dst,sni).
+	//    (>=85% upload or >=85% download) to a non-CDN server, correlate against sibling stream on same (src,dst,sni).
+	isCDN := s.ctx.Intel != nil && s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)
 	totalBytes := cBytes + sBytes
-	if !s.splitReported && len(recs) >= 6 && totalBytes >= 1500 && s.ctx.Intel != nil {
+	if !s.splitReported && !isCDN && len(recs) >= 6 && totalBytes >= 1500 && s.ctx.Intel != nil {
 		upRatio := float64(cBytes) / float64(totalBytes)
 		if upRatio >= 0.85 || upRatio <= 0.15 {
 			s.splitReported = true

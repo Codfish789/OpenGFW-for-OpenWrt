@@ -130,16 +130,26 @@ public:
                 std::vector<float> grp_buf(static_cast<size_t>(B) * 16);
 
                 for (size_t i = 0; i < batch.size(); ++i) {
-                    std::memcpy(&tab_buf[i * kMaxTabularDims], batch[i].tab_feats, kMaxTabularDims * sizeof(float));
-                    std::memcpy(&seq_buf[i * kMaxSeqSteps * kSeqStepDims], batch[i].seq_feats,
-                                kMaxSeqSteps * kSeqStepDims * sizeof(float));
+                    for (size_t k = 0; k < kMaxTabularDims; ++k) {
+                        float v = batch[i].tab_feats[k];
+                        tab_buf[i * kMaxTabularDims + k] = std::isfinite(v) ? v : 0.0f;
+                    }
+                    for (size_t t = 0; t < kMaxSeqSteps; ++t) {
+                        for (size_t d = 0; d < kSeqStepDims; ++d) {
+                            float v = batch[i].seq_feats[t][d];
+                            seq_buf[(i * kMaxSeqSteps + t) * kSeqStepDims + d] = std::isfinite(v) ? v : 0.0f;
+                        }
+                    }
                     for (size_t p = 0; p < kMaxRawPackets; ++p) {
                         for (size_t b = 0; b < kRawPacketBytes; ++b) {
                             raw_buf[i * (kMaxRawPackets * kRawPacketBytes) + p * kRawPacketBytes + b] =
                                 static_cast<float>(batch[i].raw_bytes[p][b]) / 255.0f;
                         }
                     }
-                    std::memcpy(&grp_buf[i * 16], graph_feats[i].data(), 16 * sizeof(float));
+                    for (size_t k = 0; k < 16; ++k) {
+                        float v = graph_feats[i][k];
+                        grp_buf[i * 16 + k] = std::isfinite(v) ? v : 0.0f;
+                    }
                 }
 
                 auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);

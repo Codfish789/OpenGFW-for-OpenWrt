@@ -281,10 +281,11 @@ func evaluateTLSInTLSTurns(t [4]int, c2FirstRec, c2RecCount int) (detected bool,
 	c1, s1, c2, s2 := t[0], t[1], t[2], t[3]
 
 	// Primary signature: classic tightly bounded Turn-2 inner Finished / small GET.
-	if c1 >= 240 && c1 <= 1000 && s1 >= 1600 && s1 <= 7200 && c2 >= 55 && c2 <= 240 && s2 >= 120 {
+	// Upper bound on c1 raised to 2200B to cover Post-Quantum X25519MLKEM768 inner ClientHellos.
+	if c1 >= 240 && c1 <= 2200 && s1 >= 1600 && s1 <= 7200 && c2 >= 55 && c2 <= 240 && s2 >= 120 {
 		score = 75
 		reason = "tls_in_tls_handshake_turns"
-		if c1 >= 300 && c1 <= 850 && s1 >= 2200 && s1 <= 6200 && c2 >= 60 && c2 <= 210 {
+		if c1 >= 300 && c1 <= 1900 && s1 >= 2200 && s1 <= 6200 && c2 >= 60 && c2 <= 210 {
 			score = 90
 		}
 		return true, score, reason
@@ -294,12 +295,12 @@ func evaluateTLSInTLSTurns(t [4]int, c2FirstRec, c2RecCount int) (detected bool,
 	// inner TLS 1.3 Client Finished (50..115B) as the first record of Turn 2,
 	// immediately followed by a second ApplicationData record carrying the inner request.
 	if c2RecCount >= 2 && c2FirstRec >= 50 && c2FirstRec <= 115 &&
-		c1 >= 240 && c1 <= 1050 && s1 >= 1600 && s1 <= 7200 && c2 >= 130 && c2 <= 950 && s2 >= 120 {
+		c1 >= 240 && c1 <= 2200 && s1 >= 1600 && s1 <= 7200 && c2 >= 130 && c2 <= 950 && s2 >= 120 {
 		return true, 80, "tls_in_tls_dual_record_c2"
 	}
 
 	// Secondary signature: outer Finished coalesced with inner ClientHello.
-	if c1 >= 220 && c1 <= 1350 && s1 >= 2400 && s1 <= 8800 && c2 >= 55 && c2 <= 220 && s2 >= 200 {
+	if c1 >= 220 && c1 <= 2400 && s1 >= 2400 && s1 <= 8800 && c2 >= 55 && c2 <= 220 && s2 >= 200 {
 		return true, 70, "tls_in_tls_coalesced_turns"
 	}
 	return false, 0, "normal"

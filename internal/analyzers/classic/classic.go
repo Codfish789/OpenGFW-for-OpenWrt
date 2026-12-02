@@ -243,10 +243,18 @@ func inspectDNSTunnelQuery(qname string) (baseZone string, maxLabel int, entropy
 	if len(parts) < 3 {
 		return "", 0, 0, false
 	}
-	baseZone = parts[len(parts)-2] + "." + parts[len(parts)-1]
+	baseLabels := 2
+	if len(parts) >= 4 {
+		tail2 := parts[len(parts)-2] + "." + parts[len(parts)-1]
+		switch tail2 {
+		case "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "org.uk", "co.jp", "ne.jp", "com.au", "com.hk", "com.tw", "co.kr":
+			baseLabels = 3
+		}
+	}
+	baseZone = strings.Join(parts[len(parts)-baseLabels:], ".")
 	// Inspect subdomain labels (everything before baseZone).
 	var encodedBuf strings.Builder
-	for _, lbl := range parts[:len(parts)-2] {
+	for _, lbl := range parts[:len(parts)-baseLabels] {
 		if len(lbl) > maxLabel {
 			maxLabel = len(lbl)
 		}
@@ -360,7 +368,9 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 				isXHTTP = true
 			}
 		}
-		isNaiveProxy := isConnect && (headers["padding"] != "" || headers["proxy-authorization"] != "")
+		// Require NaiveProxy's distinctive Padding header so standard corporate HTTP CONNECT proxies
+		// (using Proxy-Authorization alone) are never misclassified as NaiveProxy!
+		isNaiveProxy := isConnect && headers["padding"] != ""
 		lp := strings.ToLower(path)
 		isSoftEther := (method == "POST" || method == "GET") && (strings.HasPrefix(lp, "/vpnsvc/connect.cgi") || strings.HasPrefix(lp, "/vpnsvc/vpn.cgi"))
 		isSSTP := method == "SSTP_DUPLEX_POST" || strings.Contains(lp, "/sra_{ba195980-cd49-458b-9e23-c84ee0adcd75}/")

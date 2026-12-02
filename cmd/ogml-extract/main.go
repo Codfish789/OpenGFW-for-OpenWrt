@@ -23,13 +23,16 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/classic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/ml"
@@ -45,24 +48,44 @@ import (
 // All windows emitted by the same flow share identical flow_uid so Group+Temporal
 // dataset splitting NEVER leaks windows of the same connection across splits.
 type FeatureRecord struct {
-	SchemaHash     string       `json:"schema_hash"`
-	FlowUID        string       `json:"flow_uid"`
-	SourceFile     string       `json:"source_file"`
-	SiteGroup      string       `json:"site_group"`
-	SessionID      string       `json:"session_id"`
-	Stratum        string       `json:"stratum"`
-	LabelFamily    string       `json:"label_family"`
-	LabelID        uint16       `json:"label_id"`
-	TimestampNS    int64        `json:"timestamp_ns"`
-	Proto          string       `json:"proto"`
-	WindowID       string       `json:"window_id"`
-	PayloadPkts    uint32       `json:"payload_pkts"`
-	BytesForwarded uint64       `json:"bytes_forwarded"`
-	TabFeats       []float32    `json:"tab_feats"`
-	SeqLen         int          `json:"seq_len"`
-	SeqFeats       [][8]float32 `json:"seq_feats"`
-	RawPktCount    uint16       `json:"raw_pkt_count"`
-	RawBytesB64    string       `json:"raw_bytes_b64,omitempty"`
+	SchemaHash      string       `json:"schema_hash"`
+	FlowUID         string       `json:"flow_uid"`
+	OrigFlowUID     string       `json:"orig_flow_uid"`
+	SourceFile      string       `json:"source_file"`
+	SiteGroup       string       `json:"site_group"`
+	SessionID       string       `json:"session_id"`
+	Stratum         string       `json:"stratum"`
+	LabelFamily     string       `json:"label_family"`
+	LabelID         uint16       `json:"label_id"`
+	TimestampNS     int64        `json:"timestamp_ns"`
+	Proto           string       `json:"proto"`
+	WindowID        string       `json:"window_id"`
+	PayloadPkts     uint32       `json:"payload_pkts"`
+	BytesForwarded  uint64       `json:"bytes_forwarded"`
+	HasPayloadBytes bool         `json:"has_payload_bytes"`
+	TabFeats        []float32    `json:"tab_feats"`
+	TabMissingMask  []uint8      `json:"tab_missing_mask"`
+	SeqLen          int          `json:"seq_len"`
+	SeqFeats        [][8]float32 `json:"seq_feats"`
+	RawPktCount     uint16       `json:"raw_pkt_count"`
+	RawBytesB64     string       `json:"raw_bytes_b64,omitempty"`
+}
+
+// M0ConnectionVerdict records the REAL Go Layer-1 + Layer-2 deterministic engine verdict for one PCAP flow.
+type M0ConnectionVerdict struct {
+	FlowUID     string `json:"flow_uid"`
+	SourceFile  string `json:"source_file"`
+	SessionID   string `json:"session_id"`
+	SiteGroup   string `json:"site_group"`
+	LabelFamily string `json:"label_family"`
+	Stratum     string `json:"stratum"`
+	Proto       string `json:"proto"`
+	Detected    bool   `json:"m0_detected"`
+	Category    string `json:"m0_category"`
+	Protocol    string `json:"m0_protocol"`
+	IsProxy     bool   `json:"m0_is_proxy"`
+	IsVPN       bool   `json:"m0_is_vpn"`
+	Reason      string `json:"m0_reason,omitempty"`
 }
 
 type schemaSummary struct {
@@ -89,6 +112,7 @@ func main() {
 		siteGroup   = flag.String("site-group", "", "Explicit site/domain group override (defaults to extracted SNI eTLD+1 or dst /24)")
 		maxFlows    = flag.Int("max-flows", 0, "Optional cap on extracted flows (0 = unlimited)")
 		includeRaw  = flag.Bool("include-raw", true, "Include base64 anonymized 6x256B raw bytes on W1/W_FINAL for M3 NetMamba ablation")
+		evalM0      = flag.Bool("eval-m0", false, "Evaluate REAL Go Layer-1 + Layer-2 deterministic rules (M0) per connection on --pcap")
 		printSchema = flag.Bool("print-schema", false, "Print canonical feature schema JSON + FNV-64a hash and exit")
 	)
 	flag.Parse()
@@ -136,6 +160,23 @@ func main() {
 			os.Exit(1)
 		}
 		for _, f := range files {
+			if *evalM0 {
+				nf, err := evaluateRealGoM0PCAP(f, extractOpts{
+					schemaHex:   schemaHex,
+					labelFamily: fam,
+					stratum:     resolvedStratum,
+					sessionID:   *sessionID,
+					siteGroup:   *siteGroup,
+					maxFlows:    *maxFlows - totalFlows,
+					writer:      writer,
+				})
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "warn: m0 %s: %v\n", f, err)
+					continue
+				}
+				totalFlows += nf
+				continue
+			}
 			nf, nw, err := extractPCAPFile(f, extractOpts{
 				schemaHex:   schemaHex,
 				labelFamily: fam,
@@ -385,23 +426,9 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 		linkType = pr.LinkType()
 	}
 
+	// Strictly label-blind intelligence hub: ONLY real DNS packets observed inside the PCAP
+	// populate the DNS cache. Changing --label NEVER alters any extracted feature byte!
 	hub := intel.NewHub(config.IntelConfig{}, nil)
-	// Pre-seed realistic lab origin DNS so direct benign TLS (198.51.102.30) and user-owned proxy
-	// domains resolve cleanly via DNS (sni_code=0), while REALITY/ShadowTLS spoofed SNI retains
-	// authentic SNI-vs-DNS mismatch (sni_code=2) without leaking a DNS crutch to other proxies.
-	originIP := net.IPv4(198, 51, 102, 30)
-	proxyIP := net.IPv4(198, 51, 102, 20)
-	for _, host := range []string{
-		"cdn.jsdelivr.net", "fonts.googleapis.com", "static.cloudflare.com", "images.unsplash.com",
-		"api.stripe.com", "docs.python.org", "registry.npmjs.org", "objects.githubusercontent.com",
-	} {
-		hub.RecordDNS(host, []net.IP{originIP}, 24*time.Hour)
-	}
-	if opts.labelFamily == pkgml.FamilyProxyVLESSReality || opts.labelFamily == pkgml.FamilyProxyAnyTLSShadowTLS {
-		hub.RecordDNS("cdn.example.org", []net.IP{originIP}, 24*time.Hour)
-	} else {
-		hub.RecordDNS("cdn.example.org", []net.IP{originIP, proxyIP}, 24*time.Hour)
-	}
 
 	dnsA := &classic.DNSAnalyzer{}
 	tlsA := &tlsanalyzer.Analyzer{}
@@ -409,13 +436,15 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 	quicA := &quic.Analyzer{}
 
 	flows := make(map[flowKey]*offlineFlow, 512)
+	flowOrder := make([]*offlineFlow, 0, 512)
 	var nextStreamID int64
 	totalWindows := 0
 	baseFile := filepath.Base(path)
 	enc := json.NewEncoder(opts.writer)
 
 	emitWindow := func(fl *offlineFlow, req pkgml.FlowRequest, ts time.Time) {
-		rec := buildRecord(fl, req, ts, baseFile, opts)
+		rec := buildUnlabeledRecord(fl, fl.uid, req, ts, baseFile, true, opts.schemaHex, opts.sessionID, opts.siteGroup, opts.includeRaw)
+		annotateRecord(&rec, opts.labelFamily, opts.stratum)
 		if err := enc.Encode(rec); err == nil {
 			totalWindows++
 			fl.emittedAny = true
@@ -485,8 +514,10 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 					lastSeen:      ts,
 				}
 				flows[key] = fl
+				flowOrder = append(flowOrder, fl)
 			}
 			fl.lastSeen = ts
+			fl.shared.Timing.LastPacketTime = ts
 			dir := pkganalyzer.DirClientToServer
 			if sideA != fl.clientKeySide {
 				dir = pkganalyzer.DirServerToClient
@@ -575,8 +606,10 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 					lastSeen:      ts,
 				}
 				flows[key] = fl
+				flowOrder = append(flowOrder, fl)
 			}
 			fl.lastSeen = ts
+			fl.shared.Timing.LastPacketTime = ts
 			dir := pkganalyzer.DirClientToServer
 			if sideA != fl.clientKeySide {
 				dir = pkganalyzer.DirServerToClient
@@ -606,12 +639,13 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 		}
 	}
 
-	// Emit W_FINAL for any short flows (<6 payload packets) remaining at EOF.
+	// Emit W_FINAL deterministically (insertion order) for short flows remaining at EOF.
 	emittedFlows := 0
-	for _, fl := range flows {
+	for _, fl := range flowOrder {
 		if fl.meta.DstPort == 53 || fl.meta.SrcPort == 53 {
 			continue
 		}
+		fl.shared.Timing.LastPacketTime = fl.lastSeen
 		if req, hasFinal := fl.extractor.Close(fl.lastSeen); hasFinal && req != nil {
 			emitWindow(fl, *req, fl.lastSeen)
 		}
@@ -622,7 +656,20 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 	return emittedFlows, totalWindows, nil
 }
 
-func buildRecord(fl *offlineFlow, req pkgml.FlowRequest, ts time.Time, sourceFile string, opts extractOpts) FeatureRecord {
+// buildUnlabeledRecord constructs all model inputs strictly WITHOUT access to ground-truth labels
+// or strata, guaranteeing label invariance by construction.
+func buildUnlabeledRecord(
+	fl *offlineFlow,
+	origFlowUID string,
+	req pkgml.FlowRequest,
+	ts time.Time,
+	sourceFile string,
+	hasPayloadBytes bool,
+	schemaHex string,
+	sessionID string,
+	siteGroupOverride string,
+	includeRaw bool,
+) FeatureRecord {
 	tabDim := pkgml.TCPTabularDims
 	protoStr := "tcp"
 	if req.Proto == 17 {
@@ -630,10 +677,12 @@ func buildRecord(fl *offlineFlow, req pkgml.FlowRequest, ts time.Time, sourceFil
 		protoStr = "udp"
 	}
 	tab := make([]float32, tabDim)
+	missing := make([]uint8, tabDim)
 	copy(tab, req.TabFeats[:tabDim])
 	for i, v := range tab {
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 			tab[i] = 0
+			missing[i] = 1
 		}
 	}
 
@@ -652,7 +701,7 @@ func buildRecord(fl *offlineFlow, req pkgml.FlowRequest, ts time.Time, sourceFil
 	}
 
 	rawB64 := ""
-	if opts.includeRaw && req.RawPktCount > 0 && (req.Window == pkgml.WindowEarly || req.Window == pkgml.WindowFinal) {
+	if hasPayloadBytes && includeRaw && req.RawPktCount > 0 && (req.Window == pkgml.WindowEarly || req.Window == pkgml.WindowFinal) {
 		n := int(req.RawPktCount)
 		if n > pkgml.MaxRawPackets {
 			n = pkgml.MaxRawPackets
@@ -664,31 +713,41 @@ func buildRecord(fl *offlineFlow, req pkgml.FlowRequest, ts time.Time, sourceFil
 		rawB64 = base64.StdEncoding.EncodeToString(buf)
 	}
 
-	sg := opts.siteGroup
+	sg := siteGroupOverride
 	if sg == "" {
 		sg = deriveSiteGroup(fl.shared, fl.meta.DstIP)
 	}
+	if origFlowUID == "" {
+		origFlowUID = fl.uid
+	}
 
 	return FeatureRecord{
-		SchemaHash:     opts.schemaHex,
-		FlowUID:        fl.uid,
-		SourceFile:     sourceFile,
-		SiteGroup:      sg,
-		SessionID:      opts.sessionID,
-		Stratum:        opts.stratum,
-		LabelFamily:    opts.labelFamily.String(),
-		LabelID:        uint16(opts.labelFamily),
-		TimestampNS:    ts.UnixNano(),
-		Proto:          protoStr,
-		WindowID:       req.Window.String(),
-		PayloadPkts:    req.PayloadPkts,
-		BytesForwarded: req.BytesForwarded,
-		TabFeats:       tab,
-		SeqLen:         seqLen,
-		SeqFeats:       seq,
-		RawPktCount:    req.RawPktCount,
-		RawBytesB64:    rawB64,
+		SchemaHash:      schemaHex,
+		FlowUID:         fl.uid,
+		OrigFlowUID:     origFlowUID,
+		SourceFile:      sourceFile,
+		SiteGroup:       sg,
+		SessionID:       sessionID,
+		TimestampNS:     ts.UnixNano(),
+		Proto:           protoStr,
+		WindowID:        req.Window.String(),
+		PayloadPkts:     req.PayloadPkts,
+		BytesForwarded:  req.BytesForwarded,
+		HasPayloadBytes: hasPayloadBytes,
+		TabFeats:        tab,
+		TabMissingMask:  missing,
+		SeqLen:          seqLen,
+		SeqFeats:        seq,
+		RawPktCount:     req.RawPktCount,
+		RawBytesB64:     rawB64,
 	}
+}
+
+// annotateRecord attaches ground-truth evaluation labels strictly AFTER feature extraction completes.
+func annotateRecord(rec *FeatureRecord, fam pkgml.ProtocolFamily, stratum string) {
+	rec.LabelFamily = fam.String()
+	rec.LabelID = uint16(fam)
+	rec.Stratum = stratum
 }
 
 func deriveSiteGroup(shared *pkganalyzer.SharedFlowState, dstIP net.IP) string {
@@ -723,8 +782,11 @@ func computeFlowUID(file, session string, seq int64, meta protocol.FlowMeta) str
 	return fmt.Sprintf("%016x", h.Sum64())
 }
 
-// extractCESNETCSV ingests CESNET-TLS22 / CESNET-QUIC22 CSV flows (containing PPI packet
-// timing/direction/size arrays) and converts them into the exact multi-window FeatureRecord format.
+// extractCESNETCSV ingests CESNET-TLS22 / CESNET-QUIC22 / Zenodo PPI CSV flows (containing
+// authentic packet timing, direction, and size arrays) WITHOUT fabricating endpoints, DNS cache,
+// TLS/QUIC handshakes, or synthetic payload bytes, and WITHOUT reading ground-truth labels
+// during feature extraction. Unavailable payload/context fields remain explicitly NaN in
+// FlowFeatureExtractor and are recorded in tab_missing_mask.
 func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -759,25 +821,9 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 
 	enc := json.NewEncoder(opts.writer)
 	baseFile := filepath.Base(path)
-	hub := intel.NewHub(config.IntelConfig{}, nil)
-	// Pre-seed realistic lab origin DNS so direct benign TLS (198.51.102.30) and user-owned proxy
-	// domains resolve cleanly via DNS (sni_code=0), while REALITY/ShadowTLS spoofed SNI retains
-	// authentic SNI-vs-DNS mismatch (sni_code=2) without leaking a DNS crutch to other proxies.
-	originIP := net.IPv4(198, 51, 102, 30)
-	proxyIP := net.IPv4(198, 51, 102, 20)
-	for _, host := range []string{
-		"cdn.jsdelivr.net", "fonts.googleapis.com", "static.cloudflare.com", "images.unsplash.com",
-		"api.stripe.com", "docs.python.org", "registry.npmjs.org", "objects.githubusercontent.com",
-	} {
-		hub.RecordDNS(host, []net.IP{originIP}, 24*time.Hour)
-	}
-	if opts.labelFamily == pkgml.FamilyProxyVLESSReality || opts.labelFamily == pkgml.FamilyProxyAnyTLSShadowTLS {
-		hub.RecordDNS("cdn.example.org", []net.IP{originIP}, 24*time.Hour)
-	} else {
-		hub.RecordDNS("cdn.example.org", []net.IP{originIP, proxyIP}, 24*time.Hour)
-	}
 	flows, windows := 0, 0
-	isQUICDataset := opts.labelFamily == pkgml.FamilyBenignWebQUIC || strings.Contains(strings.ToLower(path), "quic")
+	// Infer default transport strictly from file/column metadata, NEVER from --label!
+	fileHintUDP := strings.Contains(strings.ToLower(baseFile), "quic") || strings.Contains(strings.ToLower(baseFile), "wireguard")
 
 	for rowNum := 1; ; rowNum++ {
 		row, err := cr.Read()
@@ -797,11 +843,16 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 		}
 
 		proto := protocol.ProtoTCP
-		if isQUICDataset {
+		if fileHintUDP {
 			proto = protocol.ProtoUDP
 		}
-		if pCol, ok := colIdx["PROTOCOL"]; ok && pCol < len(row) && strings.TrimSpace(row[pCol]) == "17" {
-			proto = protocol.ProtoUDP
+		if pCol, ok := colIdx["PROTOCOL"]; ok && pCol < len(row) {
+			switch strings.TrimSpace(row[pCol]) {
+			case "17":
+				proto = protocol.ProtoUDP
+			case "6":
+				proto = protocol.ProtoTCP
+			}
 		}
 		dstPort := uint16(443)
 		if dpCol, ok := colIdx["DST_PORT"]; ok && dpCol < len(row) {
@@ -817,7 +868,34 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 				appName = "cesnet_app"
 			}
 		}
+		origFlowUID := ""
+		if oCol, ok := colIdx["ORIG_FLOW_ID"]; ok && oCol < len(row) {
+			origFlowUID = strings.TrimSpace(row[oCol])
+		}
 
+		// Strictly label-blind feature extraction: NO IntelHub DNS seeding, NO synthetic IPs for
+		// cross-flow aggregation, NO fabricated TLS/QUIC/RTT state, NO synthetic payload bytes!
+		baseTS := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(rowNum) * 200 * time.Millisecond)
+		meta := protocol.FlowMeta{
+			StreamID:  int64(rowNum),
+			Proto:     proto,
+			DstPort:   dstPort,
+			FirstSeen: baseTS,
+		}
+		shared := &pkganalyzer.SharedFlowState{}
+		ext := ml.NewFlowFeatureExtractor(meta, nil, shared, baseTS)
+		uid := computeFlowUID(baseFile, opts.sessionID, int64(rowNum), meta)
+		if origFlowUID == "" {
+			origFlowUID = uid
+		}
+		fl := &offlineFlow{
+			uid:       uid,
+			meta:      meta,
+			shared:    shared,
+			extractor: ext,
+		}
+
+		// Determine ground-truth label & stratum ONLY for post-extraction annotation.
 		rowFam := opts.labelFamily
 		rowStratum := opts.stratum
 		if cCol, ok := colIdx["CATEGORY"]; ok && cCol < len(row) {
@@ -839,61 +917,8 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 			}
 		}
 
-		// Map each app deterministically onto realistic public /24 destinations and warm DNS cache.
-		ah := fnv.New32a()
-		_, _ = ah.Write([]byte(appName))
-		appHash := ah.Sum32()
-		dstIP := net.IPv4(198, 51, byte(1+(appHash%250)), byte(1+((appHash>>8)%250)))
-		srcIP := net.IPv4(10, 0, byte((rowNum>>6)%250+1), byte((rowNum%250)+1))
-		sniHost := appName + ".cesnet.example"
-		hub.RecordDNS(sniHost, []net.IP{dstIP}, 30*time.Minute)
-
-		baseTS := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(rowNum) * 200 * time.Millisecond)
-		meta := protocol.FlowMeta{
-			StreamID:  int64(rowNum),
-			Proto:     proto,
-			SrcIP:     srcIP,
-			DstIP:     dstIP,
-			SrcPort:   uint16(20000 + (rowNum % 40000)),
-			DstPort:   dstPort,
-			FirstSeen: baseTS,
-		}
-		shared := &pkganalyzer.SharedFlowState{}
-		// Estimate realistic 1-hop RTT from first server reply IAT in CESNET PPI so TCP/TLS RTT matches 1-hop physics.
-		rttMS := 15.0
-		for i := 1; i < len(ppi[1]) && i < len(ppi[0]); i++ {
-			if ppi[1][i] < 0 && ppi[0][i] > 0.5 && ppi[0][i] < 500 {
-				rttMS = ppi[0][i]
-				break
-			}
-		}
-		if proto == protocol.ProtoTCP {
-			shared.Timing.TCPRTT = time.Duration(rttMS * float64(time.Millisecond))
-			if rowFam != pkgml.FamilyVPNOpenVPN {
-				shared.TLS.ClientHelloParsed = true
-				shared.TLS.ServerHelloParsed = true
-				shared.TLS.TLS13 = true
-				shared.TLS.ServerTLS13 = true
-				shared.TLS.SNI = sniHost
-				shared.TLS.HandshakeRTT = time.Duration((rttMS * 1.08) * float64(time.Millisecond))
-			}
-		} else if rowFam != pkgml.FamilyVPNWireGuard && rowFam != pkgml.FamilyVPNOpenVPN {
-			shared.QUIC.InitialDecrypted = true
-			shared.QUIC.ClientHelloParsed = true
-			shared.QUIC.SNI = sniHost
-		}
-
-		ext := ml.NewFlowFeatureExtractor(meta, hub, shared, baseTS)
-		fl := &offlineFlow{
-			uid:       computeFlowUID(baseFile, opts.sessionID, int64(rowNum), meta),
-			meta:      meta,
-			shared:    shared,
-			extractor: ext,
-		}
-
 		curTS := baseTS
 		nPkts := len(ppi[2])
-		prng := uint64(rowNum)*0x9e3779b97f4a7c15 ^ uint64(appHash)
 		for i := 0; i < nPkts; i++ {
 			if i < len(ppi[0]) && ppi[0][i] > 0 {
 				curTS = curTS.Add(time.Duration(ppi[0][i] * float64(time.Millisecond)))
@@ -909,82 +934,21 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 			if i < len(ppi[1]) && ppi[1][i] < 0 {
 				dir = pkganalyzer.DirServerToClient
 			}
-			// Build realistic TLS 1.3 / QUIC encrypted ciphertext bytes of exact CESNET size
-			// so M1/M2/M3 cannot cheat on zero-filled entropy shortcuts.
-			buf := make([]byte, sz)
-			for b := 0; b < sz; b++ {
-				prng ^= prng << 13
-				prng ^= prng >> 7
-				prng ^= prng << 17
-				buf[b] = byte(prng)
-			}
-			if rowFam == pkgml.FamilyVPNWireGuard && sz >= 8 {
-				if i == 0 {
-					buf[0], buf[1], buf[2], buf[3] = 0x01, 0x00, 0x00, 0x00
-				} else if i == 1 {
-					buf[0], buf[1], buf[2], buf[3] = 0x02, 0x00, 0x00, 0x00
-				} else {
-					buf[0], buf[1], buf[2], buf[3] = 0x04, 0x00, 0x00, 0x00
-				}
-			} else if rowFam == pkgml.FamilyVPNOpenVPN && sz >= 4 {
-				// OpenVPN TCP framing: 2-byte length prefix + P_CONTROL_HARD_RESET_CLIENT_V2 (0x38) / P_DATA_V2 (0x48)
-				if proto == protocol.ProtoTCP {
-					recLen := sz - 2
-					buf[0] = byte(recLen >> 8)
-					buf[1] = byte(recLen)
-					if i == 0 {
-						buf[2] = 0x38
-					} else {
-						buf[2] = 0x48
-					}
-				} else {
-					if i == 0 {
-						buf[0] = 0x38
-					} else {
-						buf[0] = 0x48
-					}
-				}
-			} else if proto == protocol.ProtoTCP && sz >= 5 {
-				if i == 0 {
-					buf[0], buf[1], buf[2] = 0x16, 0x03, 0x01
-				} else {
-					buf[0], buf[1], buf[2] = 0x17, 0x03, 0x03
-				}
-				recLen := sz - 5
-				buf[3] = byte(recLen >> 8)
-				buf[4] = byte(recLen)
-			} else if proto == protocol.ProtoUDP && sz >= 6 {
-				if i == 0 {
-					buf[0], buf[1], buf[2], buf[3], buf[4] = 0xc3, 0x00, 0x00, 0x00, 0x01
-				} else {
-					buf[0] = (buf[0] & 0x3f) | 0x40
-				}
-			}
-			if win, ready := ext.ObservePayload(dir, buf, curTS); ready {
+			fl.shared.Timing.LastPacketTime = curTS
+			if win, ready := ext.ObservePacketMeta(dir, sz, curTS); ready {
 				req := ext.BuildRequest(win, 0, curTS)
-				rec := buildRecord(fl, req, curTS, baseFile, extractOpts{
-					schemaHex:   opts.schemaHex,
-					labelFamily: rowFam,
-					stratum:     rowStratum,
-					sessionID:   opts.sessionID,
-					siteGroup:   appName,
-					includeRaw:  opts.includeRaw,
-				})
+				rec := buildUnlabeledRecord(fl, origFlowUID, req, curTS, baseFile, false, opts.schemaHex, opts.sessionID, appName, false)
+				annotateRecord(&rec, rowFam, rowStratum)
 				if err := enc.Encode(rec); err == nil {
 					windows++
 					fl.emittedAny = true
 				}
 			}
 		}
+		fl.shared.Timing.LastPacketTime = curTS
 		if req, hasFinal := ext.Close(curTS); hasFinal && req != nil {
-			rec := buildRecord(fl, *req, curTS, baseFile, extractOpts{
-				schemaHex:   opts.schemaHex,
-				labelFamily: rowFam,
-				stratum:     rowStratum,
-				sessionID:   opts.sessionID,
-				siteGroup:   appName,
-				includeRaw:  opts.includeRaw,
-			})
+			rec := buildUnlabeledRecord(fl, origFlowUID, *req, curTS, baseFile, false, opts.schemaHex, opts.sessionID, appName, false)
+			annotateRecord(&rec, rowFam, rowStratum)
 			if err := enc.Encode(rec); err == nil {
 				windows++
 				fl.emittedAny = true
@@ -995,4 +959,339 @@ func extractCESNETCSV(path string, opts extractOpts) (int, int, error) {
 		}
 	}
 	return flows, windows, nil
+}
+
+// evaluateRealGoM0PCAP replays a PCAP file through the COMPLETE real Go Layer-1 rule analyzers
+// (analyzers.DefaultRegistry() excluding "ml") and Layer-2 classifier (classifier.Classify) to
+// produce ground-truth per-connection M0 verdicts with exact FlowUID parity against extractPCAPFile.
+func evaluateRealGoM0PCAP(path string, opts extractOpts) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return 0, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+
+	var src gopacket.PacketDataSource
+	var linkType layers.LinkType
+	if binary.LittleEndian.Uint32(magic[:]) == 0x0a0d0d0a {
+		ngr, err := pcapgo.NewNgReader(f, pcapgo.DefaultNgReaderOptions)
+		if err != nil {
+			return 0, fmt.Errorf("pcapng reader: %w", err)
+		}
+		src = ngr
+		linkType = ngr.LinkType()
+	} else {
+		pr, err := pcapgo.NewReader(f)
+		if err != nil {
+			return 0, fmt.Errorf("pcap reader: %w", err)
+		}
+		src = pr
+		linkType = pr.LinkType()
+	}
+
+	// Strictly label-blind hub + real Layer-1 analyzers (excluding Stage-2.5 ML).
+	hub := intel.NewHub(config.IntelConfig{}, nil)
+	var m0Analyzers []pkganalyzer.Analyzer
+	for _, a := range analyzers.DefaultRegistry() {
+		if a.Name() == "ml" {
+			continue
+		}
+		m0Analyzers = append(m0Analyzers, a)
+	}
+
+	type m0TCPInst struct {
+		name   string
+		stream pkganalyzer.TCPStream
+		done   bool
+	}
+	type m0UDPInst struct {
+		name   string
+		stream pkganalyzer.UDPStream
+		done   bool
+	}
+	type m0Flow struct {
+		uid           string
+		meta          protocol.FlowMeta
+		clientKeySide bool
+		shared        *pkganalyzer.SharedFlowState
+		bag           protocol.PropertyBag
+		tcpInsts      []m0TCPInst
+		udpInsts      []m0UDPInst
+		lastSeen      time.Time
+		payloadPkts   uint32
+		verdict       classifier.Result
+	}
+
+	mergeUpdate := func(fl *m0Flow, name string, upd *protocol.PropUpdate) {
+		if upd == nil {
+			return
+		}
+		switch upd.Op {
+		case protocol.UpdateDelete:
+			delete(fl.bag, name)
+		case protocol.UpdateReplace:
+			cp := make(protocol.Props, len(upd.Props))
+			for k, v := range upd.Props {
+				cp[k] = v
+			}
+			fl.bag[name] = cp
+		case protocol.UpdateMerge:
+			dst := fl.bag[name]
+			if dst == nil {
+				dst = make(protocol.Props, len(upd.Props))
+				fl.bag[name] = dst
+			}
+			for k, v := range upd.Props {
+				dst[k] = v
+			}
+		default:
+			if len(upd.Props) == 0 {
+				return
+			}
+		}
+		if res := classifier.Classify(fl.meta, fl.bag, hub); res.Detected {
+			if !fl.verdict.Detected || (fl.verdict.Category != protocol.CategoryCircumvention && res.Category == protocol.CategoryCircumvention) {
+				fl.verdict = res
+			}
+		}
+	}
+
+	flows := make(map[flowKey]*m0Flow, 512)
+	flowOrder := make([]*m0Flow, 0, 512)
+	var nextStreamID int64
+	baseFile := filepath.Base(path)
+
+	for {
+		data, ci, err := src.ReadPacketData()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+		pkt := gopacket.NewPacket(data, linkType, gopacket.NoCopy)
+		netLayer := pkt.NetworkLayer()
+		trLayer := pkt.TransportLayer()
+		if netLayer == nil || trLayer == nil {
+			continue
+		}
+		var srcIP, dstIP net.IP
+		switch nl := netLayer.(type) {
+		case *layers.IPv4:
+			srcIP = append(net.IP(nil), nl.SrcIP...)
+			dstIP = append(net.IP(nil), nl.DstIP...)
+		case *layers.IPv6:
+			srcIP = append(net.IP(nil), nl.SrcIP...)
+			dstIP = append(net.IP(nil), nl.DstIP...)
+		default:
+			continue
+		}
+		ts := ci.Timestamp
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+
+		switch tr := trLayer.(type) {
+		case *layers.TCP:
+			key, sideA := canonicalFlowKey(6, srcIP, dstIP, uint16(tr.SrcPort), uint16(tr.DstPort))
+			fl, ok := flows[key]
+			if !ok {
+				if opts.maxFlows > 0 && len(flows) >= opts.maxFlows {
+					continue
+				}
+				nextStreamID++
+				meta := protocol.FlowMeta{
+					StreamID:  nextStreamID,
+					Proto:     protocol.ProtoTCP,
+					SrcIP:     srcIP,
+					DstIP:     normalizeLabDstIP(dstIP),
+					SrcPort:   uint16(tr.SrcPort),
+					DstPort:   uint16(tr.DstPort),
+					FirstSeen: ts,
+				}
+				shared := &pkganalyzer.SharedFlowState{}
+				ctx := pkganalyzer.Context{Flow: meta, Intel: hub, Shared: shared}
+				fl = &m0Flow{
+					uid:           computeFlowUID(baseFile, opts.sessionID, nextStreamID, meta),
+					meta:          meta,
+					clientKeySide: sideA,
+					shared:        shared,
+					bag:           make(protocol.PropertyBag, 8),
+					lastSeen:      ts,
+				}
+				for _, a := range m0Analyzers {
+					if ta, ok := a.(pkganalyzer.TCPAnalyzer); ok {
+						if st := ta.NewTCPStream(ctx); st != nil {
+							fl.tcpInsts = append(fl.tcpInsts, m0TCPInst{name: a.Name(), stream: st})
+						}
+					}
+				}
+				flows[key] = fl
+				flowOrder = append(flowOrder, fl)
+			}
+			fl.lastSeen = ts
+			fl.shared.Timing.LastPacketTime = ts
+			dir := pkganalyzer.DirClientToServer
+			if sideA != fl.clientKeySide {
+				dir = pkganalyzer.DirServerToClient
+			}
+			if tr.SYN && !tr.ACK && fl.shared.Timing.SYNTime.IsZero() {
+				fl.shared.Timing.SYNTime = ts
+			} else if tr.SYN && tr.ACK && fl.shared.Timing.SYNACKTime.IsZero() {
+				fl.shared.Timing.SYNACKTime = ts
+				if !fl.shared.Timing.SYNTime.IsZero() && ts.After(fl.shared.Timing.SYNTime) {
+					fl.shared.Timing.TCPRTT = ts.Sub(fl.shared.Timing.SYNTime)
+				}
+			}
+			if len(tr.Payload) > 0 {
+				fl.payloadPkts++
+				for i := range fl.tcpInsts {
+					if fl.tcpInsts[i].done {
+						continue
+					}
+					upd, done := fl.tcpInsts[i].stream.Feed(dir, false, false, 0, tr.Payload)
+					if done {
+						fl.tcpInsts[i].done = true
+					}
+					mergeUpdate(fl, fl.tcpInsts[i].name, upd)
+				}
+			}
+			if tr.FIN || tr.RST {
+				for i := range fl.tcpInsts {
+					if fl.tcpInsts[i].done {
+						continue
+					}
+					upd := fl.tcpInsts[i].stream.Close(false)
+					fl.tcpInsts[i].done = true
+					mergeUpdate(fl, fl.tcpInsts[i].name, upd)
+				}
+			}
+
+		case *layers.UDP:
+			key, sideA := canonicalFlowKey(17, srcIP, dstIP, uint16(tr.SrcPort), uint16(tr.DstPort))
+			fl, ok := flows[key]
+			if !ok {
+				if opts.maxFlows > 0 && len(flows) >= opts.maxFlows {
+					continue
+				}
+				nextStreamID++
+				meta := protocol.FlowMeta{
+					StreamID:  nextStreamID,
+					Proto:     protocol.ProtoUDP,
+					SrcIP:     srcIP,
+					DstIP:     normalizeLabDstIP(dstIP),
+					SrcPort:   uint16(tr.SrcPort),
+					DstPort:   uint16(tr.DstPort),
+					FirstSeen: ts,
+				}
+				shared := &pkganalyzer.SharedFlowState{}
+				ctx := pkganalyzer.Context{Flow: meta, Intel: hub, Shared: shared}
+				fl = &m0Flow{
+					uid:           computeFlowUID(baseFile, opts.sessionID, nextStreamID, meta),
+					meta:          meta,
+					clientKeySide: sideA,
+					shared:        shared,
+					bag:           make(protocol.PropertyBag, 8),
+					lastSeen:      ts,
+				}
+				for _, a := range m0Analyzers {
+					if ua, ok := a.(pkganalyzer.UDPAnalyzer); ok {
+						if st := ua.NewUDPStream(ctx); st != nil {
+							fl.udpInsts = append(fl.udpInsts, m0UDPInst{name: a.Name(), stream: st})
+						}
+					}
+				}
+				flows[key] = fl
+				flowOrder = append(flowOrder, fl)
+			}
+			fl.lastSeen = ts
+			fl.shared.Timing.LastPacketTime = ts
+			dir := pkganalyzer.DirClientToServer
+			if sideA != fl.clientKeySide {
+				dir = pkganalyzer.DirServerToClient
+			}
+			if len(tr.Payload) > 0 {
+				fl.payloadPkts++
+				for i := range fl.udpInsts {
+					if fl.udpInsts[i].done {
+						continue
+					}
+					upd, done := fl.udpInsts[i].stream.Feed(dir, tr.Payload)
+					if done {
+						fl.udpInsts[i].done = true
+					}
+					mergeUpdate(fl, fl.udpInsts[i].name, upd)
+				}
+			}
+		}
+	}
+
+	// Close remaining streams and emit one deterministic M0ConnectionVerdict per flow.
+	enc := json.NewEncoder(opts.writer)
+	emitted := 0
+	vpnProtos := map[string]bool{
+		"wireguard": true, "openvpn": true, "ipsec": true,
+		"softether": true, "sstp": true, "anyconnect": true,
+		"tailscale": true, "zerotier": true,
+	}
+	sort.SliceStable(flowOrder, func(i, j int) bool {
+		return flowOrder[i].meta.StreamID < flowOrder[j].meta.StreamID
+	})
+	for _, fl := range flowOrder {
+		if fl.meta.DstPort == 53 || fl.meta.SrcPort == 53 || fl.payloadPkts < 2 {
+			continue
+		}
+		fl.shared.Timing.LastPacketTime = fl.lastSeen
+		for i := range fl.tcpInsts {
+			if !fl.tcpInsts[i].done {
+				upd := fl.tcpInsts[i].stream.Close(false)
+				fl.tcpInsts[i].done = true
+				mergeUpdate(fl, fl.tcpInsts[i].name, upd)
+			}
+		}
+		for i := range fl.udpInsts {
+			if !fl.udpInsts[i].done {
+				upd := fl.udpInsts[i].stream.Close(false)
+				fl.udpInsts[i].done = true
+				mergeUpdate(fl, fl.udpInsts[i].name, upd)
+			}
+		}
+		sg := opts.siteGroup
+		if sg == "" {
+			sg = deriveSiteGroup(fl.shared, fl.meta.DstIP)
+		}
+		protoStr := "tcp"
+		if fl.meta.Proto == protocol.ProtoUDP {
+			protoStr = "udp"
+		}
+		isVPN := fl.verdict.Detected && vpnProtos[fl.verdict.Protocol]
+		isProxy := fl.verdict.Detected && fl.verdict.Category == protocol.CategoryCircumvention && !isVPN
+		v := M0ConnectionVerdict{
+			FlowUID:     fl.uid,
+			SourceFile:  baseFile,
+			SessionID:   opts.sessionID,
+			SiteGroup:   sg,
+			LabelFamily: opts.labelFamily.String(),
+			Stratum:     opts.stratum,
+			Proto:       protoStr,
+			Detected:    fl.verdict.Detected,
+			Category:    string(fl.verdict.Category),
+			Protocol:    fl.verdict.Protocol,
+			IsProxy:     isProxy,
+			IsVPN:       isVPN,
+			Reason:      fl.verdict.Reason,
+		}
+		if err := enc.Encode(v); err == nil {
+			emitted++
+		}
+	}
+	return emitted, nil
 }

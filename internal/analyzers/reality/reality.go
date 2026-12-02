@@ -263,9 +263,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			return s.buildProps(), true
 		}
 
-		// Always evaluate ServerHello TLS 1.3 echo + any already-buffered server cert flight.
-		// If clearly confirmed (>= 70), return immediately; otherwise wait 1 more turn to capture full cert flight!
-		s.applyServerTLS13Scoring()
+		// Evaluate ServerHello TLS 1.3 echo immediately, plus cert-flight check when the trailing
+		// server AppData record is complete (not truncated across TCP segments). If truncated or
+		// empty (0 bytes), wait for Stage 3 so split-segment legitimate CA chains never FP!
+		if s.serverCertBytes > 0 && !hasTruncatedTrailingRecord(data) {
+			s.applyServerTLS13Scoring()
+		} else {
+			s.applyServerEchoScoring()
+		}
 		if s.score >= scoreDetectedThresh {
 			return s.buildProps(), true
 		}
@@ -305,12 +310,31 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	return s.buildProps(), true
 }
 
+func (s *stream) applyServerEchoScoring() {
+	isDomestic := s.ctx.Intel != nil && s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP)
+	if !s.echoScored && s.serverSessionEcho && s.tls13AuthSID && s.consistency == pkgintel.SNIBareIP && s.nonStdPort {
+		s.echoScored = true
+		if isDomestic {
+			if s.score >= scoreDetectedThresh {
+				s.score = 55
+			}
+			s.reason = "domestic_bare_ip_nonstd_tls13_suspect"
+		} else {
+			s.score += 15
+			if s.score > 100 {
+				s.score = 100
+			}
+			s.reason = "bare_ip_nonstd_tls13_server_echo"
+		}
+	}
+}
+
 func (s *stream) applyServerTLS13Scoring() {
 	isDomestic := s.ctx.Intel != nil && s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP)
 
 	// 1. REALITY forged Ed25519 certificate flight detector (full handshake without PSK resumption):
 	//    Real big-tech CA chains are 1,800..6,000B; REALITY forged cert flights are 180..820B!
-	//    Catches VLESS+REALITY+XUDP on port 443 AND on same-cloud Azure/AWS VPS!
+	//    Evaluated ONLY once Client sends post-handshake data (full server cert flight received).
 	if !s.certScored && !s.hasPSK && s.serverCertBytes >= 180 && s.serverCertBytes <= 820 {
 		s.certScored = true
 		if isKnownBigTechCertDomain(s.ch.SNI) {
@@ -331,21 +355,26 @@ func (s *stream) applyServerTLS13Scoring() {
 	}
 
 	// 2. Classic non-standard-port bare-IP TLS 1.3 + SessionID echo corroboration.
-	if !s.echoScored && s.serverSessionEcho && s.tls13AuthSID && s.consistency == pkgintel.SNIBareIP && s.nonStdPort {
-		s.echoScored = true
-		if isDomestic {
-			if s.score >= scoreDetectedThresh {
-				s.score = 55
-			}
-			s.reason = "domestic_bare_ip_nonstd_tls13_suspect"
-		} else {
-			s.score += 15
-			if s.score > 100 {
-				s.score = 100
-			}
-			s.reason = "bare_ip_nonstd_tls13_server_echo"
+	s.applyServerEchoScoring()
+}
+
+func hasTruncatedTrailingRecord(data []byte) bool {
+	pos := 0
+	for pos+5 <= len(data) {
+		ct := data[pos]
+		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
+			return false
 		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || recLen > 18432 {
+			return false
+		}
+		if pos+5+recLen > len(data) {
+			return true
+		}
+		pos += 5 + recLen
 	}
+	return pos < len(data) && pos > 0
 }
 
 func countTrailingAppDataBytes(data []byte) int {
@@ -383,15 +412,21 @@ func (s *stream) scoreClientHello() {
 	}
 	s.consistencyDetail = consistencyDetail
 
-	// ECH (Encrypted Client Hello) outer SNIs (e.g. cloudflare-ech.com / public_name) legitimately
-	// differ from the user's queried inner domain -> prevent false SNI-mismatch triggers!
+	// True ECH (Encrypted Client Hello) outer SNIs (e.g. cloudflare-ech.com / public_name) legitimately
+	// differ from the user's queried inner domain, BUT modern browsers & Xray uTLS also send GREASE ECH
+	// (0xfe0d) on ordinary TLS handshakes! Only exempt genuine ECH outer public_names or CDN-backed ECH,
+	// never a confirmed SNI mismatch targeting an unrelated private VPS IP!
 	if ch.HasECH && consistency != pkgintel.SNIConsistent {
-		s.score = 0
-		s.reason = "ech_outer_sni_exempt"
-		s.consistency = pkgintel.SNIConsistent
-		s.nonStdPort = !isStandardTLSPort(s.ctx.Flow.DstPort)
-		s.tls13AuthSID = false
-		return
+		isKnownECHOuter := strings.Contains(strings.ToLower(ch.SNI), "ech") ||
+			(s.ctx.Intel != nil && s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP))
+		if isKnownECHOuter {
+			s.score = 0
+			s.reason = "ech_outer_sni_exempt"
+			s.consistency = pkgintel.SNIConsistent
+			s.nonStdPort = !isStandardTLSPort(s.ctx.Flow.DstPort)
+			s.tls13AuthSID = false
+			return
+		}
 	}
 
 	switch consistency {

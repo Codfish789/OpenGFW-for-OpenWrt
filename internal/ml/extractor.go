@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
@@ -69,9 +70,10 @@ type FlowFeatureExtractor struct {
 	udpFirstSeen bool
 
 	// Raw anonymized first 6 payload packets (256B each; freed right after W1!).
-	rawCount uint16
-	rawFreed bool
-	rawBytes [pkgml.MaxRawPackets][pkgml.RawPacketBytes]byte
+	sawPayloadBytes bool
+	rawCount        uint16
+	rawFreed        bool
+	rawBytes        [pkgml.MaxRawPackets][pkgml.RawPacketBytes]byte
 
 	// 64-step rolling sequence tensor + summary accumulators.
 	seqLen       int
@@ -104,9 +106,10 @@ type FlowFeatureExtractor struct {
 	firstChiSq      float64
 	firstIsTLS      bool
 
-	// Window emission & early-release + 5% shadow holdout state.
+	// Window emission & early-release + 5% shadow holdout state (protected by stateMu for async streaming callback).
 	emittedW1     bool
 	emittedW2     bool
+	stateMu       sync.Mutex
 	lowScoreRuns  int
 	earlyReleased bool
 	holdoutProbe  bool
@@ -137,12 +140,13 @@ func NewFlowFeatureExtractor(meta protocol.FlowMeta, hub pkgintel.Hub, shared *p
 	if hub != nil && meta.SrcIP != nil && meta.DstIP != nil {
 		e.openedRecorded = true
 		hub.RecordEndpointFlowStat(pkgintel.EndpointFlowUpdate{
-			SrcIP:     meta.SrcIP,
-			DstIP:     meta.DstIP,
-			SrcPort:   meta.SrcPort,
-			DstPort:   meta.DstPort,
-			IsOpening: true,
-			Now:       now,
+			SrcIP:         meta.SrcIP,
+			DstIP:         meta.DstIP,
+			SrcPort:       meta.SrcPort,
+			DstPort:       meta.DstPort,
+			CrossRTTDelta: math.NaN(),
+			IsOpening:     true,
+			Now:           now,
 		})
 	}
 	return e
@@ -199,6 +203,8 @@ func ShouldHoldout(streamID uint64, rate float64) bool {
 // If earlyReleaseEnabled is true and 2 consecutive windows score below 0.03, the flow either
 // enters early-release (activating a 32B dormant watch stub) or is retained as a Shadow holdout probe.
 func (e *FlowFeatureExtractor) RecordLowScore(probProxy float32, earlyReleaseEnabled bool, holdoutRate float64, now time.Time) (releasedNow bool, holdout bool) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
 	if probProxy < 0.03 {
 		e.lowScoreRuns++
 	} else {
@@ -229,10 +235,44 @@ func (e *FlowFeatureExtractor) RecordLowScore(probProxy float32, earlyReleaseEna
 }
 
 // IsHoldoutProbe reports whether this flow is retained as a Shadow early-release holdout sample.
-func (e *FlowFeatureExtractor) IsHoldoutProbe() bool { return e.holdoutProbe }
+func (e *FlowFeatureExtractor) IsHoldoutProbe() bool {
+	e.stateMu.Lock()
+	v := e.holdoutProbe
+	e.stateMu.Unlock()
+	return v
+}
 
 // IsEarlyReleased reports whether this flow has released full ML state into dormant watch mode.
-func (e *FlowFeatureExtractor) IsEarlyReleased() bool { return e.earlyReleased }
+func (e *FlowFeatureExtractor) IsEarlyReleased() bool {
+	e.stateMu.Lock()
+	v := e.earlyReleased
+	e.stateMu.Unlock()
+	return v
+}
+
+// IsExhausted reports whether this flow has reached its ML observation limit (256 pkts / 60s)
+// or been early-released without an active holdout probe, allowing kernel fast-path offload.
+func (e *FlowFeatureExtractor) IsExhausted() bool {
+	e.stateMu.Lock()
+	er := e.earlyReleased
+	hp := e.holdoutProbe
+	e.stateMu.Unlock()
+	if e.closed {
+		return true
+	}
+	if er && !hp {
+		return true
+	}
+	if e.emittedW2 {
+		if e.payloadPkts >= WindowMaxPkts {
+			return true
+		}
+		if !e.firstPktTime.IsZero() && e.lastPktTime.After(e.firstPktTime) && e.lastPktTime.Sub(e.firstPktTime) > WindowMaxDuration {
+			return true
+		}
+	}
+	return false
+}
 
 func (e *FlowFeatureExtractor) freeRawBuffer() {
 	if !e.rawFreed {
@@ -293,6 +333,7 @@ func (e *FlowFeatureExtractor) ObservePayload(dir pkganalyzer.Direction, payload
 		return 0, false
 	}
 
+	e.sawPayloadBytes = true
 	e.payloadPkts++
 	if e.shared != nil {
 		e.shared.Timing.PayloadPkts = e.payloadPkts
@@ -316,8 +357,18 @@ func (e *FlowFeatureExtractor) ObservePayload(dir pkganalyzer.Direction, payload
 		if !e.isTCP && !e.udpFirstSeen {
 			e.udpFirstSeen = true
 		}
-		if e.shared != nil && e.isTCP && e.shared.Timing.FirstAppClientTime.IsZero() && e.shared.TLS.ServerHelloParsed {
-			e.shared.Timing.FirstAppClientTime = captureTime
+		if e.shared != nil && e.isTCP && e.shared.Timing.FirstAppClientTime.IsZero() {
+			isTLSLike := e.firstIsTLS || e.shared.TLS.ClientHelloParsed || (len(payload) >= 3 && payload[0] == 0x16 && payload[1] == 0x03)
+			if isTLSLike {
+				// Skip tiny TLS 1.3 Client Finished/CCS control records (< 96B) so AppTurn1RTT
+				// measures the genuine post-handshake application request -> response turn.
+				if e.shared.TLS.ServerHelloParsed && len(payload) >= 96 {
+					e.shared.Timing.FirstAppClientTime = captureTime
+				}
+			} else {
+				// Non-TLS TCP (e.g. Shadowsocks-2022, VMess, Mieru): first C->S payload initiates Turn-1!
+				e.shared.Timing.FirstAppClientTime = captureTime
+			}
 		}
 	} else {
 		e.sawS2C = true
@@ -333,9 +384,12 @@ func (e *FlowFeatureExtractor) ObservePayload(dir pkganalyzer.Direction, payload
 			e.udpFirstRTT = float64(captureTime.Sub(e.firstPktTime).Microseconds()) / 1000.0
 		}
 		if e.shared != nil && e.isTCP && !e.shared.Timing.FirstAppClientTime.IsZero() && e.shared.Timing.FirstAppServerTime.IsZero() {
-			e.shared.Timing.FirstAppServerTime = captureTime
-			if captureTime.After(e.shared.Timing.FirstAppClientTime) {
-				e.shared.Timing.AppTurn1RTT = captureTime.Sub(e.shared.Timing.FirstAppClientTime)
+			dt := captureTime.Sub(e.shared.Timing.FirstAppClientTime)
+			// Skip immediate sub-2ms TLS 1.3 NewSessionTicket (< 600B) emitted concurrently by server.
+			isLikelyTicket := (e.firstIsTLS || e.shared.TLS.ServerHelloParsed) && len(payload) < 600 && dt < 2*time.Millisecond
+			if dt > 0 && !isLikelyTicket {
+				e.shared.Timing.FirstAppServerTime = captureTime
+				e.shared.Timing.AppTurn1RTT = dt
 			}
 		}
 	}
@@ -462,6 +516,137 @@ func (e *FlowFeatureExtractor) ObservePayload(dir pkganalyzer.Direction, payload
 	}
 
 	// Evaluate strict window milestones: W1=6, W2=20, W3..Wn every 32 pkts or 5s.
+	if !e.emittedW1 && e.payloadPkts >= WindowEarlyPkts {
+		e.emittedW1 = true
+		e.lastWindowTS = captureTime
+		e.lastWindowPkt = e.payloadPkts
+		return pkgml.WindowEarly, true
+	}
+	if !e.emittedW2 && e.payloadPkts >= WindowMidPkts {
+		e.emittedW2 = true
+		e.lastWindowTS = captureTime
+		e.lastWindowPkt = e.payloadPkts
+		return pkgml.WindowMid, true
+	}
+	if e.emittedW2 && e.payloadPkts <= WindowMaxPkts {
+		if e.payloadPkts-e.lastWindowPkt >= WindowStreamStep || captureTime.Sub(e.lastWindowTS) >= WindowStreamTick {
+			e.lastWindowTS = captureTime
+			e.lastWindowPkt = e.payloadPkts
+			return pkgml.WindowStream, true
+		}
+	}
+	return 0, false
+}
+
+// ObservePacketMeta ingests ONE packet's authentic length, direction, and timestamp from
+// payload-less metadata sources (e.g. CESNET PPI CSV or Zenodo packet-length traces).
+// Unlike ObservePayload, it NEVER fabricates raw bytes, Shannon entropy, popcount, or TLS/QUIC
+// headers, leaving unavailable payload-derived fields explicitly NaN (marked in missing_mask).
+func (e *FlowFeatureExtractor) ObservePacketMeta(dir pkganalyzer.Direction, payloadLen int, captureTime time.Time) (pkgml.WindowID, bool) {
+	if e.closed || payloadLen <= 0 {
+		return 0, false
+	}
+	if captureTime.IsZero() {
+		captureTime = time.Now()
+	}
+	if e.firstPktTime.IsZero() {
+		e.firstPktTime = captureTime
+		e.lastWindowTS = captureTime
+	}
+	iatMS := 0.0
+	if !e.lastPktTime.IsZero() && captureTime.After(e.lastPktTime) {
+		iatMS = float64(captureTime.Sub(e.lastPktTime).Microseconds()) / 1000.0
+	}
+	relMS := 0.0
+	if captureTime.After(e.firstPktTime) {
+		relMS = float64(captureTime.Sub(e.firstPktTime).Microseconds()) / 1000.0
+	}
+	if relMS > float64(WindowMaxDuration.Milliseconds()) && e.emittedW2 {
+		return 0, false
+	}
+
+	e.payloadPkts++
+	if e.shared != nil {
+		e.shared.Timing.PayloadPkts = e.payloadPkts
+		e.shared.Timing.BytesForwarded += uint64(payloadLen)
+	}
+
+	if dir == pkganalyzer.DirClientToServer {
+		e.sawC2S = true
+		e.clientBytes += uint64(payloadLen)
+		if !e.lastC2STime.IsZero() && captureTime.After(e.lastC2STime) && len(e.c2sIATs) < 64 {
+			e.c2sIATs = append(e.c2sIATs, float64(captureTime.Sub(e.lastC2STime).Microseconds())/1000.0)
+		}
+		e.lastC2STime = captureTime
+		if len(e.c2sLens) < 64 {
+			e.c2sLens = append(e.c2sLens, float64(payloadLen))
+		}
+		if e.firstC2SApp == 0 && e.payloadPkts >= 3 {
+			e.firstC2SApp = payloadLen
+		}
+		if !e.isTCP && !e.udpFirstSeen {
+			e.udpFirstSeen = true
+		}
+	} else {
+		e.sawS2C = true
+		e.serverBytes += uint64(payloadLen)
+		if !e.lastS2CTime.IsZero() && captureTime.After(e.lastS2CTime) && len(e.s2cIATs) < 64 {
+			e.s2cIATs = append(e.s2cIATs, float64(captureTime.Sub(e.lastS2CTime).Microseconds())/1000.0)
+		}
+		e.lastS2CTime = captureTime
+		if len(e.s2cLens) < 64 {
+			e.s2cLens = append(e.s2cLens, float64(payloadLen))
+		}
+		if !e.isTCP && e.udpFirstSeen && e.udpFirstRTT == 0 && captureTime.After(e.firstPktTime) {
+			e.udpFirstRTT = float64(captureTime.Sub(e.firstPktTime).Microseconds()) / 1000.0
+		}
+	}
+
+	if !e.hasLastDir {
+		e.hasLastDir = true
+		e.lastDir = dir
+		e.sameFlight = 1
+		e.maxFlight = 1
+	} else if dir == e.lastDir {
+		e.sameFlight++
+		if e.sameFlight > e.maxFlight {
+			e.maxFlight = e.sameFlight
+		}
+	} else {
+		e.lastDir = dir
+		e.turnCount++
+		if e.turnIdx < 3 {
+			e.turnIdx++
+		}
+		e.sameFlight = 1
+	}
+	if e.turnIdx < 4 {
+		e.turnBytes[e.turnIdx] += float32(payloadLen)
+	}
+	e.lastPktTime = captureTime
+
+	if !e.isTCP && payloadLen%16 == 0 {
+		e.udpMod16++
+	}
+
+	step := [pkgml.SeqStepDims]float32{
+		signedLogLen(dir, payloadLen),
+		float32(math.Log2(1.0 + iatMS*1000.0)),
+		float32(math.Log2(1.0 + relMS*1000.0)),
+		0, // Record type unavailable without payload bytes
+		float32(e.sameFlight),
+		0, // Per-packet entropy unavailable without payload bytes
+		e.normRTTDelta(iatMS),
+		float32(payloadLen % 16),
+	}
+	if e.seqLen < pkgml.MaxSeqSteps {
+		e.seqFeats[e.seqLen] = step
+		e.seqLen++
+	} else {
+		copy(e.seqFeats[:pkgml.MaxSeqSteps-1], e.seqFeats[1:])
+		e.seqFeats[pkgml.MaxSeqSteps-1] = step
+	}
+
 	if !e.emittedW1 && e.payloadPkts >= WindowEarlyPkts {
 		e.emittedW1 = true
 		e.lastWindowTS = captureTime
@@ -646,19 +831,21 @@ func (e *FlowFeatureExtractor) fillTCPTabular(f *[pkgml.MaxTabularDims]float32, 
 			}
 		}
 	}
-	f[18] = float32(postHS)
 	f[19] = float32(mean(e.c2sLens))
 	f[20] = float32(stdDev(e.c2sLens))
 	f[21] = float32(mean(e.s2cLens))
 	f[22] = float32(stdDev(e.s2cLens))
-	if postHS > 0 {
-		sr := float32(smallRec) / float32(postHS)
-		mr := float32(mtuRec) / float32(postHS)
-		f[23] = sr
-		f[24] = mr
-		f[25] = 4.0 * sr * mr // Bimodal XUDP score peaks when both small & MTU records coexist
-	} else {
-		f[23], f[24], f[25] = 0, 0, 0
+	if e.sawPayloadBytes {
+		f[18] = float32(postHS)
+		if postHS > 0 {
+			sr := float32(smallRec) / float32(postHS)
+			mr := float32(mtuRec) / float32(postHS)
+			f[23] = sr
+			f[24] = mr
+			f[25] = 4.0 * sr * mr // Bimodal XUDP score peaks when both small & MTU records coexist
+		} else {
+			f[23], f[24], f[25] = 0, 0, 0
+		}
 	}
 	f[26] = float32(e.maxFlight)
 	if e.serverBytes > 0 {
@@ -699,30 +886,26 @@ func (e *FlowFeatureExtractor) fillTCPTabular(f *[pkgml.MaxTabularDims]float32, 
 	}
 
 	// Group E: First-Hop Gateway Context + 12 Cheap 5-Min Endpoint Aggregates [48..63]
-	f[48] = float32(e.sniConsistencyCode(sni))
+	// Leave context & endpoint stats explicitly NaN when IntelHub is absent (e.g. payload-less CSVs).
+	f[51] = float32(dstPortBucket(e.meta.DstPort))
 	if e.intel != nil {
+		f[48] = float32(e.sniConsistencyCode(sni))
 		f[49] = bool32(e.intel.IsKnownCDN(e.meta.DstIP))
 		f[50] = bool32(e.intel.IsDomesticCN(e.meta.DstIP))
-	} else {
-		f[49], f[50] = 0, 0
+		ep := e.intel.GetEndpointStats(e.meta.SrcIP, e.meta.DstIP, now)
+		f[52] = float32(ep.ConnCount5m)
+		f[53] = float32(ep.ConcurrentCount)
+		f[54] = float32(ep.DistinctDstPorts5m)
+		f[55] = float32(ep.DistinctSrcPorts5m)
+		f[56] = float32(ep.Subnet24DstIPs5m)
+		f[57] = float32(ep.SNIDiversity5m)
+		f[58] = float32(ep.DuplexAsymPairs5m)
+		f[59] = float32(ep.RTTDeltaMean5m)
+		f[60] = float32(ep.RTTDeltaStd5m)
+		f[61] = float32(ep.RuleSuspectHits5m)
+		f[62] = float32(ep.ByteRatio5m)
+		f[63] = float32(ep.ShortLongMix5m)
 	}
-	f[51] = float32(dstPortBucket(e.meta.DstPort))
-	ep := pkgintel.EndpointStatsSnapshot{RTTDeltaMean5m: math.NaN(), RTTDeltaStd5m: math.NaN()}
-	if e.intel != nil {
-		ep = e.intel.GetEndpointStats(e.meta.SrcIP, e.meta.DstIP, now)
-	}
-	f[52] = float32(ep.ConnCount5m)
-	f[53] = float32(ep.ConcurrentCount)
-	f[54] = float32(ep.DistinctDstPorts5m)
-	f[55] = float32(ep.DistinctSrcPorts5m)
-	f[56] = float32(ep.Subnet24DstIPs5m)
-	f[57] = float32(ep.SNIDiversity5m)
-	f[58] = float32(ep.DuplexAsymPairs5m)
-	f[59] = float32(ep.RTTDeltaMean5m)
-	f[60] = float32(ep.RTTDeltaStd5m)
-	f[61] = float32(ep.RuleSuspectHits5m)
-	f[62] = float32(ep.ByteRatio5m)
-	f[63] = float32(ep.ShortLongMix5m)
 }
 
 func (e *FlowFeatureExtractor) fillUDPTabular(f *[pkgml.MaxTabularDims]float32, now time.Time) {
@@ -798,57 +981,64 @@ func (e *FlowFeatureExtractor) fillUDPTabular(f *[pkgml.MaxTabularDims]float32, 
 		f[29] = float32(e.chiSum / float64(e.entCount))
 	}
 	if e.payloadPkts > 0 {
-		f[25] = float32(e.udpFixed0x40) / float32(e.payloadPkts)
-		f[26] = float32(len(e.udpFirstByte)) / float32(e.payloadPkts)
 		f[28] = float32(e.udpMod16) / float32(e.payloadPkts)
+		if e.sawPayloadBytes {
+			f[25] = float32(e.udpFixed0x40) / float32(e.payloadPkts)
+			f[26] = float32(len(e.udpFirstByte)) / float32(e.payloadPkts)
+		}
 	}
-	if e.payloadPkts > 1 {
+	if e.sawPayloadBytes && e.payloadPkts > 1 {
 		f[27] = float32(e.udpHdrMatch) / float32(4*(e.payloadPkts-1))
 	}
 
 	// Group D: Stage-1 Shared QUIC Structure [30..35]
+	// Leave explicitly NaN when payload bytes were unavailable.
 	sni := ""
-	if e.shared != nil && e.shared.QUIC.InitialDecrypted {
-		sq := &e.shared.QUIC
-		sni = sq.SNI
-		f[30] = 1
-		f[31] = bool32(sq.ClientHelloParsed)
-		f[32] = bool32(sq.HasDatagram)
-		f[33] = float32(sq.MaxDatagramSize)
-		f[34] = bool32(sq.DisableMigration)
-		nonH3 := false
-		for _, a := range sq.ALPN {
-			if a != "h3" && a != "h3-29" && a != "h3-32" {
-				nonH3 = true
-				break
+	if e.sawPayloadBytes {
+		if e.shared != nil && e.shared.QUIC.InitialDecrypted {
+			sq := &e.shared.QUIC
+			sni = sq.SNI
+			f[30] = 1
+			f[31] = bool32(sq.ClientHelloParsed)
+			f[32] = bool32(sq.HasDatagram)
+			f[33] = float32(sq.MaxDatagramSize)
+			f[34] = bool32(sq.DisableMigration)
+			nonH3 := false
+			for _, a := range sq.ALPN {
+				if a != "h3" && a != "h3-29" && a != "h3-32" {
+					nonH3 = true
+					break
+				}
 			}
+			f[35] = bool32(nonH3)
+		} else {
+			f[30], f[31], f[32], f[33], f[34], f[35] = 0, 0, 0, 0, 0, 0
 		}
-		f[35] = bool32(nonH3)
-	} else {
-		f[30], f[31], f[32], f[33], f[34], f[35] = 0, 0, 0, 0, 0, 0
 	}
 
 	// Group E: First-Hop Gateway Context + Cheap 5-Min Endpoint Aggregates [36..47]
-	f[36] = float32(e.sniConsistencyCode(sni))
+	f[39] = float32(dstPortBucket(e.meta.DstPort))
 	if e.intel != nil {
+		f[36] = float32(e.sniConsistencyCode(sni))
 		f[37] = bool32(e.intel.IsKnownCDN(e.meta.DstIP))
 		f[38] = bool32(e.intel.IsDomesticCN(e.meta.DstIP))
-	} else {
-		f[37], f[38] = 0, 0
+		ep := e.intel.GetEndpointStats(e.meta.SrcIP, e.meta.DstIP, now)
+		f[40] = float32(ep.ConnCount5m)
+		f[41] = float32(ep.ConcurrentCount)
+		f[42] = float32(ep.DistinctDstPorts5m)
+		f[43] = float32(ep.DistinctSrcPorts5m)
+		f[44] = float32(ep.Subnet24DstIPs5m)
+		f[45] = float32(ep.RuleSuspectHits5m)
+		f[46] = float32(ep.ByteRatio5m)
+		// Normalized P2P fan-out score in [0, 1]: 0 for <=2 distinct /24 peers, saturating at >=8 peers.
+		fanout := float64(ep.Subnet24DstIPs5m-2) / 6.0
+		if fanout < 0 {
+			fanout = 0
+		} else if fanout > 1 {
+			fanout = 1
+		}
+		f[47] = float32(fanout)
 	}
-	f[39] = float32(dstPortBucket(e.meta.DstPort))
-	ep := pkgintel.EndpointStatsSnapshot{}
-	if e.intel != nil {
-		ep = e.intel.GetEndpointStats(e.meta.SrcIP, e.meta.DstIP, now)
-	}
-	f[40] = float32(ep.ConnCount5m)
-	f[41] = float32(ep.ConcurrentCount)
-	f[42] = float32(ep.DistinctDstPorts5m)
-	f[43] = float32(ep.DistinctSrcPorts5m)
-	f[44] = float32(ep.Subnet24DstIPs5m)
-	f[45] = float32(ep.RuleSuspectHits5m)
-	f[46] = float32(ep.ByteRatio5m)
-	f[47] = float32(ep.Subnet24DstIPs5m) // P2P fan-out proxy when > 5
 }
 
 func (e *FlowFeatureExtractor) sniConsistencyCode(sni string) int {

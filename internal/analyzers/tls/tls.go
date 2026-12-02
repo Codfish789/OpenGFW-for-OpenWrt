@@ -671,6 +671,9 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		return nil, false
 	}
 	now := time.Now()
+	if s.ctx.Shared != nil && !s.ctx.Shared.Timing.LastPacketTime.IsZero() {
+		now = s.ctx.Shared.Timing.LastPacketTime
+	}
 
 	// Always advance directional TLS record framing trackers from byte 0 so Stage-2
 	// detectors never lose record alignment after fragmented ClientHello / ServerHello!
@@ -809,6 +812,11 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 				continue
 			}
 			if dir == pkganalyzer.DirClientToServer {
+				// Ignore TLS 1.3 0-RTT Early Data arriving before ServerHello so it cannot
+				// prematurely end ServerCertFlightBytes accumulation!
+				if !s.sDone {
+					continue
+				}
 				s.clientPostHS = true
 			}
 			s.postHSCount++

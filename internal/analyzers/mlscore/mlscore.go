@@ -57,6 +57,13 @@ type tcpStream struct {
 	disabled  bool
 }
 
+func captureNow(shared *pkganalyzer.SharedFlowState) time.Time {
+	if shared != nil && !shared.Timing.LastPacketTime.IsZero() {
+		return shared.Timing.LastPacketTime
+	}
+	return time.Now()
+}
+
 func (s *tcpStream) ensureInit(now time.Time) bool {
 	if s.disabled {
 		return false
@@ -79,9 +86,19 @@ func (s *tcpStream) ensureInit(now time.Time) bool {
 			s.disabled = true
 			return false
 		}
+		if matched, _ := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			s.disabled = true
+			return false
+		}
 	}
 	if s.extractor == nil {
 		s.extractor = ml.NewFlowFeatureExtractor(s.ctx.Flow, s.ctx.Intel, s.ctx.Shared, now)
+		if s.ctx.Flow.StreamID > 0 {
+			s.bridge.RegisterStreamCallback(uint64(s.ctx.Flow.StreamID), func(pred pkgml.Prediction) {
+				cfg := s.bridge.Config()
+				applyPostScore(s.extractor, s.bridge, pred, cfg.EarlyReleaseEnabled, cfg.EarlyReleaseHoldoutRate, captureNow(s.ctx.Shared))
+			})
+		}
 	}
 	return true
 }
@@ -90,22 +107,26 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	if skip != 0 || len(data) == 0 {
 		return nil, skip != 0
 	}
-	now := time.Now()
+	now := captureNow(s.ctx.Shared)
 	if !s.ensureInit(now) {
 		return nil, true
 	}
 	win, ready := s.extractor.ObservePayload(dir, data, now)
 	if !ready {
-		return nil, false
+		return nil, s.extractor.IsExhausted()
 	}
-	return s.dispatchWindow(win, now), false
+	upd := s.dispatchWindow(win, now)
+	return upd, s.extractor.IsExhausted()
 }
 
 func (s *tcpStream) Close(_ bool) *protocol.PropUpdate {
+	if s.bridge != nil && s.ctx.Flow.StreamID > 0 {
+		s.bridge.UnregisterStreamCallback(uint64(s.ctx.Flow.StreamID))
+	}
 	if s.extractor == nil || s.bridge == nil {
 		return nil
 	}
-	now := time.Now()
+	now := captureNow(s.ctx.Shared)
 	req, hasFinal := s.extractor.Close(now)
 	if !hasFinal || req == nil {
 		return nil
@@ -185,6 +206,10 @@ func (s *udpStream) ensureInit(now time.Time) bool {
 			s.disabled = true
 			return false
 		}
+		if matched, _ := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
+			s.disabled = true
+			return false
+		}
 	}
 	switch s.ctx.Flow.DstPort {
 	case 53, 67, 68, 123, 161, 5353:
@@ -193,6 +218,12 @@ func (s *udpStream) ensureInit(now time.Time) bool {
 	}
 	if s.extractor == nil {
 		s.extractor = ml.NewFlowFeatureExtractor(s.ctx.Flow, s.ctx.Intel, s.ctx.Shared, now)
+		if s.ctx.Flow.StreamID > 0 {
+			s.bridge.RegisterStreamCallback(uint64(s.ctx.Flow.StreamID), func(pred pkgml.Prediction) {
+				cfg := s.bridge.Config()
+				applyPostScore(s.extractor, s.bridge, pred, cfg.EarlyReleaseEnabled, cfg.EarlyReleaseHoldoutRate, captureNow(s.ctx.Shared))
+			})
+		}
 	}
 	return true
 }
@@ -201,7 +232,7 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	if len(payload) == 0 {
 		return nil, false
 	}
-	now := time.Now()
+	now := captureNow(s.ctx.Shared)
 	if !s.ensureInit(now) {
 		return nil, true
 	}
@@ -212,7 +243,7 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	}
 	win, ready := s.extractor.ObservePayload(dir, payload, now)
 	if !ready {
-		return nil, false
+		return nil, s.extractor.IsExhausted()
 	}
 	cfg := s.bridge.Config()
 	useRealtime := cfg.Mode == pkgml.ModeRealtime || (cfg.Mode == pkgml.ModeHybrid && win == pkgml.WindowEarly)
@@ -220,18 +251,21 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 		req := s.extractor.BuildRequest(win, 1, now)
 		pred := s.bridge.InferRealtime(req)
 		applyPostScore(s.extractor, s.bridge, pred, cfg.EarlyReleaseEnabled, cfg.EarlyReleaseHoldoutRate, now)
-		return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: pred.ToProps(cfg.Shadow)}, false
+		return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: pred.ToProps(cfg.Shadow)}, s.extractor.IsExhausted()
 	}
 	req := s.extractor.BuildRequest(win, 0, now)
 	s.bridge.SubmitStreaming(req)
-	return nil, false
+	return nil, s.extractor.IsExhausted()
 }
 
 func (s *udpStream) Close(_ bool) *protocol.PropUpdate {
+	if s.bridge != nil && s.ctx.Flow.StreamID > 0 {
+		s.bridge.UnregisterStreamCallback(uint64(s.ctx.Flow.StreamID))
+	}
 	if s.extractor == nil || s.bridge == nil {
 		return nil
 	}
-	now := time.Now()
+	now := captureNow(s.ctx.Shared)
 	req, hasFinal := s.extractor.Close(now)
 	if !hasFinal || req == nil {
 		return nil

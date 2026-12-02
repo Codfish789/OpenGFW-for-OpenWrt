@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=opengfw-ml
-PKG_VERSION:=2.0.0
+PKG_VERSION:=2.1.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPL-3.0-or-later
@@ -18,20 +18,41 @@ define Package/opengfw-ml
   SUBMENU:=Firewall
   TITLE:=OpenGFW C++20 ML Encrypted Traffic Recognition Sidecar
   URL:=https://github.com/Codfish789/OpenGFW-for-OpenWrt
-  DEPENDS:=@aarch64 +libstdcpp +libpthread
+  DEPENDS:=@aarch64 +libstdcpp +libpthread \
+    +OPENGFW_ML_LIGHTGBM:liblightgbm \
+    +OPENGFW_ML_ONNXRUNTIME:libonnxruntime
 endef
 
 define Package/opengfw-ml/description
   Decoupled C++20 machine-learning encrypted traffic recognition sidecar for OpenGFW.
   Designed for Qualcomm IPQ9570 (Quad Cortex-A73, 2 GB RAM, 8 GB ROM) and above.
-  Runs pinned to CPU cores 2-3 with Fail-Open Unix Domain Socket IPC so opengfwd
+  Activates cryptographically verified (.ogml2 Ed25519 + SHA-256) M1 LightGBM + M2 ONNX INT8
+  models and runs pinned to CPU cores 2-3 with Fail-Open Unix Domain Socket IPC so opengfwd
   packet forwarding on cores 0-1 is never stalled.
+endef
+
+define Package/opengfw-ml/config
+  if PACKAGE_opengfw-ml
+    config OPENGFW_ML_LIGHTGBM
+      bool "Link native LightGBM C API for M1 GBDT fast-path (recommended)"
+      default y
+      help
+        Links lib_lightgbm so opengfw-ml executes trained m1_tcp.lgb and m1_udp.lgb
+        models natively instead of degrading to the built-in heuristic scorer.
+
+    config OPENGFW_ML_ONNXRUNTIME
+      bool "Link native ONNX Runtime (XNNPACK / NEON) for M2 INT8 neural escalation"
+      default y
+      help
+        Links libonnxruntime so opengfw-ml executes quantized multimodal_int8.onnx
+        on ambiguous gray-zone windows (ARMv8.0-A NEON).
+  endif
 endef
 
 CMAKE_OPTIONS += \
 	-DCMAKE_BUILD_TYPE=Release \
-	-DUSE_ONNXRUNTIME=OFF \
-	-DUSE_LIGHTGBM=OFF
+	-DUSE_LIGHTGBM=$(if $(CONFIG_OPENGFW_ML_LIGHTGBM),ON,OFF) \
+	-DUSE_ONNXRUNTIME=$(if $(CONFIG_OPENGFW_ML_ONNXRUNTIME),ON,OFF)
 
 define Package/opengfw-ml/install
 	$(INSTALL_DIR) $(1)/usr/bin

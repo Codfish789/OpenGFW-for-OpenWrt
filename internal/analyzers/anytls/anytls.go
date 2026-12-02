@@ -116,7 +116,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	if len(data) == 0 {
 		return nil, false
 	}
-	if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
+	if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP)) {
 		return nil, true
 	}
 
@@ -125,10 +125,13 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		if s.ctx.Shared != nil && s.ctx.Shared.TLS.ClientHelloParsed {
 			st := &s.ctx.Shared.TLS
 			s.chParsed = true
+			s.chBuf = nil
 			s.sni = st.SNI
 			s.tls13 = st.TLS13
 			s.ja4 = st.JA4
-			_ = s.cTrack.consume(data)
+			if dir == pkganalyzer.DirClientToServer {
+				_ = s.cTrack.consume(data)
+			}
 		} else {
 			if dir != pkganalyzer.DirClientToServer {
 				return nil, false

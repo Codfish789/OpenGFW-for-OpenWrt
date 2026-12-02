@@ -6,25 +6,62 @@ STOP=11
 USE_PROCD=1
 
 PROG=/usr/bin/opengfw-ml
+OPENGFWD=/usr/bin/opengfwd
 SOCK=/var/run/opengfw-ml.sock
+ACTIVE_DIR=/var/run/opengfw-ml/active
 BENIGN_LIST=/etc/opengfw/ml_local_benign.list
 
 start_service() {
 	config_load opengfw
-	local ml_mode ml_tier tcp_lgb udp_lgb onnx_model min_prob min_margin osr_thresh
+	local ml_mode ml_tier model_bundle pub_key verify_sig escalate_policy
+	local tcp_lgb udp_lgb onnx_model osr_centroids model_ver min_prob min_margin osr_thresh
 	config_get ml_mode ml mode "off"
 	[ "$ml_mode" = "off" ] && return 0
 
-	config_get ml_tier ml active_tier "m1"
-	config_get tcp_lgb ml tcp_lgb_model "/etc/opengfw/models/m1_tcp.lgb"
-	config_get udp_lgb ml udp_lgb_model "/etc/opengfw/models/m1_udp.lgb"
-	config_get onnx_model ml onnx_model "/etc/opengfw/models/multimodal_int8.onnx"
+	config_get ml_tier ml active_tier "m2"
+	config_get model_bundle ml model_file "/etc/opengfw/models/opengfw_model.ogml2"
+	config_get pub_key ml public_key_file "/etc/opengfw/models/opengfw_ml_pub.pem"
+	config_get_bool verify_sig ml verify_signature 1
+	config_get escalate_policy ml escalate_policy "gray_only"
 	config_get min_prob ml min_prob "0.90"
 	config_get min_margin ml min_margin "0.25"
 	config_get osr_thresh ml osr_threshold "3.50"
 
-	mkdir -p /var/run /etc/opengfw/models
+	mkdir -p /var/run /etc/opengfw/models "$ACTIVE_DIR"
 	[ -f "$BENIGN_LIST" ] || touch "$BENIGN_LIST"
+
+	# 1. Verified signed .ogml2 bundle activation (Ed25519 + per-file SHA-256 + schema_hash).
+	#    Refuses to activate tampered bundles when verify_signature=1!
+	if [ -f "$model_bundle" ] && [ -x "$OPENGFWD" ]; then
+		local act_args="--bundle $model_bundle --active-dir $ACTIVE_DIR"
+		if [ "$verify_sig" -eq 1 ]; then
+			act_args="$act_args --pubkey $pub_key"
+		else
+			act_args="$act_args --allow-unsigned"
+		fi
+		if ! "$OPENGFWD" ml-activate $act_args; then
+			logger -t opengfw-ml -p daemon.err "Signed bundle verification FAILED for $model_bundle; refusing to load tampered model!"
+			return 1
+		fi
+		[ -f "$ACTIVE_DIR/env.sh" ] && . "$ACTIVE_DIR/env.sh"
+		tcp_lgb="$ACTIVE_TCP_LGB"
+		udp_lgb="$ACTIVE_UDP_LGB"
+		onnx_model="$ACTIVE_ONNX"
+		osr_centroids="$ACTIVE_OSR_CENTROIDS"
+		model_ver="$ACTIVE_VERSION"
+		[ -n "$ACTIVE_ESCALATE_POLICY" ] && escalate_policy="$ACTIVE_ESCALATE_POLICY"
+		[ -n "$ACTIVE_TIER" ] && [ "$ml_tier" = "auto" ] && ml_tier="$ACTIVE_TIER"
+	else
+		# Legacy loose-file fallback ONLY when verify_signature=0 and no .ogml2 bundle exists.
+		[ "$verify_sig" -eq 1 ] && {
+			logger -t opengfw-ml -p daemon.warn "No signed bundle at $model_bundle (verify_signature=1); sidecar starting in degraded fallback mode"
+		}
+		config_get tcp_lgb ml tcp_lgb_model "/etc/opengfw/models/m1_tcp.lgb"
+		config_get udp_lgb ml udp_lgb_model "/etc/opengfw/models/m1_udp.lgb"
+		config_get onnx_model ml onnx_model "/etc/opengfw/models/multimodal_int8.onnx"
+		config_get osr_centroids ml osr_centroids "/etc/opengfw/models/osr_centroids.tsv"
+		model_ver="unverified-local"
+	fi
 
 	procd_open_instance opengfw-ml
 	# Pin sidecar to CPU cores 2-3 (0x0c) on Quad Cortex-A73 IPQ9570 so cores 0-1
@@ -35,11 +72,14 @@ start_service() {
 		procd_set_param command "$PROG"
 	fi
 	procd_append_param command --socket "$SOCK" --tier "$ml_tier" \
+		--escalate-policy "$escalate_policy" \
 		--benign-list "$BENIGN_LIST" \
 		--min-prob "$min_prob" --min-margin "$min_margin" --osr-threshold "$osr_thresh"
-	[ -f "$tcp_lgb" ] && procd_append_param command --tcp-lgb "$tcp_lgb"
-	[ -f "$udp_lgb" ] && procd_append_param command --udp-lgb "$udp_lgb"
-	[ -f "$onnx_model" ] && procd_append_param command --onnx "$onnx_model"
+	[ -n "$model_ver" ] && procd_append_param command --model-version "$model_ver"
+	[ -n "$tcp_lgb" ] && [ -f "$tcp_lgb" ] && procd_append_param command --tcp-lgb "$tcp_lgb"
+	[ -n "$udp_lgb" ] && [ -f "$udp_lgb" ] && procd_append_param command --udp-lgb "$udp_lgb"
+	[ -n "$onnx_model" ] && [ -f "$onnx_model" ] && procd_append_param command --onnx "$onnx_model"
+	[ -n "$osr_centroids" ] && [ -f "$osr_centroids" ] && procd_append_param command --osr-centroids "$osr_centroids"
 
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
@@ -49,5 +89,6 @@ start_service() {
 }
 
 reload_service() {
-	procd_send_signal opengfw-ml opengfw-ml HUP
+	stop
+	start
 }

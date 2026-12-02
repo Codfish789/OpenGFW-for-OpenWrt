@@ -355,15 +355,19 @@ func (a *UDPAnalyzer) NewUDPStream(ctx pkganalyzer.Context) pkganalyzer.UDPStrea
 	return &udpStream{ctx: ctx}
 }
 
+type srtpSlot struct {
+	used    bool
+	ssrc    uint32
+	lastSeq uint16
+	hits    int
+}
+
 // UDPExemptTracker is a zero-allocation per-flow tracker shared by UDP-FET and
 // Hysteria 2 Salamander detectors to statefully identify high-entropy benign
-// UDP streams (SRTP encrypted video via constant SSRC + monotonic seq, and
-// mid-stream BitTorrent uTP BEP-29 via connection_id + monotonic seq_nr).
+// UDP streams (bundled WebRTC SRTP audio+video via up to 4 concurrent SSRCs +
+// monotonic seq, and mid-stream BitTorrent uTP BEP-29 via connection_id + seq_nr).
 type UDPExemptTracker struct {
-	srtpSet     bool
-	srtpSSRC    uint32
-	srtpLastSeq uint16
-	srtpHits    int
+	srtp [4]srtpSlot
 
 	utpSet     bool
 	utpConnID  uint16
@@ -396,20 +400,24 @@ func (t *UDPExemptTracker) trackSRTP(p []byte) bool {
 	if ssrc == 0 {
 		return false
 	}
-	if !t.srtpSet {
-		t.srtpSet = true
-		t.srtpSSRC = ssrc
-		t.srtpLastSeq = seq
-		t.srtpHits = 1
-		return false
-	}
-	if ssrc == t.srtpSSRC {
-		diff := int16(seq - t.srtpLastSeq)
-		if diff > 0 && diff < 64 {
-			t.srtpLastSeq = seq
-			t.srtpHits++
-			return t.srtpHits >= 3
+	freeIdx := -1
+	for i := range t.srtp {
+		if t.srtp[i].used {
+			if t.srtp[i].ssrc == ssrc {
+				diff := int16(seq - t.srtp[i].lastSeq)
+				if diff > 0 && diff < 64 {
+					t.srtp[i].lastSeq = seq
+					t.srtp[i].hits++
+					return t.srtp[i].hits >= 3
+				}
+				return false
+			}
+		} else if freeIdx < 0 {
+			freeIdx = i
 		}
+	}
+	if freeIdx >= 0 {
+		t.srtp[freeIdx] = srtpSlot{used: true, ssrc: ssrc, lastSeq: seq, hits: 1}
 	}
 	return false
 }

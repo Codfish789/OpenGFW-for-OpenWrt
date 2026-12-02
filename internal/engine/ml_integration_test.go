@@ -166,8 +166,10 @@ func TestMLSeparationRecognitionVsDisposition(t *testing.T) {
 		t.Fatalf("shadow=true in hybrid mode must NEVER block %s", shadowDst)
 	}
 
-	// Case 4: Shadow=false in Streaming mode -> policy blocks proxy_vless_xudp cleanly!
-	bridge.UpdateConfig(mlCfg)
+	// Case 4: Shadow=false in Streaming mode with opt-in block_scope="ip" -> policy blocks non-CDN proxy_vless_xudp!
+	enforceIPCfg := mlCfg
+	enforceIPCfg.BlockScope = "ip"
+	bridge.UpdateConfig(enforceIPCfg)
 	proxyDst := net.ParseIP("198.51.100.40")
 	eng.trackFlowMeta(protocol.FlowMeta{
 		StreamID: 4, Proto: protocol.ProtoTCP,

@@ -44,9 +44,27 @@ const (
 	TierM4   Tier = "M4"   // M3 + 5-minute Endpoint Flow-GAT graph neural network
 )
 
-// Valid reports whether t is a supported ablation tier.
+// Normalize maps case-insensitive tier strings (e.g. "m1", "M1", "AUTO") to canonical Tier values.
+func (t Tier) Normalize() Tier {
+	switch strings.ToLower(strings.TrimSpace(string(t))) {
+	case "auto":
+		return TierAuto
+	case "m1":
+		return TierM1
+	case "m2":
+		return TierM2
+	case "m3":
+		return TierM3
+	case "m4":
+		return TierM4
+	default:
+		return t
+	}
+}
+
+// Valid reports whether t is a supported ablation tier (case-insensitive).
 func (t Tier) Valid() bool {
-	switch t {
+	switch t.Normalize() {
 	case TierAuto, TierM1, TierM2, TierM3, TierM4:
 		return true
 	default:
@@ -322,20 +340,76 @@ func (r *FlowRequest) Encode(dst []byte) ([]byte, error) {
 		copy(dst[pos:pos+RawPacketBytes], r.RawBytes[i][:])
 		pos += RawPacketBytes
 	}
-	// SeqFeats: 64 * 8 * 4 = 2048 bytes
+	// SeqFeats: 64 * 8 * 4 = 2048 bytes (sanitize NaN/Inf -> 0.0f for zero training-serving skew)
 	for i := 0; i < MaxSeqSteps; i++ {
 		for j := 0; j < SeqStepDims; j++ {
-			binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(r.SeqFeats[i][j]))
+			v := r.SeqFeats[i][j]
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				v = 0
+			}
+			binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(v))
 			pos += 4
 		}
 	}
-	// TabFeats: 64 * 4 = 256 bytes
+	// TabFeats: 64 * 4 = 256 bytes (sanitize NaN/Inf -> 0.0f so ONNX LayerNorm & GBDT match offline training)
 	for i := 0; i < MaxTabularDims; i++ {
-		binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(r.TabFeats[i]))
+		v := r.TabFeats[i]
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			v = 0
+		}
+		binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(v))
 		pos += 4
 	}
 	// Header(60) + Raw(1536) + Seq(2048) + Tab(256) = 3900 <= 4096 bytes.
 	return dst[:RequestWireSize], nil
+}
+
+// DecodeRequest decodes a 4096-byte little-endian request frame (exact inverse of Encode).
+func DecodeRequest(src []byte) (FlowRequest, error) {
+	if len(src) < RequestWireSize {
+		return FlowRequest{}, fmt.Errorf("ml request too short: %d < %d", len(src), RequestWireSize)
+	}
+	if magic := binary.LittleEndian.Uint32(src[0:4]); magic != WireMagic {
+		return FlowRequest{}, fmt.Errorf("ml request bad magic: 0x%x", magic)
+	}
+	var r FlowRequest
+	pos := 8
+	r.StreamID = binary.LittleEndian.Uint64(src[pos:])
+	pos += 8
+	r.EndpointHash = binary.LittleEndian.Uint64(src[pos:])
+	pos += 8
+	r.SubnetHash = binary.LittleEndian.Uint64(src[pos:])
+	pos += 8
+	r.TimestampNS = binary.LittleEndian.Uint64(src[pos:])
+	pos += 8
+	r.Proto = src[pos]
+	r.Window = WindowID(src[pos+1])
+	r.Priority = src[pos+2]
+	r.Flags = src[pos+3]
+	pos += 4
+	r.RawPktCount = binary.LittleEndian.Uint16(src[pos:])
+	pos += 2
+	r.SeqLen = binary.LittleEndian.Uint16(src[pos:])
+	pos += 2
+	r.PayloadPkts = binary.LittleEndian.Uint32(src[pos:])
+	pos += 4
+	r.BytesForwarded = binary.LittleEndian.Uint64(src[pos:])
+	pos += 8
+	for i := 0; i < MaxRawPackets; i++ {
+		copy(r.RawBytes[i][:], src[pos:pos+RawPacketBytes])
+		pos += RawPacketBytes
+	}
+	for i := 0; i < MaxSeqSteps; i++ {
+		for j := 0; j < SeqStepDims; j++ {
+			r.SeqFeats[i][j] = math.Float32frombits(binary.LittleEndian.Uint32(src[pos:]))
+			pos += 4
+		}
+	}
+	for i := 0; i < MaxTabularDims; i++ {
+		r.TabFeats[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[pos:]))
+		pos += 4
+	}
+	return r, nil
 }
 
 // Prediction is the decoded pure-recognition result returned by opengfw-ml (or local M1 fallback).
@@ -359,6 +433,7 @@ type Prediction struct {
 	TopFeatures        string         `json:"top_features,omitempty"`
 	ModelVersion       string         `json:"model_version,omitempty"`
 	InferenceUS        uint32         `json:"inference_us"`
+	BackendFlags       uint8          `json:"backend_flags,omitempty"` // bit1=lgb, bit2=onnx, bit3=osr_centroids, bit4=degraded
 }
 
 // DecodeResponse decodes a 256-byte C-ABI response frame from opengfw-ml.
@@ -402,6 +477,7 @@ func DecodeResponse(src []byte, proto uint8) (Prediction, error) {
 	if (src[35] & 1) != 0 {
 		p.HoldoutProbe = true
 	}
+	p.BackendFlags = src[35] & 0xFE
 	p.InferenceUS = binary.LittleEndian.Uint32(src[36:40])
 	for i := 0; i < 4; i++ {
 		p.ModalityWeights[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[40+i*4 : 44+i*4]))
@@ -508,29 +584,37 @@ func (p Prediction) ToProps(shadow bool) protocol.Props {
 // TelemetrySnapshot exposes operational & hardware benchmark metrics required for IPQ9570 gating
 // (window drop rate, realtime timeouts, holdout probe RAM/recall tracking, bytes-before-verdict quantiles).
 type TelemetrySnapshot struct {
-	Mode                   Mode    `json:"mode"`
-	Shadow                 bool    `json:"shadow"`
-	ActiveTier             Tier    `json:"active_tier"`
-	SidecarConnected       bool    `json:"sidecar_connected"`
-	ModelVersion           string  `json:"model_version,omitempty"`
-	SchemaHash             string  `json:"schema_hash"`
-	WindowsSubmitted       uint64  `json:"windows_submitted"`
-	WindowsCompleted       uint64  `json:"windows_completed"`
-	WindowsDropped         uint64  `json:"windows_dropped"`
-	WindowDropRate         float64 `json:"window_drop_rate"`
-	RealtimeTimeouts       uint64  `json:"realtime_timeouts"`
-	ClassifiedCount        uint64  `json:"classified_count"`
-	AbstainCount           uint64  `json:"abstain_count"`
-	NovelCount             uint64  `json:"novel_count"`
-	EarlyReleasedFlows     uint64  `json:"early_released_flows"`
-	HoldoutProbedFlows     uint64  `json:"holdout_probed_flows"`
-	HoldoutLateFlips       uint64  `json:"holdout_late_flips"`
-	BytesBeforeVerdictP50  uint64  `json:"bytes_before_verdict_p50"`
-	BytesBeforeVerdictP95  uint64  `json:"bytes_before_verdict_p95"`
-	BytesBeforeVerdictP99  uint64  `json:"bytes_before_verdict_p99"`
-	InferenceLatencyP50US  uint32  `json:"inference_latency_p50_us"`
-	InferenceLatencyP99US  uint32  `json:"inference_latency_p99_us"`
-	LocalBenignPrototypes  int     `json:"local_benign_prototypes"`
+	Mode                        Mode    `json:"mode"`
+	Shadow                      bool    `json:"shadow"`
+	ActiveTier                  Tier    `json:"active_tier"`
+	SidecarConnected            bool    `json:"sidecar_connected"`
+	Backend                     string  `json:"backend"`
+	Degraded                    bool    `json:"degraded"`
+	DegradedReason              string  `json:"degraded_reason,omitempty"`
+	BundleSHA256                string  `json:"bundle_sha256,omitempty"`
+	ModelVersion                string  `json:"model_version,omitempty"`
+	SchemaHash                  string  `json:"schema_hash"`
+	WindowsSubmitted            uint64  `json:"windows_submitted"`
+	WindowsCompleted            uint64  `json:"windows_completed"`
+	WindowsDropped              uint64  `json:"windows_dropped"`
+	WindowDropRate              float64 `json:"window_drop_rate"`
+	RealtimeTimeouts            uint64  `json:"realtime_timeouts"`
+	M2Escalations               uint64  `json:"m2_escalations"`
+	ClassifiedCount             uint64  `json:"classified_count"`
+	AbstainCount                uint64  `json:"abstain_count"`
+	NovelCount                  uint64  `json:"novel_count"`
+	EarlyReleasedFlows          uint64  `json:"early_released_flows"`
+	HoldoutProbedFlows          uint64  `json:"holdout_probed_flows"`
+	HoldoutLateFlips            uint64  `json:"holdout_late_flips"`
+	ShadowBlastRadiusEvents     uint64  `json:"shadow_blast_radius_events"`
+	ShadowBlastRadiusMaxFlows   uint64  `json:"shadow_blast_radius_max_flows"`
+	ShadowBlastRadiusTotalFlows uint64  `json:"shadow_blast_radius_total_flows"`
+	BytesBeforeVerdictP50       uint64  `json:"bytes_before_verdict_p50"`
+	BytesBeforeVerdictP95       uint64  `json:"bytes_before_verdict_p95"`
+	BytesBeforeVerdictP99       uint64  `json:"bytes_before_verdict_p99"`
+	InferenceLatencyP50US       uint32  `json:"inference_latency_p50_us"`
+	InferenceLatencyP99US       uint32  `json:"inference_latency_p99_us"`
+	LocalBenignPrototypes       int     `json:"local_benign_prototypes"`
 }
 
 func cString(b []byte) string {

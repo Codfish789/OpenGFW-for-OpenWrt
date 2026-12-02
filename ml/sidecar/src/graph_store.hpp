@@ -48,6 +48,8 @@ public:
         n.flow_count++;
         float ent = (req.proto == 6) ? req.tab_feats[31] : req.tab_feats[22];
         float drtt = (req.proto == 6) ? req.tab_feats[5] : 0.0f;
+        if (!std::isfinite(ent)) ent = n.ema_entropy;
+        if (!std::isfinite(drtt)) drtt = n.ema_delta_rtt;
         n.ema_entropy = (n.flow_count == 1) ? ent : (0.8f * n.ema_entropy + 0.2f * ent);
         n.ema_delta_rtt = (n.flow_count == 1) ? drtt : (0.8f * n.ema_delta_rtt + 0.2f * drtt);
 
@@ -67,6 +69,8 @@ public:
         feat[5] = static_cast<float>(n.benign_votes) / static_cast<float>(std::max<uint32_t>(1, n.flow_count));
         feat[6] = std::log2(1.0f + static_cast<float>(sn.flow_count));
         feat[7] = static_cast<float>(sn.proxy_votes) / static_cast<float>(std::max<uint32_t>(1, sn.flow_count));
+        // Protocol indicator in slot 15 (0.0 = TCP, 1.0 = UDP) for protocol-aware ONNX tabular stems.
+        feat[15] = (req.proto == 17) ? 1.0f : 0.0f;
         return feat;
     }
 

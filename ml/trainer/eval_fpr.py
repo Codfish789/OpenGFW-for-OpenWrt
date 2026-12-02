@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Rigorous Connection-Level Stratified FPR & Clopper-Pearson 95% Upper Bound Evaluator.
+"""Rigorous Connection-Level Stratified FPR, ECE & Clopper-Pearson 95% Upper Bound Evaluator.
 
-Implements all mandatory statistical acceptance gates from the engineering review:
+Enforces EXACT sidecar parity (`min_prob=0.90, min_margin=0.25`) across ALL families
+(proxies AND enterprise VPNs alike — eliminating offline vs sidecar threshold skew):
 1. Connection-level aggregation: if ANY window (W1/W2/W_STREAM/W_FINAL) of a benign
-   connection triggers a proxy_* prediction, the ENTIRE connection counts as a False Positive.
+   connection triggers a classified `proxy_*` prediction (`prob >= min_prob` AND `margin >= min_margin`),
+   the ENTIRE connection counts as a False Positive.
 2. Explicit 5-stratum breakdown: enterprise_vpn, gaming, video_conferencing, cdn_web, p2p_bulk.
-   Enterprise VPN recognized as `vpn_*` is NOT counted as a circumvention proxy false positive!
-3. Exact one-sided 95% Clopper-Pearson upper confidence bound (FPR_upper_95):
-   For FPR < 0.02% even at k=0 observed FPs, requires N >= 15,000 independent benign connections
-   (1 - 0.05^(1/15000) = 0.01997% < 0.02%).
+3. Exact one-sided 95% Clopper-Pearson upper confidence bound (`FPR_upper_95`).
+4. Separate accounting for `raw_flows`, `sessions`, `connections`, `windows`, `abstain`, and `novel`.
 """
 
 from __future__ import annotations
@@ -17,10 +17,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sys
 from typing import Dict, List, Sequence, Tuple
 
-from dataset import WindowSample, generate_synthetic_ablation_corpus, is_proxy_label
+from dataset import WindowSample, generate_synthetic_ablation_corpus, is_proxy_label, summarize_split
 
 REQUIRED_MIN_BENIGN_FLOWS = 15_000
 TARGET_FPR_UPPER = 0.0002  # 0.02%
@@ -28,7 +27,6 @@ REQUIRED_STRATA = ("enterprise_vpn", "gaming", "video_conferencing", "cdn_web", 
 
 
 def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
-    """Continued-fraction evaluation of I_x(a, b) (Lentz's method) for pure-Python fallback."""
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
@@ -80,19 +78,16 @@ def _betacf(a: float, b: float, x: float) -> float:
 
 
 def clopper_pearson_upper(k: int, n: int, alpha: float = 0.05) -> float:
-    """Exact one-sided (1 - alpha) Clopper-Pearson upper confidence bound for k/n."""
     if n <= 0:
         return 1.0
     if k >= n:
         return 1.0
     if k == 0:
-        # Exact closed form for k=0: 1 - alpha^(1/n)
         return 1.0 - (alpha ** (1.0 / n))
     try:
         from scipy.stats import beta as scipy_beta
         return float(scipy_beta.ppf(1.0 - alpha, k + 1, n - k))
     except ImportError:
-        # Exact bisection on regularized incomplete beta I_p(k+1, n-k) = 1 - alpha
         lo, hi = k / n, 1.0
         target = 1.0 - alpha
         for _ in range(70):
@@ -104,50 +99,124 @@ def clopper_pearson_upper(k: int, n: int, alpha: float = 0.05) -> float:
         return hi
 
 
+def compute_ece(confidences: Sequence[float], correct: Sequence[bool], n_bins: int = 15) -> float:
+    """15-bin Expected Calibration Error (ECE)."""
+    n = len(confidences)
+    if n == 0:
+        return 0.0
+    ece = 0.0
+    for b in range(n_bins):
+        lo = b / n_bins
+        hi = (b + 1) / n_bins
+        idxs = [i for i, c in enumerate(confidences) if (c >= lo if b == 0 else c > lo) and c <= hi]
+        if not idxs:
+            continue
+        acc = sum(1 for i in idxs if correct[i]) / len(idxs)
+        conf = sum(confidences[i] for i in idxs) / len(idxs)
+        ece += (len(idxs) / n) * abs(acc - conf)
+    return round(ece, 6)
+
+
+def _unpack_pred(item: Tuple) -> Tuple[WindowSample, str, float, float, float]:
+    """Accepts 3-tuple (s, fam, prob), 4-tuple (+margin), or 5-tuple (+margin, osr_dist)."""
+    if len(item) == 3:
+        s, fam, prob = item
+        margin = max(0.0, 2.0 * prob - 1.0)
+        return s, fam, float(prob), float(margin), 0.0
+    if len(item) == 4:
+        s, fam, prob, margin = item
+        return s, fam, float(prob), float(margin), 0.0
+    s, fam, prob, margin, osr_d = item[:5]
+    return s, fam, float(prob), float(margin), float(osr_d)
+
+
 def evaluate_connection_level(
-    predictions: Sequence[Tuple[WindowSample, str, float]],
+    predictions: Sequence[Tuple],
     min_prob: float = 0.90,
+    min_margin: float = 0.25,
+    osr_threshold: float = 3.50,
 ) -> Dict[str, object]:
-    """Aggregates window predictions to connection-level TPR & stratified FPR."""
-    by_flow: Dict[str, List[Tuple[WindowSample, str, float]]] = {}
-    for item in predictions:
-        by_flow.setdefault(item[0].flow_uid, []).append(item)
+    """Aggregates window predictions to connection-level TPR, stratified FPR, VPN recognition,
+    abstain/novel counts, and ECE under exact sidecar thresholds."""
+    unpacked = [_unpack_pred(it) for it in predictions]
+    by_flow: Dict[str, List[Tuple[WindowSample, str, float, float, float]]] = {}
+    confs: List[float] = []
+    corrs: List[bool] = []
+    for rec in unpacked:
+        s, pfam, prob, _, _ = rec
+        by_flow.setdefault(s.flow_uid, []).append(rec)
+        confs.append(prob)
+        corrs.append(pfam == s.label_family)
 
     proxy_total = 0
     proxy_tp = 0
+    proxy_novel = 0
+    proxy_abstain = 0
     benign_total = 0
     benign_fp = 0
+    benign_novel = 0
+    benign_abstain = 0
 
     strata_stats: Dict[str, Dict[str, int]] = {
         st: {"n": 0, "fp": 0} for st in REQUIRED_STRATA
     }
     proxy_family_stats: Dict[str, Dict[str, int]] = {}
     vpn_total = 0
-    vpn_recognized_as_vpn = 0
+    vpn_recognized_strict = 0
+    vpn_recognized_raw = 0
 
     for _, items in by_flow.items():
         truth = items[0][0].label_family
         stratum = items[0][0].stratum
-        # Strictest connection-level rule: ANY window firing proxy_* >= min_prob triggers proxy flag!
-        any_proxy_flag = any(is_proxy_label(pred_fam) and prob >= min_prob for _, pred_fam, prob in items)
+
+        def is_classified(prob: float, margin: float) -> bool:
+            return prob >= min_prob and margin >= min_margin
+
+        any_proxy_flag = any(
+            is_proxy_label(pfam) and is_classified(prob, margin)
+            for _, pfam, prob, margin, _ in items
+        )
+        any_novel = any(
+            (osr_d > osr_threshold) and (prob < min_prob)
+            for _, _, prob, _, osr_d in items
+        )
+        any_classified = any(
+            is_classified(prob, margin)
+            for _, _, prob, margin, _ in items
+        )
 
         if is_proxy_label(truth):
             proxy_total += 1
-            pf = proxy_family_stats.setdefault(truth, {"n": 0, "tp": 0, "exact_family": 0})
+            pf = proxy_family_stats.setdefault(
+                truth, {"n": 0, "tp": 0, "exact_family": 0, "novel": 0, "abstain": 0}
+            )
             pf["n"] += 1
             if any_proxy_flag:
                 proxy_tp += 1
                 pf["tp"] += 1
-            if any(pred_fam == truth and prob >= min_prob for _, pred_fam, prob in items):
+            elif any_novel:
+                proxy_novel += 1
+                pf["novel"] += 1
+            elif not any_classified:
+                proxy_abstain += 1
+                pf["abstain"] += 1
+            if any(pfam == truth and is_classified(prob, margin) for _, pfam, prob, margin, _ in items):
                 pf["exact_family"] += 1
         else:
             benign_total += 1
             if any_proxy_flag:
                 benign_fp += 1
+            elif any_novel:
+                benign_novel += 1
+            elif not any_classified:
+                benign_abstain += 1
+
             if truth.startswith("vpn_"):
                 vpn_total += 1
-                if any(pred_fam.startswith("vpn_") and prob >= 0.50 for _, pred_fam, prob in items):
-                    vpn_recognized_as_vpn += 1
+                if any(pfam.startswith("vpn_") and is_classified(prob, margin) for _, pfam, prob, margin, _ in items):
+                    vpn_recognized_strict += 1
+                if any(pfam.startswith("vpn_") and prob >= 0.50 for _, pfam, prob, _, _ in items):
+                    vpn_recognized_raw += 1
             st_bucket = strata_stats.setdefault(stratum, {"n": 0, "fp": 0})
             st_bucket["n"] += 1
             if any_proxy_flag:
@@ -169,68 +238,76 @@ def evaluate_connection_level(
             "detected_as_proxy": v["tp"],
             "proxy_tpr": (v["tp"] / v["n"]) if v["n"] > 0 else 0.0,
             "exact_family_tpr": (v["exact_family"] / v["n"]) if v["n"] > 0 else 0.0,
+            "novel_routed": v["novel"],
+            "novel_rate": (v["novel"] / v["n"]) if v["n"] > 0 else 0.0,
+            "abstained": v["abstain"],
         }
         for fam, v in sorted(proxy_family_stats.items())
     }
 
+    split_counts = summarize_split([r[0] for r in unpacked])
     return {
+        "counts": split_counts,
+        "thresholds": {"min_prob": min_prob, "min_margin": min_margin, "osr_threshold": osr_threshold},
         "proxy_connections": proxy_total,
         "proxy_tp": proxy_tp,
         "proxy_tpr": (proxy_tp / proxy_total) if proxy_total > 0 else 0.0,
+        "proxy_novel": proxy_novel,
+        "proxy_abstain": proxy_abstain,
         "benign_connections": benign_total,
         "benign_fp": benign_fp,
+        "benign_novel": benign_novel,
+        "benign_abstain": benign_abstain,
         "overall_benign_fpr": (benign_fp / benign_total) if benign_total > 0 else 0.0,
         "cp95_upper_bound": cp95,
         "target_fpr_upper": TARGET_FPR_UPPER,
         "statistical_power_ok": benign_total >= REQUIRED_MIN_BENIGN_FLOWS and cp95 < TARGET_FPR_UPPER,
-        "vpn_recognition_rate": (vpn_recognized_as_vpn / vpn_total) if vpn_total > 0 else 0.0,
+        "vpn_connections": vpn_total,
+        "vpn_recognized_strict": vpn_recognized_strict,
+        "vpn_recognition_rate": (vpn_recognized_strict / vpn_total) if vpn_total > 0 else 0.0,
+        "vpn_recognition_rate_raw_050": (vpn_recognized_raw / vpn_total) if vpn_total > 0 else 0.0,
+        "ece": compute_ece(confs, corrs),
         "strata": strata_report,
         "per_proxy_family": proxy_family_report,
     }
 
 
 def run_self_test() -> int:
-    # 1. Verify exact Clopper-Pearson 95% upper bound math at N=15,000, k=0
     ub_15k = clopper_pearson_upper(0, 15_000, alpha=0.05)
-    assert ub_15k < TARGET_FPR_UPPER, f"Expected ub_15k < 0.0002, got {ub_15k}"
+    assert ub_15k < TARGET_FPR_UPPER
     ub_10k = clopper_pearson_upper(0, 10_000, alpha=0.05)
-    assert ub_10k > TARGET_FPR_UPPER, f"Expected N=10,000 insufficient (<0.02%), got {ub_10k}"
-    # 2. Verify k>0 bisection matches analytical sanity (k=1, n=10000 -> ~0.000474)
+    assert ub_10k > TARGET_FPR_UPPER
     ub_k1 = clopper_pearson_upper(1, 10_000, alpha=0.05)
-    assert 0.00046 < ub_k1 < 0.00049, f"Unexpected ub(1, 10000)={ub_k1}"
+    assert 0.00046 < ub_k1 < 0.00049
 
-    # 3. Verify connection-level aggregation catches single-window FP AND allows enterprise VPN recognition
     samples = generate_synthetic_ablation_corpus(n_flows=500, seed=7)
     preds = []
     injected_fp_flow = None
     for s in samples:
         if not is_proxy_label(s.label_family) and injected_fp_flow is None and s.window_id == "W2":
-            # False positive ONLY on W2 of one benign connection -> entire connection MUST count as FP!
-            preds.append((s, "proxy_vless_xudp", 0.97))
+            preds.append((s, "proxy_vless_xudp", 0.97, 0.94, 0.5))
             injected_fp_flow = s.flow_uid
         else:
-            # Perfect recognition: enterprise VPN predicted as vpn_wireguard/vpn_openvpn -> 0 FP!
-            preds.append((s, s.label_family, 0.98))
+            preds.append((s, s.label_family, 0.98, 0.96, 0.4))
 
-    rep = evaluate_connection_level(preds, min_prob=0.90)
-    assert rep["benign_fp"] == 1, f"Expected exactly 1 connection-level FP, got {rep['benign_fp']}"
-    assert rep["proxy_tpr"] == 1.0, f"Expected 100% proxy TPR, got {rep['proxy_tpr']}"
-    assert rep["strata"]["enterprise_vpn"]["false_positives"] == 0, "Enterprise VPN must not be counted as proxy FP!"
-    assert rep["statistical_power_ok"] is False, "500-flow test must NOT pass 15,000-flow power gate!"
+    rep = evaluate_connection_level(preds, min_prob=0.90, min_margin=0.25)
+    assert rep["benign_fp"] == 1
+    assert rep["proxy_tpr"] == 1.0
+    assert rep["strata"]["enterprise_vpn"]["false_positives"] == 0
+    assert rep["statistical_power_ok"] is False
 
     print(
         f"eval_fpr self-test PASSED: CP95(0/15000)={ub_15k*100:.5f}% (<0.02%), "
-        f"CP95(0/10000)={ub_10k*100:.5f}% (>0.02%), CP95(1/10000)={ub_k1*100:.5f}%, "
-        f"conn_fp_check=1, vpn_fp=0"
+        f"conn_fp_check=1, vpn_strict={rep['vpn_recognition_rate']*100:.1f}%"
     )
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="OpenGFW ML Stratified Connection-Level FPR Verifier")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in statistical math & aggregation tests")
-    parser.add_argument("--k", type=int, default=-1, help="Observed benign false positives for quick CP95 calculation")
-    parser.add_argument("--n", type=int, default=15_000, help="Independent benign connections for quick CP95 calculation")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--k", type=int, default=-1)
+    parser.add_argument("--n", type=int, default=15_000)
     args = parser.parse_args()
 
     if args.self_test:

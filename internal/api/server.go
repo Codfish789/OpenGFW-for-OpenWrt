@@ -1009,9 +1009,9 @@ func (s *Server) handleMLConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.Shadow = *req.Shadow
 	}
 	if req.ActiveTier != nil {
-		t := pkgml.Tier(strings.ToLower(strings.TrimSpace(*req.ActiveTier)))
+		t := pkgml.Tier(*req.ActiveTier).Normalize()
 		if !t.Valid() {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ml active_tier (expected m1|m2|m3|m4)"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ml active_tier (expected auto|M1|M2|M3|M4)"})
 			return
 		}
 		cfg.ActiveTier = t

@@ -20,7 +20,7 @@ type tcpContext struct {
 }
 
 func (c *tcpContext) GetCaptureInfo() gopacket.CaptureInfo {
-	if c.PacketMetadata == nil {
+	if c.PacketMetadata == nil || c.CaptureInfo.Timestamp.IsZero() {
 		return gopacket.CaptureInfo{Timestamp: time.Now()}
 	}
 	return c.CaptureInfo
@@ -31,9 +31,15 @@ type tcpStreamFactory struct {
 	nextStream func() int64
 }
 
-func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reassembly.AssemblerContext) reassembly.Stream {
+func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, ac reassembly.AssemblerContext) reassembly.Stream {
 	srcIP := append(net.IP(nil), ipFlow.Src().Raw()...)
 	dstIP := append(net.IP(nil), ipFlow.Dst().Raw()...)
+	firstSeen := time.Now()
+	if ac != nil {
+		if ts := ac.GetCaptureInfo().Timestamp; !ts.IsZero() {
+			firstSeen = ts
+		}
+	}
 	meta := protocol.FlowMeta{
 		StreamID:  f.nextStream(),
 		Proto:     protocol.ProtoTCP,
@@ -41,7 +47,7 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reass
 		DstIP:     dstIP,
 		SrcPort:   uint16(tcp.SrcPort),
 		DstPort:   uint16(tcp.DstPort),
-		FirstSeen: time.Now(),
+		FirstSeen: firstSeen,
 	}
 	if f.worker.audit != nil {
 		f.worker.audit.IncStream()
@@ -49,6 +55,7 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, _ reass
 
 	pol := f.worker.getPolicy()
 	shared := &pkganalyzer.SharedFlowState{}
+	shared.Timing.LastPacketTime = firstSeen
 	ctx := pkganalyzer.Context{
 		Flow:   meta,
 		Logger: f.worker.logger,
@@ -123,6 +130,7 @@ func (s *tcpStream) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir reassem
 		if ts.IsZero() {
 			ts = time.Now()
 		}
+		s.shared.Timing.LastPacketTime = ts
 		if tcp.SYN && !tcp.ACK && s.shared.Timing.SYNTime.IsZero() {
 			s.shared.Timing.SYNTime = ts
 		} else if tcp.SYN && tcp.ACK && s.shared.Timing.SYNACKTime.IsZero() {
@@ -167,6 +175,11 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 	data := sg.Fetch(avail)
 
 	ctx := ac.(*tcpContext)
+	if s.shared != nil {
+		if ts := ctx.GetCaptureInfo().Timestamp; !ts.IsZero() {
+			s.shared.Timing.LastPacketTime = ts
+		}
+	}
 	if s.virgin {
 		if vd, final := s.worker.checkDynamicBlock(s.meta, s.policy.Mode()); final {
 			s.virgin = false
@@ -251,12 +264,30 @@ func (s *tcpStream) ReassemblyComplete(_ reassembly.AssemblerContext) bool {
 }
 
 func (s *tcpStream) closeRemaining() {
+	updated := false
 	for _, entry := range s.active {
 		if upd := entry.stream.Close(false); upd != nil {
-			applyPropUpdate(s.bag, entry.name, upd)
+			if applyPropUpdate(s.bag, entry.name, upd) {
+				updated = true
+			}
 		}
 	}
 	s.active = nil
+	if updated && !s.finalized && s.policy != nil {
+		if cls := s.worker.getClassifier().Evaluate(s.meta, s.bag, s.worker.intel); cls.Detected {
+			s.bag["classify"] = cls.ToProps()
+		}
+		res := s.policy.Evaluate(s.meta, s.bag)
+		if len(res.LogMatches) > 0 {
+			if s.loggedRule == nil {
+				s.loggedRule = make(map[string]struct{}, len(res.LogMatches))
+			}
+			s.worker.recordLogMatches(s.meta, res.LogMatches, s.loggedRule, s.policy.Mode())
+		}
+		if res.Action != protocol.ActionMaybe && res.Action != protocol.ActionModify {
+			_, _ = s.worker.resolveDisposition(s.meta, res, s.policy.Mode())
+		}
+	}
 }
 
 func (s *tcpStream) feedEntry(entry *tcpAnalyzerEntry, dir pkganalyzer.Direction, start, end bool, skip int, data []byte) (*protocol.PropUpdate, *protocol.PropUpdate, bool) {

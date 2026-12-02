@@ -51,7 +51,10 @@ type MLConfig struct {
 	SidecarSocket           string        `yaml:"sidecar_socket,omitempty" json:"sidecar_socket,omitempty"`   // Unix socket to opengfw-ml
 	SHMPath                 string        `yaml:"shm_path,omitempty" json:"shm_path,omitempty"`               // Optional POSIX SHM ring prefix
 	ModelFile               string        `yaml:"model_file,omitempty" json:"model_file,omitempty"`           // .ogml2 signed model bundle
+	PublicKeyFile           string        `yaml:"public_key_file,omitempty" json:"public_key_file,omitempty"` // Ed25519 public key PEM for .ogml2 verification
 	VerifySignature         bool          `yaml:"verify_signature" json:"verify_signature"`                   // Ed25519 signature verification
+	BlockScope              string        `yaml:"block_scope,omitempty" json:"block_scope,omitempty"`         // "flow" (safe default, no shared-IP collateral damage) | "ip" (opt-in non-CDN IP ban)
+	PrototypeFile           string        `yaml:"prototype_file,omitempty" json:"prototype_file,omitempty"`   // Persistent local benign prototype list
 	RealtimeTimeout         time.Duration `yaml:"realtime_timeout,omitempty" json:"realtime_timeout,omitempty"` // Bounded sync timeout (fail-open)
 	EarlyReleaseEnabled     bool          `yaml:"early_release_enabled" json:"early_release_enabled"`         // Release state after 2 consecutive low-score windows
 	EarlyReleaseHoldoutRate float64       `yaml:"early_release_holdout_rate" json:"early_release_holdout_rate"` // Shadow 5% holdout probe to measure RAM saved vs recall lost
@@ -225,14 +228,17 @@ func Default() *Config {
 			ActiveTier:              pkgml.TierAuto,
 			SidecarSocket:           "/var/run/opengfw-ml.sock",
 			SHMPath:                 "/dev/shm/opengfw_ml",
-			ModelFile:               "/etc/opengfw/models/opengfw-ml.ogml2",
+			ModelFile:               "/etc/opengfw/models/opengfw_model.ogml2",
+			PublicKeyFile:           "/etc/opengfw/models/opengfw_ml_pub.pem",
 			VerifySignature:         true,
+			BlockScope:              "flow",
+			PrototypeFile:           "/etc/opengfw/ml_local_benign.list",
 			RealtimeTimeout:         8 * time.Millisecond,
 			EarlyReleaseEnabled:     true,
 			EarlyReleaseHoldoutRate: 0.05,
 			MinProb:                 0.92,
 			MinMargin:               0.25,
-			OSRThreshold:            0.65,
+			OSRThreshold:            3.50,
 			QueueHighWatermark:      0.75,
 		},
 		Routing: RoutingConfig{
@@ -483,8 +489,17 @@ func (c *Config) Validate() error {
 	if c.ML.ActiveTier == "" {
 		c.ML.ActiveTier = pkgml.TierAuto
 	}
+	c.ML.ActiveTier = c.ML.ActiveTier.Normalize()
 	if !c.ML.ActiveTier.Valid() {
 		return fmt.Errorf("invalid ml.active_tier %q (expected auto|M1|M2|M3|M4)", c.ML.ActiveTier)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ML.BlockScope)) {
+	case "", "flow":
+		c.ML.BlockScope = "flow"
+	case "ip":
+		c.ML.BlockScope = "ip"
+	default:
+		return fmt.Errorf("invalid ml.block_scope %q (expected flow|ip)", c.ML.BlockScope)
 	}
 	if c.ML.RealtimeTimeout <= 0 {
 		c.ML.RealtimeTimeout = 8 * time.Millisecond
@@ -505,7 +520,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("ml.min_margin %.4f must be in [0, 1]", c.ML.MinMargin)
 	}
 	if c.ML.OSRThreshold <= 0 {
-		c.ML.OSRThreshold = 0.65
+		c.ML.OSRThreshold = 3.50
 	}
 	if c.ML.QueueHighWatermark <= 0 || c.ML.QueueHighWatermark > 1 {
 		c.ML.QueueHighWatermark = 0.75

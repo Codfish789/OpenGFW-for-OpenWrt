@@ -212,7 +212,7 @@ func extractCryptoFrames(plain []byte) []CryptoSegment {
 			}
 			pos += n
 			length, n, ok := readVarInt(plain[pos:])
-			if !ok || pos+n+int(length) > len(plain) {
+			if !ok || length > uint64(len(plain)-pos-n) {
 				return segs
 			}
 			pos += n
@@ -423,7 +423,15 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 	s.pkts++
 	ver, _, _, segs, err := DecryptInitial(payload)
 	if err != nil {
-		s.invalid++
+		// Don't count QUIC 0-RTT / Handshake long-header packets as invalid before PQ ClientHello completes!
+		isLongHdr := len(payload) > 0 && (payload[0]&0xC0) == 0xC0
+		pktType := uint8(0)
+		if isLongHdr {
+			pktType = (payload[0] & 0x30) >> 4
+		}
+		if !isLongHdr || pktType == 0 {
+			s.invalid++
+		}
 		return nil, s.invalid >= 3 || s.pkts >= maxQUICPackets
 	}
 	if s.ctx.Shared != nil {

@@ -39,6 +39,16 @@ NETEM_PROFILES: List[Tuple[str, str, str]] = [
     ("transpacific", "delay 42ms 10ms distribution normal loss 0.4%", "delay 70ms 15ms distribution normal"),
 ]
 
+PROFILE_PRESETS: Dict[str, List[Tuple[str, str, str]]] = {
+    "default": NETEM_PROFILES,
+    "train_p443": [
+        ("fiber_eu_p443", "delay 18ms 4ms distribution normal loss 0.1%", "delay 35ms 8ms distribution normal"),
+    ],
+    "blind_p443": [
+        ("blind_wan_p443", "delay 28ms 6ms distribution normal loss 0.25%", "delay 55ms 12ms distribution normal"),
+    ],
+}
+
 TARGET_ORIGIN_SCRIPT = r'''#!/usr/bin/env python3
 import os, socket, ssl, struct, threading, http.server
 
@@ -96,13 +106,51 @@ def run_udp_echo(port):
         else:
             s.sendto(data[:4] + os.urandom(max(32, min(1200, len(data)))), addr)
 
+def run_dns_server(port=53):
+    """Minimal RFC 1035 UDP DNS A responder so router-tap captures authentic DNS answers in PCAP."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", port))
+    while True:
+        data, addr = s.recvfrom(1024)
+        if len(data) < 12:
+            continue
+        txid = data[:2]
+        # Parse QNAME
+        pos = 12
+        labels = []
+        while pos < len(data) and data[pos] != 0:
+            ln = data[pos]
+            pos += 1
+            if pos + ln > len(data):
+                break
+            labels.append(data[pos : pos + ln].decode("ascii", errors="ignore").lower())
+            pos += ln
+        qend = pos + 5
+        if qend > len(data):
+            continue
+        qname = ".".join(labels)
+        question = data[12:qend]
+        # Proxy domains resolve to proxy-server (172.30.2.20 / normalized 198.51.102.20);
+        # Origin/web domains resolve to target-echo (172.30.2.30 / normalized 198.51.102.30).
+        if qname.startswith("edge-") or qname.startswith("gw-"):
+            ips = ["172.30.2.20", "198.51.102.20"]
+        else:
+            ips = ["172.30.2.30", "198.51.102.30"]
+        hdr = txid + struct.pack("!HHHHH", 0x8180, 1, len(ips), 0, 0)
+        ans = b""
+        for ip_s in ips:
+            ans += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + socket.inet_aton(ip_s)
+        s.sendto(hdr + question + ans, addr)
+
 for p in (8443, 443):
     threading.Thread(target=run_https, args=(p,), daemon=True).start()
 threading.Thread(target=run_http, args=(8080,), daemon=True).start()
+threading.Thread(target=run_dns_server, args=(53,), daemon=True).start()
 for p in (9000, 9001, 9002, 27015, 27016, 3478, 5004, 6881, 6882, 6883, 6884):
     threading.Thread(target=run_udp_echo, args=(p,), daemon=True).start()
 
-print("target-echo ready on HTTPS(443,8443), HTTP(8080), UDP(9000+,27015+,3478,5004,6881+)", flush=True)
+print("target-echo ready on DNS(53), HTTPS(443,8443), HTTP(8080), UDP(9000+,27015+,3478,5004,6881+)", flush=True)
 threading.Event().wait()
 '''
 
@@ -193,12 +241,32 @@ def run_http_via_socks(proxy_port, dst_host, dst_port, n_reqs=4):
         try: s.close()
         except Exception: pass
 
-def run_direct_tls(dst_host, dst_port):
+def send_dns_query(dns_ip, domain):
+    """Sends a real RFC 1035 DNS A query across router-tap so PCAP carries authentic DNS answers."""
+    if not domain:
+        return
+    try:
+        txid = os.urandom(2)
+        q = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.strip(".").split(".")) + b"\x00"
+        pkt = txid + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0) + q + struct.pack("!HH", 1, 1)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1.5)
+        s.sendto(pkt, (dns_ip, 53))
+        try:
+            s.recvfrom(1024)
+        except socket.timeout:
+            pass
+        s.close()
+    except Exception:
+        pass
+
+def run_direct_tls(dst_host, dst_port, sni_list=None):
     s = socket.create_connection((dst_host, dst_port), timeout=10)
     ctx = ssl._create_unverified_context()
-    snis = ["cdn.jsdelivr.net", "fonts.googleapis.com", "static.cloudflare.com", "images.unsplash.com",
+    snis = sni_list or ["cdn.jsdelivr.net", "fonts.googleapis.com", "static.cloudflare.com", "images.unsplash.com",
             "api.stripe.com", "docs.python.org", "registry.npmjs.org", "objects.githubusercontent.com"]
-    tls = ctx.wrap_socket(s, server_hostname=random.choice(snis))
+    chosen = random.choice(snis)
+    tls = ctx.wrap_socket(s, server_hostname=chosen)
     try:
         for _ in range(random.randint(2, 5)):
             sz = random.choice([2048, 8192, 24576, 65536, 131072])
@@ -301,7 +369,18 @@ def main():
     p.add_argument("--dst", default="172.30.3.30")
     p.add_argument("--flows", type=int, default=35)
     p.add_argument("--workers", type=int, default=5)
+    p.add_argument("--direct-tls-port", type=int, default=8443)
+    p.add_argument("--dns-server", default="")
+    p.add_argument("--dns-domains", default="")
+    p.add_argument("--benign-snis", default="")
     args = p.parse_args()
+
+    if args.dns_server and args.dns_domains:
+        for dom in [d.strip() for d in args.dns_domains.split(",") if d.strip()]:
+            send_dns_query(args.dns_server, dom)
+        time.sleep(0.05)
+
+    sni_list = [s.strip() for s in args.benign_snis.split(",") if s.strip()] if args.benign_snis else None
 
     def one(_):
         try:
@@ -316,7 +395,7 @@ def main():
                 r2 = socks5_udp_associate(args.proxy_port, args.dst, random.choice([9000, 9001]), n_pkts=22)
                 return r1 or r2
             elif args.mode == "direct_tls":
-                return run_direct_tls(args.dst, 8443)
+                return run_direct_tls(args.dst, args.direct_tls_port, sni_list=sni_list)
             elif args.mode == "direct_srtp":
                 return run_direct_srtp(args.dst)
             elif args.mode == "direct_game":
@@ -379,7 +458,7 @@ def gen_certs_and_keys() -> Dict[str, str]:
         "-subj '/CN=cdn.example.org' "
         "-addext 'basicConstraints=critical,CA:TRUE' "
         "-addext 'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign' "
-        "-addext 'subjectAltName=DNS:cdn.example.org,IP:172.30.2.20,IP:172.30.2.30,IP:172.30.3.30' 2>/dev/null"
+        "-addext 'subjectAltName=DNS:cdn.example.org,DNS:edge-train.lab.net,DNS:origin-train.lab.net,DNS:gw-blind.test.net,DNS:origin-blind.test.net,DNS:*.lab.net,DNS:*.test.net,IP:172.30.2.20,IP:172.30.2.30,IP:172.30.3.30' 2>/dev/null"
     )
     docker_exec("ogml-client",
         "mkdir -p /etc/ssl/certs && "
@@ -437,6 +516,9 @@ def capture_scenario(
     flows: int,
     proxy_port: int = 10808,
     extra_server_cmd: str = "",
+    direct_tls_port: int = 8443,
+    dns_domains: str = "",
+    benign_snis: str = "",
 ) -> Path:
     pcap_dir = PCAPS_DIR / scen_name
     pcap_dir.mkdir(parents=True, exist_ok=True)
@@ -469,9 +551,14 @@ def capture_scenario(
     time.sleep(0.5)
 
     print(f"  [capture] {scen_name} ({profile_name}): running {flows} flows ({workload_mode})...", flush=True)
+    extra_flags = f" --direct-tls-port {direct_tls_port}"
+    if dns_domains:
+        extra_flags += f" --dns-server 172.30.2.30 --dns-domains {dns_domains}"
+    if benign_snis:
+        extra_flags += f" --benign-snis {benign_snis}"
     res = docker_exec(
         "ogml-client",
-        f"python3 /scripts/workload_client.py --mode {workload_mode} --proxy-port {proxy_port} --dst {dst_ip} --flows {flows} --workers 5",
+        f"python3 /scripts/workload_client.py --mode {workload_mode} --proxy-port {proxy_port} --dst {dst_ip} --flows {flows} --workers 5{extra_flags}",
         check=False,
         capture=True,
     )
@@ -498,6 +585,7 @@ def capture_multiplex_burst(
     dst_ip: str,
     sessions: int = 60,
     concurrency: int = 5,
+    dns_domains: str = "",
 ) -> Path:
     """Generates `sessions` distinct outer 5-tuple tunnels for multiplexed protocols (Hysteria2/TUIC/AnyTLS/XHTTP)."""
     pcap_dir = PCAPS_DIR / scen_name
@@ -524,7 +612,9 @@ def capture_multiplex_burst(
     runner_py = (
         "import copy,json,subprocess,time,concurrent.futures\n"
         "base=json.loads(open('/scripts/cli_base.json').read())\n"
-        f"eng='{engine_bin}'; wmode='{workload_mode}'; dst='{dst_ip}'; sessions={sessions}\n"
+        f"eng='{engine_bin}'; wmode='{workload_mode}'; dst='{dst_ip}'; sessions={sessions}; dns_d='{dns_domains}'\n"
+        "if dns_d:\n"
+        "    subprocess.run(['python3','/scripts/workload_client.py','--mode','direct_tls','--flows','0','--dns-server','172.30.2.30','--dns-domains',dns_d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
         "def run_one(i):\n"
         "    port = 11000 + (i % 500)\n"
         "    cfg = copy.deepcopy(base)\n"
@@ -561,60 +651,72 @@ def capture_multiplex_burst(
     return pcap_host
 
 
-def build_xray_configs(keys: Dict[str, str]):
+def build_xray_configs(
+    keys: Dict[str, str],
+    port_mode: str = "high",
+    proxy_sni: str = "cdn.example.org",
+    reality_sni: str = "cdn.example.org",
+):
     uid = keys["uuid"]
     srv_ip = "172.30.2.20"
     cli_socks = [{"port": 10808, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": True}}]
     srv_out = [{"protocol": "freedom"}]
 
+    def port_of(high_port: int) -> int:
+        return 443 if port_mode == "443" else high_port
+
     scenarios = []
 
     # 1. proxy_vless_xudp (Real VLESS + TLS + XUDP UDP-over-TCP)
+    p1 = port_of(10443)
     scenarios.append(("proxy_vless_xudp", "xray", "socks_mixed", "172.30.3.30",
-        {"inbounds": [{"port": 10443, "protocol": "vless",
+        {"inbounds": [{"port": p1, "protocol": "vless",
                        "settings": {"clients": [{"id": uid}], "decryption": "none"},
                        "streamSettings": {"network": "tcp", "security": "tls",
                                           "tlsSettings": {"certificates": [{"certificateFile": "/scripts/origin.crt", "keyFile": "/scripts/origin.key"}]}}}],
          "outbounds": srv_out},
         {"inbounds": cli_socks,
          "outbounds": [{"protocol": "vless",
-                        "settings": {"vnext": [{"address": srv_ip, "port": 10443, "users": [{"id": uid, "encryption": "none"}]}]},
-                        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "cdn.example.org"}}}]}
+                        "settings": {"vnext": [{"address": srv_ip, "port": p1, "users": [{"id": uid, "encryption": "none"}]}]},
+                        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": proxy_sni}}}]}
     ))
 
     # 2. proxy_vless_reality (Real VLESS + REALITY + XTLS-Vision)
     if keys["reality_priv"] and keys["reality_pub"]:
+        p2 = port_of(10444)
         scenarios.append(("proxy_vless_reality", "xray", "socks_https", "172.30.3.30",
-            {"inbounds": [{"port": 10444, "protocol": "vless",
+            {"inbounds": [{"port": p2, "protocol": "vless",
                            "settings": {"clients": [{"id": uid, "flow": "xtls-rprx-vision"}], "decryption": "none"},
                            "streamSettings": {"network": "tcp", "security": "reality",
-                                              "realitySettings": {"dest": "172.30.3.30:8443", "serverNames": ["cdn.example.org"],
+                                              "realitySettings": {"dest": "172.30.3.30:8443", "serverNames": [reality_sni],
                                                                   "privateKey": keys["reality_priv"], "shortIds": [keys["reality_sid"]]}}}],
              "outbounds": srv_out},
             {"inbounds": cli_socks,
              "outbounds": [{"protocol": "vless",
-                            "settings": {"vnext": [{"address": srv_ip, "port": 10444, "users": [{"id": uid, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+                            "settings": {"vnext": [{"address": srv_ip, "port": p2, "users": [{"id": uid, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
                             "streamSettings": {"network": "tcp", "security": "reality",
-                                               "realitySettings": {"fingerprint": "chrome", "serverName": "cdn.example.org",
+                                               "realitySettings": {"fingerprint": "chrome", "serverName": reality_sni,
                                                                    "publicKey": keys["reality_pub"], "shortId": keys["reality_sid"]}}}]}
         ))
 
     # 3. proxy_vless_vision (Real VLESS + TLS + XTLS-Vision)
+    p3 = port_of(10445)
     scenarios.append(("proxy_vless_vision", "xray", "socks_https", "172.30.3.30",
-        {"inbounds": [{"port": 10445, "protocol": "vless",
+        {"inbounds": [{"port": p3, "protocol": "vless",
                        "settings": {"clients": [{"id": uid, "flow": "xtls-rprx-vision"}], "decryption": "none"},
                        "streamSettings": {"network": "tcp", "security": "tls",
                                           "tlsSettings": {"certificates": [{"certificateFile": "/scripts/origin.crt", "keyFile": "/scripts/origin.key"}]}}}],
          "outbounds": srv_out},
         {"inbounds": cli_socks,
          "outbounds": [{"protocol": "vless",
-                        "settings": {"vnext": [{"address": srv_ip, "port": 10445, "users": [{"id": uid, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
-                        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "cdn.example.org"}}}]}
+                        "settings": {"vnext": [{"address": srv_ip, "port": p3, "users": [{"id": uid, "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+                        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": proxy_sni}}}]}
     ))
 
     # 4. proxy_xhttp_naive (Real Xray XHTTP / SplitHTTP over TLS)
+    p4 = port_of(10446)
     scenarios.append(("proxy_xhttp_naive", "xray", "socks_http", "172.30.3.30",
-        {"inbounds": [{"port": 10446, "protocol": "vless",
+        {"inbounds": [{"port": p4, "protocol": "vless",
                        "settings": {"clients": [{"id": uid}], "decryption": "none"},
                        "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": "/xhttp-stream"},
                                           "security": "tls",
@@ -622,72 +724,77 @@ def build_xray_configs(keys: Dict[str, str]):
          "outbounds": srv_out},
         {"inbounds": cli_socks,
          "outbounds": [{"protocol": "vless",
-                        "settings": {"vnext": [{"address": srv_ip, "port": 10446, "users": [{"id": uid, "encryption": "none"}]}]},
+                        "settings": {"vnext": [{"address": srv_ip, "port": p4, "users": [{"id": uid, "encryption": "none"}]}]},
                         "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": "/xhttp-stream", "mode": "stream-up"},
-                                           "security": "tls", "tlsSettings": {"serverName": "cdn.example.org"}}}]}
+                                           "security": "tls", "tlsSettings": {"serverName": proxy_sni}}}]}
     ))
 
     # 5. proxy_trojan_nested (Real Trojan over TLS carrying nested HTTPS)
+    p5 = port_of(10447)
     scenarios.append(("proxy_trojan_nested", "xray", "socks_https", "172.30.3.30",
-        {"inbounds": [{"port": 10447, "protocol": "trojan",
+        {"inbounds": [{"port": p5, "protocol": "trojan",
                        "settings": {"clients": [{"password": keys["trojan_pass"]}]},
                        "streamSettings": {"network": "tcp", "security": "tls",
                                           "tlsSettings": {"certificates": [{"certificateFile": "/scripts/origin.crt", "keyFile": "/scripts/origin.key"}]}}}],
          "outbounds": srv_out},
         {"inbounds": cli_socks,
          "outbounds": [{"protocol": "trojan",
-                        "settings": {"servers": [{"address": srv_ip, "port": 10447, "password": keys["trojan_pass"]}]},
-                        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "cdn.example.org"}}}]}
+                        "settings": {"servers": [{"address": srv_ip, "port": p5, "password": keys["trojan_pass"]}]},
+                        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": proxy_sni}}}]}
     ))
 
     # 6. proxy_fet_stream (Real Shadowsocks-2022 TCP + UDP fully encrypted stream)
+    p6 = port_of(10838)
     scenarios.append(("proxy_fet_stream", "xray", "socks_mixed", "172.30.3.30",
-        {"inbounds": [{"port": 10838, "protocol": "shadowsocks",
+        {"inbounds": [{"port": p6, "protocol": "shadowsocks",
                        "settings": {"method": "2022-blake3-aes-128-gcm", "password": keys["ss2022_key"], "network": "tcp,udp"}}],
          "outbounds": srv_out},
         {"inbounds": cli_socks,
          "outbounds": [{"protocol": "shadowsocks",
-                        "settings": {"servers": [{"address": srv_ip, "port": 10838, "method": "2022-blake3-aes-128-gcm", "password": keys["ss2022_key"]}]}}]}
+                        "settings": {"servers": [{"address": srv_ip, "port": p6, "method": "2022-blake3-aes-128-gcm", "password": keys["ss2022_key"]}]}}]}
     ))
 
     # 7. proxy_hysteria2 (Real sing-box Hysteria 2 + Salamander obfs)
+    p7 = port_of(11443)
     scenarios.append(("proxy_hysteria2", "sing-box", "socks_mixed", "172.30.3.30",
-        {"inbounds": [{"type": "hysteria2", "listen": "0.0.0.0", "listen_port": 11443,
+        {"inbounds": [{"type": "hysteria2", "listen": "0.0.0.0", "listen_port": p7,
                        "users": [{"password": keys["hy2_pass"]}],
                        "obfs": {"type": "salamander", "password": keys["hy2_obfs"]},
                        "tls": {"enabled": True, "certificate_path": "/scripts/origin.crt", "key_path": "/scripts/origin.key"}}],
          "outbounds": [{"type": "direct"}]},
         {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 10808}],
-         "outbounds": [{"type": "hysteria2", "server": srv_ip, "server_port": 11443,
+         "outbounds": [{"type": "hysteria2", "server": srv_ip, "server_port": p7,
                         "password": keys["hy2_pass"],
                         "obfs": {"type": "salamander", "password": keys["hy2_obfs"]},
-                        "tls": {"enabled": True, "insecure": True, "server_name": "cdn.example.org"}}]}
+                        "tls": {"enabled": True, "insecure": True, "server_name": proxy_sni}}]}
     ))
 
     # 8. proxy_tuic_masque (Real sing-box TUIC v5 over QUIC + native UDP datagram)
+    p8 = port_of(11444)
     scenarios.append(("proxy_tuic_masque", "sing-box", "socks_mixed", "172.30.3.30",
-        {"inbounds": [{"type": "tuic", "listen": "0.0.0.0", "listen_port": 11444,
+        {"inbounds": [{"type": "tuic", "listen": "0.0.0.0", "listen_port": p8,
                        "users": [{"uuid": uid, "password": keys["hy2_pass"]}],
                        "congestion_control": "bbr",
                        "tls": {"enabled": True, "alpn": ["h3"], "certificate_path": "/scripts/origin.crt", "key_path": "/scripts/origin.key"}}],
          "outbounds": [{"type": "direct"}]},
         {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 10808}],
-         "outbounds": [{"type": "tuic", "server": srv_ip, "server_port": 11444,
+         "outbounds": [{"type": "tuic", "server": srv_ip, "server_port": p8,
                         "uuid": uid, "password": keys["hy2_pass"],
                         "congestion_control": "bbr", "udp_relay_mode": "native",
-                        "tls": {"enabled": True, "insecure": True, "alpn": ["h3"], "server_name": "cdn.example.org"}}]}
+                        "tls": {"enabled": True, "insecure": True, "alpn": ["h3"], "server_name": proxy_sni}}]}
     ))
 
     # 9. proxy_anytls_shadowtls (Real sing-box AnyTLS padded TLS 1.3 tunnel)
+    p9 = port_of(11445)
     scenarios.append(("proxy_anytls_shadowtls", "sing-box", "socks_https", "172.30.3.30",
-        {"inbounds": [{"type": "anytls", "listen": "0.0.0.0", "listen_port": 11445,
+        {"inbounds": [{"type": "anytls", "listen": "0.0.0.0", "listen_port": p9,
                        "users": [{"password": keys["anytls_pass"]}],
                        "tls": {"enabled": True, "certificate_path": "/scripts/origin.crt", "key_path": "/scripts/origin.key"}}],
          "outbounds": [{"type": "direct"}]},
         {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 10808}],
-         "outbounds": [{"type": "anytls", "server": srv_ip, "server_port": 11445,
+         "outbounds": [{"type": "anytls", "server": srv_ip, "server_port": p9,
                         "password": keys["anytls_pass"],
-                        "tls": {"enabled": True, "insecure": True, "server_name": "cdn.example.org"}}]}
+                        "tls": {"enabled": True, "insecure": True, "server_name": proxy_sni}}]}
     ))
 
     return scenarios
@@ -698,11 +805,32 @@ def main() -> int:
     parser.add_argument("--flows-per-scenario", type=int, default=45, help="Flows per scenario per WAN profile")
     parser.add_argument("--only", nargs="*", default=[], help="Optional subset of scenario names to run")
     parser.add_argument("--mux-burst-sessions", type=int, default=0, help="If >0, run multi-session outer-tunnel burst for multiplexed protocols")
+    parser.add_argument("--profile-preset", choices=["default", "train_p443", "blind_p443"], default="default")
+    parser.add_argument("--port-mode", choices=["high", "443"], default="high")
     parser.add_argument("--teardown", action="store_true", help="Tear down containers after capture")
     args = parser.parse_args()
     only_set = set(args.only)
 
-    print("[lab] Starting 4-container Docker dual-hop topology...", flush=True)
+    if args.profile_preset == "train_p443":
+        args.port_mode = "443"
+        proxy_sni = "edge-train.lab.net"
+        reality_sni = "origin-train.lab.net"
+        benign_snis = "web-train-1.lab.net,web-train-2.lab.net,web-train-3.lab.net,web-train-4.lab.net"
+        direct_tls_port = 443
+    elif args.profile_preset == "blind_p443":
+        args.port_mode = "443"
+        proxy_sni = "gw-blind.test.net"
+        reality_sni = "origin-blind.test.net"
+        benign_snis = "site-blind-1.test.net,site-blind-2.test.net,site-blind-3.test.net,site-blind-4.test.net"
+        direct_tls_port = 443
+    else:
+        proxy_sni = "cdn.example.org"
+        reality_sni = "cdn.example.org"
+        benign_snis = ""
+        direct_tls_port = 8443
+
+    profiles = PROFILE_PRESETS[args.profile_preset]
+    print(f"[lab] Starting 4-container Docker dual-hop topology (preset={args.profile_preset} port_mode={args.port_mode} proxy_sni={proxy_sni})...", flush=True)
     run(["docker", "compose", "-f", str(ROOT / "docker-compose.yml"), "up", "-d"])
 
     for c, t in (("ogml-client", "python3"), ("ogml-router-tap", "tcpdump"), ("ogml-proxy-server", "openssl"), ("ogml-target-echo", "python3")):
@@ -712,12 +840,12 @@ def main() -> int:
     keys = gen_certs_and_keys()
     print(f"[lab] Keys ready (REALITY pub={keys['reality_pub'][:12]}...)", flush=True)
 
-    # Start target-echo origin server (HTTPS + HTTP + UDP echo)
+    # Start target-echo origin server (DNS + HTTPS + HTTP + UDP echo)
     docker_exec("ogml-target-echo", "killall -q python3 2>/dev/null || true", check=False)
     docker_exec("ogml-target-echo", "python3 /scripts/target_origin.py >/tmp/origin.log 2>&1", detach=True)
     time.sleep(1.2)
 
-    proxy_scenarios = build_xray_configs(keys)
+    proxy_scenarios = build_xray_configs(keys, port_mode=args.port_mode, proxy_sni=proxy_sni, reality_sni=reality_sni)
     # UDP WireGuard echo responder on proxy-server:51820 for enterprise VPN WireGuard captures
     wg_echo_cmd = (
         "python3 -c 'import os,socket,struct; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
@@ -726,7 +854,7 @@ def main() -> int:
         ">/tmp/wg.log 2>&1"
     )
 
-    for prof_name, hop1, hop2 in NETEM_PROFILES:
+    for prof_name, hop1, hop2 in profiles:
         print(f"\n=== WAN Profile: {prof_name} (Hop1={hop1} | Hop2={hop2}) ===", flush=True)
         apply_netem(hop1, hop2)
 
@@ -734,10 +862,13 @@ def main() -> int:
         for scen, eng, wmode, dst, scfg, ccfg in proxy_scenarios:
             if only_set and scen not in only_set:
                 continue
+            dns_d = reality_sni if scen == "proxy_vless_reality" else proxy_sni
             if args.mux_burst_sessions > 0:
-                capture_multiplex_burst(scen, prof_name, scfg, ccfg, eng, wmode, dst, sessions=args.mux_burst_sessions)
+                capture_multiplex_burst(scen, prof_name, scfg, ccfg, eng, wmode, dst,
+                                        sessions=args.mux_burst_sessions, dns_domains=dns_d)
             else:
-                capture_scenario(scen, prof_name, scfg, ccfg, eng, wmode, dst, args.flows_per_scenario)
+                capture_scenario(scen, prof_name, scfg, ccfg, eng, wmode, dst,
+                                 args.flows_per_scenario, dns_domains=dns_d)
 
         # B. Enterprise VPNs (WireGuard UDP)
         if not only_set or "vpn_wireguard" in only_set:
@@ -752,7 +883,13 @@ def main() -> int:
             ("benign_p2p_utp", "direct_utp"),
         ):
             if not only_set or bscen in only_set:
-                capture_scenario(bscen, prof_name, None, None, "none", bwmode, "172.30.2.30", args.flows_per_scenario + 20)
+                capture_scenario(
+                    bscen, prof_name, None, None, "none", bwmode, "172.30.2.30",
+                    args.flows_per_scenario + 25,
+                    direct_tls_port=direct_tls_port,
+                    dns_domains=benign_snis if bscen == "benign_web_tls" else "",
+                    benign_snis=benign_snis if bscen == "benign_web_tls" else "",
+                )
 
     if args.teardown:
         run(["docker", "compose", "-f", str(ROOT / "docker-compose.yml"), "down"], check=False)

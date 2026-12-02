@@ -88,11 +88,15 @@ public:
         int n_cls = (req.proto == 6) ? tcp_classes_ : udp_classes_;
         int n_feat = (req.proto == 6) ? static_cast<int>(kTCPTabularDims) : static_cast<int>(kUDPTabularDims);
         if (bh != nullptr && n_cls > 1) {
+            std::array<float, kMaxTabularDims> clean{};
+            for (int i = 0; i < n_feat; ++i) {
+                clean[i] = std::isfinite(req.tab_feats[i]) ? req.tab_feats[i] : 0.0f;
+            }
             std::vector<double> out(static_cast<size_t>(n_cls), 0.0);
             int64_t out_len = 0;
             if (LGBM_BoosterPredictForMatSingleRow(
                     bh,
-                    req.tab_feats,
+                    clean.data(),
                     C_API_DTYPE_FLOAT32,
                     n_feat,
                     1,
@@ -102,7 +106,34 @@ public:
                     "num_threads=1",
                     &out_len,
                     out.data()) == 0 && out_len >= 2) {
-                return parse_class_probs(out, min_prob, min_margin);
+                GBDTOutput res = parse_class_probs(out, min_prob, min_margin);
+                // Populate top-3 per-flow SHAP-like feature attributions for audit interpretability.
+                std::vector<double> contrib(static_cast<size_t>(n_cls) * static_cast<size_t>(n_feat + 1), 0.0);
+                int64_t c_len = 0;
+                if (LGBM_BoosterPredictForMatSingleRow(
+                        bh, clean.data(), C_API_DTYPE_FLOAT32, n_feat, 1,
+                        C_API_PREDICT_CONTRIB, 0, -1, "num_threads=1", &c_len, contrib.data()) == 0) {
+                    int best_idx = 0;
+                    double best_p = -1.0;
+                    for (int c = 0; c < n_cls; ++c) {
+                        if (out[c] > best_p) { best_p = out[c]; best_idx = c; }
+                    }
+                    size_t base = static_cast<size_t>(best_idx) * static_cast<size_t>(n_feat + 1);
+                    if (base + static_cast<size_t>(n_feat) <= static_cast<size_t>(c_len)) {
+                        struct FC { uint16_t idx; float val; };
+                        std::vector<FC> top;
+                        top.reserve(static_cast<size_t>(n_feat));
+                        for (int fi = 0; fi < n_feat; ++fi) {
+                            top.push_back({static_cast<uint16_t>(fi), static_cast<float>(contrib[base + fi])});
+                        }
+                        std::partial_sort(top.begin(), top.begin() + std::min<size_t>(3, top.size()), top.end(),
+                                          [](const FC& a, const FC& b) { return std::abs(a.val) > std::abs(b.val); });
+                        for (size_t k = 0; k < 3 && k < top.size(); ++k) {
+                            res.top_features[k] = {top[k].idx, top[k].val};
+                        }
+                    }
+                }
+                return res;
             }
         }
 #endif
@@ -139,26 +170,29 @@ private:
     // booster is loaded yet (ensures consistent schema attribution and zero-crash boot).
     static GBDTOutput predict_builtin_m1(const FlowRequestWire& req, float min_prob, float min_margin) {
         GBDTOutput res{};
-        const float* f = req.tab_feats;
+        auto safe = [&](size_t idx) -> float {
+            float v = req.tab_feats[idx];
+            return std::isfinite(v) ? v : 0.0f;
+        };
 
         if (req.proto == 6) {
-            // Exact TCP indices aligned with pkg/ml/types.go TCPFeatureNames[64]:
+            // Exact TCP indices aligned with internal/ml/extractor.go sniConsistencyCode():
             // [5]=delta_cross_ms, [30]=popcount_mean, [31]=shannon_entropy,
             // [32]=first6_printable_ratio, [36]=first_byte_is_tls,
-            // [48]=sni_consistency_code (2=mismatch, 3=bare_ip), [49]=is_known_cdn,
-            // [58]=ep_duplex_asym_pairs_5m, [61]=ep_rule_suspect_hits_5m
+            // [48]=sni_consistency_code (0=consistent, 1=unknown, 2=bare_ip, 3=mismatch),
+            // [49]=is_known_cdn, [58]=ep_duplex_asym_pairs_5m, [61]=ep_rule_suspect_hits_5m
             float proxy_logit = -2.2f;
-            float delta_cross = f[5];
-            float pop = f[30];
-            float ent = f[31];
-            float first6_print = f[32];
-            float first_is_tls = f[36];
-            float sni_code = f[48];
-            float is_cdn = f[49];
-            float ep_duplex = f[58];
-            float ep_suspect = f[61];
-            bool sni_mismatch = (sni_code >= 1.5f && sni_code <= 2.5f);
-            bool sni_bare_ip  = (sni_code >= 2.5f && sni_code <= 3.5f);
+            float delta_cross = safe(5);
+            float pop = safe(30);
+            float ent = safe(31);
+            float first6_print = safe(32);
+            float first_is_tls = safe(36);
+            float sni_code = safe(48);
+            float is_cdn = safe(49);
+            float ep_duplex = safe(58);
+            float ep_suspect = safe(61);
+            bool sni_bare_ip  = (sni_code >= 1.5f && sni_code <= 2.5f);
+            bool sni_mismatch = (sni_code >= 2.5f && sni_code <= 3.5f);
 
             struct FeatContrib { uint16_t idx; float val; };
             std::vector<FeatContrib> contribs;
@@ -200,14 +234,14 @@ private:
                 res.top_features[i] = {contribs[i].idx, contribs[i].val};
             }
         } else {
-            // Exact UDP indices aligned with pkg/ml/types.go UDPFeatureNames[48]:
-            // [22]=shannon_entropy_mean, [36]=sni_consistency_code (2=mismatch),
-            // [42]=ep_distinct_dst_ports_5m, [47]=p2p_fanout_score
+            // Exact UDP indices aligned with internal/ml/extractor.go sniConsistencyCode():
+            // [22]=shannon_entropy_mean, [36]=sni_consistency_code (2=bare_ip, 3=mismatch),
+            // [42]=ep_distinct_dst_ports_5m, [47]=p2p_fanout_score (normalized [0,1])
             float proxy_logit = -2.1f;
-            float ent = f[22];
-            bool quic_mis = (f[36] >= 1.5f && f[36] <= 2.5f);
-            float ep_ports = f[42];
-            float p2p = f[47];
+            float ent = safe(22);
+            bool quic_mis = (safe(36) >= 2.5f && safe(36) <= 3.5f);
+            float ep_ports = safe(42);
+            float p2p = safe(47);
 
             struct FeatContrib { uint16_t idx; float val; };
             std::vector<FeatContrib> contribs;

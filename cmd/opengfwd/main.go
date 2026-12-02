@@ -36,6 +36,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/notify"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/routing"
+	pkgml "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/ml"
 	pkgmod "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/modifier"
 	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -63,6 +64,8 @@ func main() {
 		err = cmdValidate(args)
 	case "ctl":
 		err = cmdCtl(args)
+	case "ml-activate":
+		err = cmdMLActivate(args)
 	case "version", "-v", "--version":
 		fmt.Printf("opengfwd %s (commit=%s built=%s go=%s %s/%s)\n",
 			Version, GitCommit, BuildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH)
@@ -79,6 +82,24 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func cmdMLActivate(args []string) error {
+	fs := flag.NewFlagSet("ml-activate", flag.ContinueOnError)
+	bundlePath := fs.String("bundle", "/etc/opengfw/models/opengfw_model.ogml2", "Path to signed .ogml2 bundle")
+	pubKeyPath := fs.String("pubkey", "/etc/opengfw/models/opengfw_ml_pub.pem", "Path to Ed25519 public key PEM")
+	activeDir := fs.String("active-dir", "/var/run/opengfw-ml/active", "Target active runtime directory")
+	allowUnsigned := fs.Bool("allow-unsigned", false, "Allow activating unsigned .ogml2 bundle (dev only)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	act, err := pkgml.VerifyAndActivateBundle(*bundlePath, *pubKeyPath, *activeDir, !*allowUnsigned)
+	if err != nil {
+		return err
+	}
+	out, _ := json.MarshalIndent(act, "", "  ")
+	fmt.Println(string(out))
+	return nil
 }
 
 func usage() {
@@ -237,6 +258,12 @@ func cmdRun(args []string) error {
 	}
 
 	mlBridge := ml.NewBridge(cfg.ML, logger)
+	if rawAct, err := os.ReadFile("/var/run/opengfw-ml/active/activated.json"); err == nil {
+		var act pkgml.ActivatedBundle
+		if json.Unmarshal(rawAct, &act) == nil && act.BundleSHA256 != "" {
+			mlBridge.SetBundleMetadata(act.BundleSHA256, act.Version)
+		}
+	}
 	ml.SetDefaultBridge(mlBridge)
 	defer mlBridge.Close()
 

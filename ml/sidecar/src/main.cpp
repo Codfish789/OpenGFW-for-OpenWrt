@@ -49,8 +49,11 @@ struct SidecarConfig {
     std::string tcp_lgb_path     = "";
     std::string udp_lgb_path     = "";
     std::string onnx_model_path  = "";
+    std::string osr_centroids    = "";
+    std::string golden_file      = "";
     std::string local_benign_txt = "/etc/opengfw/ml_local_benign.list";
-    std::string model_version    = "opengfw-ml-v2.0-m1";
+    std::string model_version    = "opengfw-ml-v2.1-m2";
+    std::string escalate_policy  = "gray_only"; // "gray_only" (recommended) | "mid_plus_gray"
     ogml::ActiveTier active_tier = ogml::ActiveTier::M1;
     float min_prob               = 0.90f;
     float min_margin             = 0.25f;
@@ -111,7 +114,17 @@ ogml::FlowResponseWire infer_single(
     resp.stream_id   = req.stream_id;
     resp.window_id   = req.window_id;
     resp.active_tier = static_cast<uint8_t>(ogml::ActiveTier::M1);
-    resp.flags       = req.flags & 1U;
+    uint8_t bflags = static_cast<uint8_t>(req.flags & 1U);
+    const bool has_lgb = gbdt.has_native_model(req.proto);
+    const bool has_onnx = onnx.is_loaded();
+    const bool has_osr = osr.has_centroids();
+    const bool needs_onnx = static_cast<uint8_t>(cfg.active_tier) >= static_cast<uint8_t>(ogml::ActiveTier::M2);
+    const bool degraded = (!has_lgb) || (needs_onnx && !has_onnx);
+    if (has_lgb)  bflags |= 0x02U;
+    if (has_onnx) bflags |= 0x04U;
+    if (has_osr)  bflags |= 0x08U;
+    if (degraded) bflags |= 0x10U;
+    resp.flags = bflags;
     ogml::write_cstr(resp.model_version, sizeof(resp.model_version), cfg.model_version);
 
     // 1. On-Device Adaptation: admin-marked local benign endpoints never false-positive.
@@ -141,10 +154,14 @@ ogml::FlowResponseWire infer_single(
     for (int i = 0; i < 3; ++i) resp.top_features[i] = m1.top_features[i];
     resp.modality_weights[2] = 1.0f;
 
-    // 4. Tier-2b escalation to M2/M3/M4 ONLY when configured AND M1 is in gray zone.
+    // 4. Tier-2b escalation to M2/M3/M4 governed by explicit --escalate-policy.
+    //    Default "gray_only" escalates ONLY ambiguous M1 gray-zone windows (avoiding unnecessary
+    //    50%+ CPU escalation on Mid+ windows that M1 already classified with high confidence).
     std::array<float, 16> emb{};
+    const bool escalate_mid = (cfg.escalate_policy == "mid_plus_gray") &&
+                              (req.window_id >= static_cast<uint8_t>(ogml::WindowID::Mid));
     if (static_cast<uint8_t>(cfg.active_tier) >= static_cast<uint8_t>(ogml::ActiveTier::M2) &&
-        (m1.escalate || req.window_id >= static_cast<uint8_t>(ogml::WindowID::Mid))) {
+        (m1.escalate || escalate_mid)) {
         std::vector<ogml::FlowRequestWire> b{req};
         std::vector<std::array<float, 16>> g{g_feat};
         auto nn = onnx.infer_batch(b, g);
@@ -196,18 +213,82 @@ SidecarConfig parse_args(int argc, char** argv) {
         else if (a == "--tcp-lgb") cfg.tcp_lgb_path = next();
         else if (a == "--udp-lgb") cfg.udp_lgb_path = next();
         else if (a == "--onnx") cfg.onnx_model_path = next();
+        else if (a == "--osr-centroids") cfg.osr_centroids = next();
+        else if (a == "--model-version") cfg.model_version = next();
+        else if (a == "--escalate-policy") cfg.escalate_policy = next();
+        else if (a == "--verify-golden") cfg.golden_file = next();
         else if (a == "--benign-list") cfg.local_benign_txt = next();
         else if (a == "--tier") {
             auto t = next();
-            if (t == "m2") cfg.active_tier = ogml::ActiveTier::M2;
-            else if (t == "m3") cfg.active_tier = ogml::ActiveTier::M3;
-            else if (t == "m4") cfg.active_tier = ogml::ActiveTier::M4;
+            if (t == "m2" || t == "M2") cfg.active_tier = ogml::ActiveTier::M2;
+            else if (t == "m3" || t == "M3") cfg.active_tier = ogml::ActiveTier::M3;
+            else if (t == "m4" || t == "M4") cfg.active_tier = ogml::ActiveTier::M4;
             else cfg.active_tier = ogml::ActiveTier::M1;
         } else if (a == "--min-prob") cfg.min_prob = std::stof(next());
         else if (a == "--min-margin") cfg.min_margin = std::stof(next());
         else if (a == "--osr-threshold") cfg.osr_threshold = std::stof(next());
     }
     return cfg;
+}
+
+// Runs fixed-vector parity verification against golden_parity.tsv (packed inside .ogml2)
+// so operators on target IPQ9570 hardware can prove identical LightGBM + ONNX outputs!
+// Format per line:
+//   <name> <proto> <window_id> <expected_family_id> <expected_prob> <prob_tol> <seq_len> <tab0..tab63> <seq0_0..seq63_7>
+int run_golden_verification(
+    const SidecarConfig& cfg,
+    ogml::GBDTEngine& gbdt,
+    ogml::ONNXEngine& onnx,
+    ogml::EndpointGraphStore& graph,
+    ogml::OSRPrototypeRegistry& osr) {
+    std::ifstream ifs(cfg.golden_file);
+    if (!ifs.is_open()) {
+        std::cerr << "[opengfw-ml] golden verify failed: cannot open " << cfg.golden_file << "\n";
+        return 2;
+    }
+    int total = 0, passed = 0;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        std::string name;
+        int proto = 6, win = 1, exp_fam = 0, seq_len = 0;
+        float exp_prob = 0.0f, tol = 0.05f;
+        if (!(iss >> name >> proto >> win >> exp_fam >> exp_prob >> tol >> seq_len)) continue;
+        ogml::FlowRequestWire req{};
+        req.magic = ogml::kWireMagic;
+        req.version = ogml::kWireVersion;
+        req.size = static_cast<uint16_t>(ogml::kRequestWireSize);
+        req.stream_id = static_cast<uint64_t>(total + 1);
+        req.proto = static_cast<uint8_t>(proto);
+        req.window_id = static_cast<uint8_t>(win);
+        req.seq_len = static_cast<uint16_t>(std::clamp(seq_len, 0, static_cast<int>(ogml::kMaxSeqSteps)));
+        for (size_t i = 0; i < ogml::kMaxTabularDims; ++i) {
+            if (!(iss >> req.tab_feats[i])) req.tab_feats[i] = 0.0f;
+        }
+        for (size_t t = 0; t < ogml::kMaxSeqSteps; ++t) {
+            for (size_t d = 0; d < ogml::kSeqStepDims; ++d) {
+                if (!(iss >> req.seq_feats[t][d])) req.seq_feats[t][d] = 0.0f;
+            }
+        }
+        auto resp = infer_single(req, cfg, gbdt, onnx, graph, osr);
+        total++;
+        float diff = std::abs(resp.prob - exp_prob);
+        bool fam_ok = (static_cast<int>(resp.family_id) == exp_fam);
+        bool prob_ok = (diff <= tol);
+        if (fam_ok && prob_ok) {
+            passed++;
+            std::cout << "[golden] PASS " << name << " fam=" << resp.family_id
+                      << " prob=" << resp.prob << " (exp=" << exp_prob << ", diff=" << diff << ")\n";
+        } else {
+            std::cerr << "[golden] FAIL " << name << " got_fam=" << resp.family_id
+                      << " exp_fam=" << exp_fam << " got_prob=" << resp.prob
+                      << " exp_prob=" << exp_prob << " tol=" << tol
+                      << " flags=0x" << std::hex << static_cast<int>(resp.flags) << std::dec << "\n";
+        }
+    }
+    std::cout << "[golden] summary: " << passed << "/" << total << " passed\n";
+    return (total > 0 && passed == total) ? 0 : 2;
 }
 
 } // namespace
@@ -233,9 +314,20 @@ int main(int argc, char** argv) {
     ogml::EndpointGraphStore graph;
     ogml::OSRPrototypeRegistry osr;
 
-    gbdt.load_models(cfg.tcp_lgb_path, cfg.udp_lgb_path);
-    onnx.load(cfg.onnx_model_path, cfg.active_tier);
+    bool lgb_ok = gbdt.load_models(cfg.tcp_lgb_path, cfg.udp_lgb_path);
+    bool onnx_ok = onnx.load(cfg.onnx_model_path, cfg.active_tier);
+    bool osr_ok = osr.load_centroids(cfg.osr_centroids);
     osr.load_local_benign(cfg.local_benign_txt);
+
+    std::cout << "[opengfw-ml] backends: lgb=" << (lgb_ok ? "native" : "fallback")
+              << " onnx=" << (onnx_ok ? "native" : "disabled")
+              << " osr_centroids=" << (osr_ok ? "loaded" : "fallback")
+              << " escalate=" << cfg.escalate_policy
+              << " tier=m" << static_cast<int>(cfg.active_tier) << "\n";
+
+    if (!cfg.golden_file.empty()) {
+        return run_golden_verification(cfg, gbdt, onnx, graph, osr);
+    }
 
 #ifdef __linux__
     pin_process_to_cores(cfg.pin_cpu_start, cfg.pin_cpu_end);
@@ -268,8 +360,9 @@ int main(int argc, char** argv) {
         if (g_reload.exchange(false)) {
             gbdt.load_models(cfg.tcp_lgb_path, cfg.udp_lgb_path);
             onnx.load(cfg.onnx_model_path, cfg.active_tier);
+            osr.load_centroids(cfg.osr_centroids);
             osr.load_local_benign(cfg.local_benign_txt);
-            std::cout << "[opengfw-ml] reloaded models and local benign prototypes\n";
+            std::cout << "[opengfw-ml] reloaded models, centroids, and local benign prototypes\n";
         }
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;

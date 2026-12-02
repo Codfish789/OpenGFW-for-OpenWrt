@@ -181,11 +181,17 @@ func (s *wgStream) tryAmneziaWG(dir pkganalyzer.Direction, p []byte) (*protocol.
 	if len(p) < 92 || len(p) > 1280 {
 		return nil, false
 	}
-	// Skip QUIC Long Header (RFC 9000 v1 / v2) and DTLS handshakes.
+	// Skip QUIC Long Header (RFC 9000 v1 / v2), DTLS, STUN, RTP/SRTP, and BitTorrent uTP.
 	if (p[0]&0x80) != 0 && len(p) >= 6 &&
 		((p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x01) ||
 			(p[1] == 0x6b && p[2] == 0x33 && p[3] == 0x43 && p[4] == 0xcf)) {
 		return nil, true
+	}
+	if p[0] >= 0x14 && p[0] <= 0x17 && p[1] == 0xfe && (p[2] == 0xff || p[2] == 0xfd) {
+		return nil, true // DTLS
+	}
+	if len(p) >= 20 && p[4] == 0x21 && p[5] == 0x12 && p[6] == 0xa4 && p[7] == 0x42 {
+		return nil, true // STUN / TURN
 	}
 	if dir == pkganalyzer.DirClientToServer && len(p) >= 148 {
 		s1 := len(p) - 148

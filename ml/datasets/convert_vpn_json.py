@@ -24,7 +24,8 @@ def parse_ts_ms(s: str) -> float:
 
 def convert_dir(raw_dir: Path, out_dir: Path, pkts_per_slice: int = 36, max_slices_per_file: int = 600) -> Dict[str, Tuple[Path, str]]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    grouped: Dict[str, List[Tuple[str, str, int, int, List[List[float]]]]] = {}
+    grouped: Dict[str, List[Tuple[str, str, str, int, int, List[List[float]]]]] = {}
+    raw_flow_counts: Dict[str, int] = {}
 
     for jf in sorted(raw_dir.glob("*.json")):
         low = jf.name.lower()
@@ -53,6 +54,8 @@ def convert_dir(raw_dir: Path, out_dir: Path, pkts_per_slice: int = 36, max_slic
             if len(xpkts) < 6:
                 continue
 
+            orig_flow_id = f"zenodo_{jf.stem}_raw{fi}"
+            emitted_for_flow = False
             for start in range(0, len(xpkts) - 5, pkts_per_slice):
                 if slices >= max_slices_per_file:
                     break
@@ -68,30 +71,37 @@ def convert_dir(raw_dir: Path, out_dir: Path, pkts_per_slice: int = 36, max_slic
                     total_b = int(pkt.get("bytes") or 128)
                     n_p = max(1, int(pkt.get("packets") or 1))
                     avg_sz = max(32, min(1440, total_b // n_p))
-                    # Infer bidirectional direction alternation from packet size asymmetry + burst cadence
                     d = 1 if (idx % 3 == 0 or avg_sz < 240) else -1
                     iats.append(round(iat, 2))
                     dirs.append(d)
                     sizes.append(avg_sz)
                 grouped.setdefault(fam, []).append((
                     f"{fam}_{app_tag}_{fi}_{start}",
+                    orig_flow_id,
                     f"{fam}_{app_tag}",
                     proto_num,
                     dst_port,
                     [iats, dirs, sizes],
                 ))
                 slices += 1
+                emitted_for_flow = True
+            if emitted_for_flow:
+                raw_flow_counts[fam] = raw_flow_counts.get(fam, 0) + 1
 
     outputs: Dict[str, Tuple[Path, str]] = {}
     for fam, rows in grouped.items():
         out_csv = out_dir / f"zenodo_{fam}.csv.gz"
         with gzip.open(out_csv, "wt", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["ID", "PROTOCOL", "DST_PORT", "APP", "CATEGORY", "PPI"])
-            for rid, app, pnum, dport, ppi in rows:
-                w.writerow([rid, pnum, dport, app, "VPN", json.dumps(ppi)])
+            w.writerow(["ID", "ORIG_FLOW_ID", "PROTOCOL", "DST_PORT", "APP", "CATEGORY", "PPI"])
+            for rid, orig_fid, app, pnum, dport, ppi in rows:
+                w.writerow([rid, orig_fid, pnum, dport, app, "VPN", json.dumps(ppi)])
         outputs[fam] = (out_csv, str(len(rows)))
-        print(f"[convert_vpn_json] {fam}: {len(rows)} real VPN slices -> {out_csv}", flush=True)
+        print(
+            f"[convert_vpn_json] {fam}: raw_flows={raw_flow_counts.get(fam, 0)} "
+            f"slices={len(rows)} -> {out_csv}",
+            flush=True,
+        )
     return outputs
 
 

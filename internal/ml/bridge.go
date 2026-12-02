@@ -3,6 +3,7 @@
 package ml
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,7 +11,11 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,24 +49,36 @@ type Bridge struct {
 	started  atomic.Bool
 
 	// Sidecar connection state (Fail-Open if disconnected).
-	sidecarOK    atomic.Bool
-	modelVersion atomic.Value // string
+	sidecarOK      atomic.Bool
+	modelVersion   atomic.Value // string
+	backendName    atomic.Value // string
+	degradedFlag   atomic.Bool
+	degradedReason atomic.Value // string
+	bundleSHA256   atomic.Value // string
+
+	// Per-stream async post-score callbacks (enables early-release & 5% holdout in streaming mode).
+	cbMu      sync.RWMutex
+	streamCBs map[uint64]func(pkgml.Prediction)
 
 	// Local benign prototype store (1-click LuCI adaptation without retraining).
 	protoMu    sync.RWMutex
 	prototypes map[uint64]string // endpointHash -> note
 
-	// Telemetry counters for IPQ9570 gating & shadow holdout evaluation.
-	windowsSubmitted   atomic.Uint64
-	windowsCompleted   atomic.Uint64
-	windowsDropped     atomic.Uint64
-	realtimeTimeouts   atomic.Uint64
-	classifiedCount    atomic.Uint64
-	abstainCount       atomic.Uint64
-	novelCount         atomic.Uint64
-	earlyReleasedFlows atomic.Uint64
-	holdoutProbedFlows atomic.Uint64
-	holdoutLateFlips   atomic.Uint64
+	// Telemetry counters for IPQ9570 gating, cascade cost & shadow blast-radius evaluation.
+	windowsSubmitted         atomic.Uint64
+	windowsCompleted         atomic.Uint64
+	windowsDropped           atomic.Uint64
+	realtimeTimeouts         atomic.Uint64
+	m2Escalations            atomic.Uint64
+	classifiedCount          atomic.Uint64
+	abstainCount             atomic.Uint64
+	novelCount               atomic.Uint64
+	earlyReleasedFlows       atomic.Uint64
+	holdoutProbedFlows       atomic.Uint64
+	holdoutLateFlips         atomic.Uint64
+	shadowBlastEvents        atomic.Uint64
+	shadowBlastMaxFlows      atomic.Uint64
+	shadowBlastTotalFlows    atomic.Uint64
 
 	statMu         sync.Mutex
 	bytesRing      [quantileRingSize]uint64
@@ -86,10 +103,95 @@ func NewBridge(cfg config.MLConfig, logger *slog.Logger) *Bridge {
 		logger:     logger,
 		streamCh:   make(chan streamJob, defaultStreamQueueCap),
 		stopCh:     make(chan struct{}),
+		streamCBs:  make(map[uint64]func(pkgml.Prediction), 256),
 		prototypes: make(map[uint64]string, 64),
 	}
 	b.modelVersion.Store("builtin-m1-fallback")
+	b.backendName.Store("builtin-fallback")
+	b.degradedFlag.Store(true)
+	b.degradedReason.Store("sidecar_not_connected")
+	b.bundleSHA256.Store("")
+	b.loadPrototypes(cfg.PrototypeFile)
 	return b
+}
+
+func (b *Bridge) loadPrototypes(path string) {
+	if path == "" {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	b.protoMu.Lock()
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if h, err := strconv.ParseUint(fields[0], 0, 64); err == nil && h != 0 && len(b.prototypes) < 256 {
+			note := "persisted"
+			if idx := strings.IndexByte(line, '#'); idx >= 0 {
+				note = strings.TrimSpace(line[idx+1:])
+			}
+			b.prototypes[h] = note
+		}
+	}
+	b.protoMu.Unlock()
+}
+
+// RegisterStreamCallback attaches a per-stream async post-score hook (for streaming early-release).
+func (b *Bridge) RegisterStreamCallback(streamID uint64, fn func(pkgml.Prediction)) {
+	if streamID == 0 || fn == nil {
+		return
+	}
+	b.cbMu.Lock()
+	if len(b.streamCBs) < 16384 {
+		b.streamCBs[streamID] = fn
+	}
+	b.cbMu.Unlock()
+}
+
+// UnregisterStreamCallback removes a closed stream's async post-score hook.
+func (b *Bridge) UnregisterStreamCallback(streamID uint64) {
+	if streamID == 0 {
+		return
+	}
+	b.cbMu.Lock()
+	delete(b.streamCBs, streamID)
+	b.cbMu.Unlock()
+}
+
+// SetBundleMetadata records the verified active .ogml2 bundle hash and version.
+func (b *Bridge) SetBundleMetadata(sha256Hex, version string) {
+	if sha256Hex != "" {
+		b.bundleSHA256.Store(sha256Hex)
+	}
+	if version != "" {
+		b.modelVersion.Store(version)
+	}
+}
+
+// RecordShadowBlastRadius tracks how many OTHER distinct active connections to the same DstIP
+// would have been collaterally impacted by a 10-minute whole-IP block during Shadow observation.
+func (b *Bridge) RecordShadowBlastRadius(otherFlows uint64) {
+	b.shadowBlastEvents.Add(1)
+	b.shadowBlastTotalFlows.Add(otherFlows)
+	for {
+		cur := b.shadowBlastMaxFlows.Load()
+		if otherFlows <= cur {
+			break
+		}
+		if b.shadowBlastMaxFlows.CompareAndSwap(cur, otherFlows) {
+			break
+		}
+	}
 }
 
 // SetAsyncHandler registers the callback invoked when streaming predictions arrive.
@@ -113,32 +215,41 @@ func (b *Bridge) UpdateConfig(cfg config.MLConfig) {
 	b.mu.Unlock()
 }
 
-// Start launches the non-blocking streaming inference dispatcher goroutine.
+// Start launches non-blocking streaming inference dispatcher workers (2 concurrent workers
+// so escalated M2 neural inferences never head-of-line block M1 fast-path requests).
 func (b *Bridge) Start(ctx context.Context) {
 	if !b.started.CompareAndSwap(false, true) {
 		return
 	}
-	b.wg.Add(1)
-	go func() {
-		defer b.wg.Done()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-b.stopCh:
-				return
-			case job := <-b.streamCh:
-				pred := b.executeRequest(job.req, 250*time.Millisecond)
-				b.recordPredictionStats(pred)
-				b.mu.RLock()
-				h := b.handler
-				b.mu.RUnlock()
-				if h != nil {
-					h(pred)
+	for w := 0; w < 2; w++ {
+		b.wg.Add(1)
+		go func() {
+			defer b.wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-b.stopCh:
+					return
+				case job := <-b.streamCh:
+					pred := b.executeRequest(job.req, 250*time.Millisecond)
+					b.recordPredictionStats(pred)
+					b.cbMu.RLock()
+					cb := b.streamCBs[pred.StreamID]
+					b.cbMu.RUnlock()
+					if cb != nil {
+						cb(pred)
+					}
+					b.mu.RLock()
+					h := b.handler
+					b.mu.RUnlock()
+					if h != nil {
+						h(pred)
+					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 }
 
 // Close gracefully stops background streaming workers.
@@ -194,13 +305,38 @@ func (b *Bridge) InferRealtime(req pkgml.FlowRequest) pkgml.Prediction {
 	return pred
 }
 
-// AddLocalBenignPrototype registers an endpoint hash as locally benign (On-Device Adaptation).
+// AddLocalBenignPrototype registers an endpoint hash as locally benign (On-Device Adaptation)
+// and persists it to cfg.PrototypeFile (when configured) so restarts and opengfw-ml stay in sync.
 func (b *Bridge) AddLocalBenignPrototype(endpointHash uint64, note string) {
 	b.protoMu.Lock()
 	if len(b.prototypes) < 256 {
 		b.prototypes[endpointHash] = note
 	}
+	snapshot := make(map[uint64]string, len(b.prototypes))
+	for k, v := range b.prototypes {
+		snapshot[k] = v
+	}
 	b.protoMu.Unlock()
+
+	path := b.Config().PrototypeFile
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("# OpenGFW local benign endpoint prototypes (read by opengfwd and opengfw-ml)\n")
+	keys := make([]uint64, 0, len(snapshot))
+	for k := range snapshot {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	for _, k := range keys {
+		cleanNote := strings.ReplaceAll(strings.ReplaceAll(snapshot[k], "\n", " "), "\r", " ")
+		fmt.Fprintf(&sb, "0x%x # %s\n", k, cleanNote)
+	}
+	_ = os.WriteFile(path, []byte(sb.String()), 0o600)
 }
 
 // IsLocalBenignPrototype reports whether endpointHash was marked benign locally by the admin.
@@ -235,35 +371,46 @@ func (b *Bridge) Telemetry() pkgml.TelemetrySnapshot {
 		dropRate = float64(drop) / float64(sub)
 	}
 	mv, _ := b.modelVersion.Load().(string)
+	bn, _ := b.backendName.Load().(string)
+	dr, _ := b.degradedReason.Load().(string)
+	bsha, _ := b.bundleSHA256.Load().(string)
 	b.protoMu.RLock()
 	protoCnt := len(b.prototypes)
 	b.protoMu.RUnlock()
 
 	p50B, p95B, p99B, p50L, p99L := b.computeQuantiles()
 	return pkgml.TelemetrySnapshot{
-		Mode:                  cfg.Mode,
-		Shadow:                cfg.Shadow,
-		ActiveTier:            cfg.ActiveTier,
-		SidecarConnected:      b.sidecarOK.Load(),
-		ModelVersion:          mv,
-		SchemaHash:            fmt.Sprintf("0x%016x", pkgml.ComputeSchemaHash()),
-		WindowsSubmitted:      sub,
-		WindowsCompleted:      b.windowsCompleted.Load(),
-		WindowsDropped:        drop,
-		WindowDropRate:        dropRate,
-		RealtimeTimeouts:      b.realtimeTimeouts.Load(),
-		ClassifiedCount:       b.classifiedCount.Load(),
-		AbstainCount:          b.abstainCount.Load(),
-		NovelCount:            b.novelCount.Load(),
-		EarlyReleasedFlows:    b.earlyReleasedFlows.Load(),
-		HoldoutProbedFlows:    b.holdoutProbedFlows.Load(),
-		HoldoutLateFlips:      b.holdoutLateFlips.Load(),
-		BytesBeforeVerdictP50: p50B,
-		BytesBeforeVerdictP95: p95B,
-		BytesBeforeVerdictP99: p99B,
-		InferenceLatencyP50US: p50L,
-		InferenceLatencyP99US: p99L,
-		LocalBenignPrototypes: protoCnt,
+		Mode:                        cfg.Mode,
+		Shadow:                      cfg.Shadow,
+		ActiveTier:                  cfg.ActiveTier.Normalize(),
+		SidecarConnected:            b.sidecarOK.Load(),
+		Backend:                     bn,
+		Degraded:                    b.degradedFlag.Load(),
+		DegradedReason:              dr,
+		BundleSHA256:                bsha,
+		ModelVersion:                mv,
+		SchemaHash:                  fmt.Sprintf("0x%016x", pkgml.ComputeSchemaHash()),
+		WindowsSubmitted:            sub,
+		WindowsCompleted:            b.windowsCompleted.Load(),
+		WindowsDropped:              drop,
+		WindowDropRate:              dropRate,
+		RealtimeTimeouts:            b.realtimeTimeouts.Load(),
+		M2Escalations:               b.m2Escalations.Load(),
+		ClassifiedCount:             b.classifiedCount.Load(),
+		AbstainCount:                b.abstainCount.Load(),
+		NovelCount:                  b.novelCount.Load(),
+		EarlyReleasedFlows:          b.earlyReleasedFlows.Load(),
+		HoldoutProbedFlows:          b.holdoutProbedFlows.Load(),
+		HoldoutLateFlips:            b.holdoutLateFlips.Load(),
+		ShadowBlastRadiusEvents:     b.shadowBlastEvents.Load(),
+		ShadowBlastRadiusMaxFlows:   b.shadowBlastMaxFlows.Load(),
+		ShadowBlastRadiusTotalFlows: b.shadowBlastTotalFlows.Load(),
+		BytesBeforeVerdictP50:       p50B,
+		BytesBeforeVerdictP95:       p95B,
+		BytesBeforeVerdictP99:       p99B,
+		InferenceLatencyP50US:       p50L,
+		InferenceLatencyP99US:       p99L,
+		LocalBenignPrototypes:       protoCnt,
 	}
 }
 
@@ -298,12 +445,16 @@ func (b *Bridge) executeRequest(req pkgml.FlowRequest, timeout time.Duration) pk
 			if pred.ModelVersion != "" {
 				b.modelVersion.Store(pred.ModelVersion)
 			}
+			b.updateBackendState(pred.BackendFlags)
 			pred.PayloadPkts = req.PayloadPkts
 			pred.BytesBeforeVerdict = req.BytesForwarded
 			pred.HoldoutProbe = (req.Flags & 1) != 0
 			return b.applyAbstainAndOSRGuards(pred, cfg)
 		} else {
 			b.sidecarOK.Store(false)
+			b.backendName.Store("builtin-fallback")
+			b.degradedFlag.Store(true)
+			b.degradedReason.Store("sidecar_unreachable")
 			if errors.Is(err, context.DeadlineExceeded) || isNetTimeout(err) {
 				b.realtimeTimeouts.Add(1)
 				if req.Priority == 1 {
@@ -407,7 +558,6 @@ func evaluateBuiltinM1(req pkgml.FlowRequest) pkgml.Prediction {
 		// TCP M1 baseline signals:
 		sniCode := f[48]      // 0=consistent, 2=bare_ip, 3=mismatch
 		isCDN := f[49] > 0.5
-		hasECH := f[43] > 0.5
 		hasPSK := f[44] > 0.5
 		certBytes := f[45]
 		ratioAT := f[4]       // A_RTT / T_RTT (NDSS'25)
@@ -418,7 +568,8 @@ func evaluateBuiltinM1(req pkgml.FlowRequest) pkgml.Prediction {
 		ent := f[31]
 		isTLS := f[36] > 0.5
 
-		if hasECH || (isCDN && sniCode == 0) {
+		// Do NOT blindly exempt GREASE ECH (0xfe0d) when SNI mismatches; only trust CDN + DNS-consistent SNI!
+		if isCDN && sniCode == 0 {
 			pred.Status = pkgml.StatusClassified
 			pred.Family = pkgml.FamilyBenignWebTLS
 			pred.FamilyName = pred.Family.String()
@@ -431,7 +582,7 @@ func evaluateBuiltinM1(req pkgml.FlowRequest) pkgml.Prediction {
 			return pred
 		}
 
-		// Forged small TLS 1.3 cert flight + non-PSK + bare/mismatch SNI -> proxy_vless_reality
+		// Forged small TLS 1.3 cert flight + non-PSK + mismatch/bare-IP SNI -> proxy_vless_reality
 		if !hasPSK && !isNaN32(certBytes) && certBytes >= 180 && certBytes <= 820 && sniCode >= 2 {
 			pred.Status = pkgml.StatusClassified
 			pred.Family = pkgml.FamilyProxyVLESSReality
@@ -508,7 +659,9 @@ func evaluateBuiltinM1(req pkgml.FlowRequest) pkgml.Prediction {
 		pred.TopFeatures = "quic_has_datagram:+2.20,sni_consistency_code:+1.70"
 		return pred
 	}
-	if !isNaN32(mod16) && mod16 >= 0.95 && !isNaN32(entMean) && entMean >= 7.0 && f[39] != 1 {
+	if !isNaN32(mod16) && mod16 >= 0.95 && !isNaN32(entMean) && entMean >= 7.0 && f[39] != 1 && f[26] <= 0.15 {
+		// Require low first-byte uniqueness (WireGuard Type 1/2/4 headers) so AES-padded UDP proxies
+		// with random first bytes are NOT misclassified as enterprise WireGuard!
 		// Recognized cleanly as VPN WireGuard (policy layer decides allow/route/block!).
 		pred.Status = pkgml.StatusClassified
 		pred.Family = pkgml.FamilyVPNWireGuard
@@ -532,8 +685,40 @@ func evaluateBuiltinM1(req pkgml.FlowRequest) pkgml.Prediction {
 	return pred
 }
 
+func (b *Bridge) updateBackendState(flags uint8) {
+	hasLGB := (flags & (1 << 1)) != 0
+	hasONNX := (flags & (1 << 2)) != 0
+	degraded := (flags & (1 << 4)) != 0
+	switch {
+	case hasLGB && hasONNX:
+		b.backendName.Store("lightgbm+onnxruntime")
+	case hasLGB:
+		b.backendName.Store("lightgbm-only")
+	case hasONNX:
+		b.backendName.Store("onnxruntime-only")
+	default:
+		b.backendName.Store("sidecar-builtin-fallback")
+		degraded = true
+	}
+	b.degradedFlag.Store(degraded)
+	if degraded {
+		if !hasLGB && !hasONNX {
+			b.degradedReason.Store("sidecar_compiled_without_lgb_or_onnx")
+		} else if !hasONNX {
+			b.degradedReason.Store("onnx_model_not_loaded")
+		} else {
+			b.degradedReason.Store("sidecar_degraded")
+		}
+	} else {
+		b.degradedReason.Store("")
+	}
+}
+
 func (b *Bridge) recordPredictionStats(pred pkgml.Prediction) {
 	b.windowsCompleted.Add(1)
+	if pred.ActiveTier == pkgml.TierM2 || pred.ActiveTier == pkgml.TierM3 || pred.ActiveTier == pkgml.TierM4 {
+		b.m2Escalations.Add(1)
+	}
 	switch pred.Status {
 	case pkgml.StatusClassified:
 		b.classifiedCount.Add(1)

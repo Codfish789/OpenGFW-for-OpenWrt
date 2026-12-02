@@ -1,0 +1,1285 @@
+{
+  "test_split_counts": {
+    "raw_flows": 16955,
+    "sessions": 6,
+    "site_groups": 236,
+    "connections": 18212,
+    "pcap_connections": 946,
+    "csv_connections": 17266,
+    "windows": 37789,
+    "by_source": {
+      "cesnet": {
+        "raw_flows": 16000,
+        "sessions": 2,
+        "connections": 16000,
+        "windows": 32427
+      },
+      "docker": {
+        "raw_flows": 946,
+        "sessions": 1,
+        "connections": 946,
+        "windows": 2826
+      },
+      "zenodo": {
+        "raw_flows": 9,
+        "sessions": 3,
+        "connections": 1266,
+        "windows": 2536
+      }
+    }
+  },
+  "thresholds": {
+    "min_prob": 0.9,
+    "min_margin": 0.25,
+    "osr_threshold": 2.5
+  },
+  "strategies": {
+    "m1_only": {
+      "total_connections": 18212,
+      "proxy_tp": 450,
+      "proxy_tpr": 0.99778,
+      "benign_fp": 0,
+      "benign_fpr": 0.0,
+      "cp95_upper_bound": 0.000169,
+      "vpn_recognized_strict": 1304,
+      "vpn_strict_rate": 0.99847,
+      "abstain_conns": 2,
+      "novel_conns": 0,
+      "ece": 0.011781,
+      "m2_window_calls": 0,
+      "m2_window_call_pct": 0.0,
+      "per_1k_conns": {
+        "delta_proxy_tp_vs_m1": 0.0,
+        "delta_vpn_strict_vs_m1": 0.0,
+        "delta_fp_vs_m1": 0.0,
+        "abstain_per_1k": 0.11,
+        "novel_per_1k": 0.0,
+        "m2_calls_per_1k": 0.0,
+        "host_cpu_ms_per_1k": 77.19
+      }
+    },
+    "m1_plus_m2_gray_only": {
+      "total_connections": 18212,
+      "proxy_tp": 451,
+      "proxy_tpr": 1.0,
+      "benign_fp": 0,
+      "benign_fpr": 0.0,
+      "cp95_upper_bound": 0.000169,
+      "vpn_recognized_strict": 1305,
+      "vpn_strict_rate": 0.99923,
+      "abstain_conns": 0,
+      "novel_conns": 3,
+      "ece": 0.011711,
+      "m2_window_calls": 25,
+      "m2_window_call_pct": 0.07,
+      "per_1k_conns": {
+        "delta_proxy_tp_vs_m1": 0.05,
+        "delta_vpn_strict_vs_m1": 0.05,
+        "delta_fp_vs_m1": 0.0,
+        "abstain_per_1k": 0.0,
+        "novel_per_1k": 0.16,
+        "m2_calls_per_1k": 1.4,
+        "host_cpu_ms_per_1k": 78.84
+      }
+    },
+    "m1_plus_m2_mid_plus_gray": {
+      "total_connections": 18212,
+      "proxy_tp": 451,
+      "proxy_tpr": 1.0,
+      "benign_fp": 0,
+      "benign_fpr": 0.0,
+      "cp95_upper_bound": 0.000169,
+      "vpn_recognized_strict": 1305,
+      "vpn_strict_rate": 0.99923,
+      "abstain_conns": 0,
+      "novel_conns": 6,
+      "ece": 0.011464,
+      "m2_window_calls": 19959,
+      "m2_window_call_pct": 52.82,
+      "per_1k_conns": {
+        "delta_proxy_tp_vs_m1": 0.05,
+        "delta_vpn_strict_vs_m1": 0.05,
+        "delta_fp_vs_m1": 0.0,
+        "abstain_per_1k": 0.0,
+        "novel_per_1k": 0.33,
+        "m2_calls_per_1k": 1095.9,
+        "host_cpu_ms_per_1k": 1666.05
+      }
+    },
+    "m2_standalone": {
+      "total_connections": 18212,
+      "proxy_tp": 446,
+      "proxy_tpr": 0.98891,
+      "benign_fp": 0,
+      "benign_fpr": 0.0,
+      "cp95_upper_bound": 0.000169,
+      "vpn_recognized_strict": 1304,
+      "vpn_strict_rate": 0.99847,
+      "abstain_conns": 1,
+      "novel_conns": 13,
+      "ece": 0.011365,
+      "m2_window_calls": 37789,
+      "m2_window_call_pct": 100.0,
+      "per_1k_conns": {
+        "delta_proxy_tp_vs_m1": -0.22,
+        "delta_vpn_strict_vs_m1": 0.0,
+        "delta_fp_vs_m1": 0.0,
+        "abstain_per_1k": 0.05,
+        "novel_per_1k": 0.71,
+        "m2_calls_per_1k": 2075.0,
+        "host_cpu_ms_per_1k": 3138.94
+      }
+    }
+  },
+  "full_metrics": {
+    "m1_only": {
+      "counts": {
+        "raw_flows": 16955,
+        "sessions": 6,
+        "site_groups": 236,
+        "connections": 18212,
+        "pcap_connections": 946,
+        "csv_connections": 17266,
+        "windows": 37789,
+        "by_source": {
+          "cesnet": {
+            "raw_flows": 16000,
+            "sessions": 2,
+            "connections": 16000,
+            "windows": 32427
+          },
+          "docker": {
+            "raw_flows": 946,
+            "sessions": 1,
+            "connections": 946,
+            "windows": 2826
+          },
+          "zenodo": {
+            "raw_flows": 9,
+            "sessions": 3,
+            "connections": 1266,
+            "windows": 2536
+          }
+        }
+      },
+      "thresholds": {
+        "min_prob": 0.9,
+        "min_margin": 0.25,
+        "osr_threshold": 2.5
+      },
+      "proxy_connections": 451,
+      "proxy_tp": 450,
+      "proxy_tpr": 0.9977827050997783,
+      "proxy_novel": 0,
+      "proxy_abstain": 1,
+      "benign_connections": 17761,
+      "benign_fp": 0,
+      "benign_novel": 0,
+      "benign_abstain": 1,
+      "overall_benign_fpr": 0.0,
+      "cp95_upper_bound": 0.00016865489803452594,
+      "target_fpr_upper": 0.0002,
+      "statistical_power_ok": true,
+      "vpn_connections": 1306,
+      "vpn_recognized_strict": 1304,
+      "vpn_recognition_rate": 0.998468606431853,
+      "vpn_recognition_rate_raw_050": 0.9992343032159265,
+      "ece": 0.011781,
+      "strata": {
+        "enterprise_vpn": {
+          "connections": 1306,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0022911937672041027
+        },
+        "gaming": {
+          "connections": 394,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.007574548821884686
+        },
+        "video_conferencing": {
+          "connections": 3105,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0009643438271562665
+        },
+        "cdn_web": {
+          "connections": 11781,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.00025425273074086707
+        },
+        "p2p_bulk": {
+          "connections": 1175,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0025463120155980734
+        }
+      },
+      "per_proxy_family": {
+        "proxy_anytls_shadowtls": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_fet_stream": {
+          "connections": 39,
+          "detected_as_proxy": 39,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_hysteria2": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_trojan_nested": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 0.95,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_tuic_masque": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_reality": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_vision": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_xudp": {
+          "connections": 80,
+          "detected_as_proxy": 79,
+          "proxy_tpr": 0.9875,
+          "exact_family_tpr": 0.9625,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 1
+        },
+        "proxy_xhttp_naive": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        }
+      }
+    },
+    "m1_plus_m2_gray_only": {
+      "counts": {
+        "raw_flows": 16955,
+        "sessions": 6,
+        "site_groups": 236,
+        "connections": 18212,
+        "pcap_connections": 946,
+        "csv_connections": 17266,
+        "windows": 37789,
+        "by_source": {
+          "cesnet": {
+            "raw_flows": 16000,
+            "sessions": 2,
+            "connections": 16000,
+            "windows": 32427
+          },
+          "docker": {
+            "raw_flows": 946,
+            "sessions": 1,
+            "connections": 946,
+            "windows": 2826
+          },
+          "zenodo": {
+            "raw_flows": 9,
+            "sessions": 3,
+            "connections": 1266,
+            "windows": 2536
+          }
+        }
+      },
+      "thresholds": {
+        "min_prob": 0.9,
+        "min_margin": 0.25,
+        "osr_threshold": 2.5
+      },
+      "proxy_connections": 451,
+      "proxy_tp": 451,
+      "proxy_tpr": 1.0,
+      "proxy_novel": 0,
+      "proxy_abstain": 0,
+      "benign_connections": 17761,
+      "benign_fp": 0,
+      "benign_novel": 3,
+      "benign_abstain": 0,
+      "overall_benign_fpr": 0.0,
+      "cp95_upper_bound": 0.00016865489803452594,
+      "target_fpr_upper": 0.0002,
+      "statistical_power_ok": true,
+      "vpn_connections": 1306,
+      "vpn_recognized_strict": 1305,
+      "vpn_recognition_rate": 0.9992343032159265,
+      "vpn_recognition_rate_raw_050": 0.9992343032159265,
+      "ece": 0.011711,
+      "strata": {
+        "enterprise_vpn": {
+          "connections": 1306,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0022911937672041027
+        },
+        "gaming": {
+          "connections": 394,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.007574548821884686
+        },
+        "video_conferencing": {
+          "connections": 3105,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0009643438271562665
+        },
+        "cdn_web": {
+          "connections": 11781,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.00025425273074086707
+        },
+        "p2p_bulk": {
+          "connections": 1175,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0025463120155980734
+        }
+      },
+      "per_proxy_family": {
+        "proxy_anytls_shadowtls": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_fet_stream": {
+          "connections": 39,
+          "detected_as_proxy": 39,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_hysteria2": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_trojan_nested": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 0.975,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_tuic_masque": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_reality": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_vision": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_xudp": {
+          "connections": 80,
+          "detected_as_proxy": 80,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_xhttp_naive": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        }
+      }
+    },
+    "m1_plus_m2_mid_plus_gray": {
+      "counts": {
+        "raw_flows": 16955,
+        "sessions": 6,
+        "site_groups": 236,
+        "connections": 18212,
+        "pcap_connections": 946,
+        "csv_connections": 17266,
+        "windows": 37789,
+        "by_source": {
+          "cesnet": {
+            "raw_flows": 16000,
+            "sessions": 2,
+            "connections": 16000,
+            "windows": 32427
+          },
+          "docker": {
+            "raw_flows": 946,
+            "sessions": 1,
+            "connections": 946,
+            "windows": 2826
+          },
+          "zenodo": {
+            "raw_flows": 9,
+            "sessions": 3,
+            "connections": 1266,
+            "windows": 2536
+          }
+        }
+      },
+      "thresholds": {
+        "min_prob": 0.9,
+        "min_margin": 0.25,
+        "osr_threshold": 2.5
+      },
+      "proxy_connections": 451,
+      "proxy_tp": 451,
+      "proxy_tpr": 1.0,
+      "proxy_novel": 0,
+      "proxy_abstain": 0,
+      "benign_connections": 17761,
+      "benign_fp": 0,
+      "benign_novel": 6,
+      "benign_abstain": 0,
+      "overall_benign_fpr": 0.0,
+      "cp95_upper_bound": 0.00016865489803452594,
+      "target_fpr_upper": 0.0002,
+      "statistical_power_ok": true,
+      "vpn_connections": 1306,
+      "vpn_recognized_strict": 1305,
+      "vpn_recognition_rate": 0.9992343032159265,
+      "vpn_recognition_rate_raw_050": 0.9992343032159265,
+      "ece": 0.011464,
+      "strata": {
+        "enterprise_vpn": {
+          "connections": 1306,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0022911937672041027
+        },
+        "gaming": {
+          "connections": 394,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.007574548821884686
+        },
+        "video_conferencing": {
+          "connections": 3105,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0009643438271562665
+        },
+        "cdn_web": {
+          "connections": 11781,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.00025425273074086707
+        },
+        "p2p_bulk": {
+          "connections": 1175,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0025463120155980734
+        }
+      },
+      "per_proxy_family": {
+        "proxy_anytls_shadowtls": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_fet_stream": {
+          "connections": 39,
+          "detected_as_proxy": 39,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_hysteria2": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_trojan_nested": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 0.975,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_tuic_masque": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_reality": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_vision": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_xudp": {
+          "connections": 80,
+          "detected_as_proxy": 80,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_xhttp_naive": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        }
+      }
+    },
+    "m2_standalone": {
+      "counts": {
+        "raw_flows": 16955,
+        "sessions": 6,
+        "site_groups": 236,
+        "connections": 18212,
+        "pcap_connections": 946,
+        "csv_connections": 17266,
+        "windows": 37789,
+        "by_source": {
+          "cesnet": {
+            "raw_flows": 16000,
+            "sessions": 2,
+            "connections": 16000,
+            "windows": 32427
+          },
+          "docker": {
+            "raw_flows": 946,
+            "sessions": 1,
+            "connections": 946,
+            "windows": 2826
+          },
+          "zenodo": {
+            "raw_flows": 9,
+            "sessions": 3,
+            "connections": 1266,
+            "windows": 2536
+          }
+        }
+      },
+      "thresholds": {
+        "min_prob": 0.9,
+        "min_margin": 0.25,
+        "osr_threshold": 2.5
+      },
+      "proxy_connections": 451,
+      "proxy_tp": 446,
+      "proxy_tpr": 0.9889135254988913,
+      "proxy_novel": 4,
+      "proxy_abstain": 1,
+      "benign_connections": 17761,
+      "benign_fp": 0,
+      "benign_novel": 9,
+      "benign_abstain": 0,
+      "overall_benign_fpr": 0.0,
+      "cp95_upper_bound": 0.00016865489803452594,
+      "target_fpr_upper": 0.0002,
+      "statistical_power_ok": true,
+      "vpn_connections": 1306,
+      "vpn_recognized_strict": 1304,
+      "vpn_recognition_rate": 0.998468606431853,
+      "vpn_recognition_rate_raw_050": 0.998468606431853,
+      "ece": 0.011365,
+      "strata": {
+        "enterprise_vpn": {
+          "connections": 1306,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0022911937672041027
+        },
+        "gaming": {
+          "connections": 394,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.007574548821884686
+        },
+        "video_conferencing": {
+          "connections": 3105,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0009643438271562665
+        },
+        "cdn_web": {
+          "connections": 11781,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.00025425273074086707
+        },
+        "p2p_bulk": {
+          "connections": 1175,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0025463120155980734
+        }
+      },
+      "per_proxy_family": {
+        "proxy_anytls_shadowtls": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_fet_stream": {
+          "connections": 39,
+          "detected_as_proxy": 39,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_hysteria2": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_trojan_nested": {
+          "connections": 40,
+          "detected_as_proxy": 38,
+          "proxy_tpr": 0.95,
+          "exact_family_tpr": 0.95,
+          "novel_routed": 1,
+          "novel_rate": 0.025,
+          "abstained": 1
+        },
+        "proxy_tuic_masque": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_reality": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_vision": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 0.975,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_xudp": {
+          "connections": 80,
+          "detected_as_proxy": 77,
+          "proxy_tpr": 0.9625,
+          "exact_family_tpr": 0.9625,
+          "novel_routed": 3,
+          "novel_rate": 0.0375,
+          "abstained": 0
+        },
+        "proxy_xhttp_naive": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        }
+      }
+    }
+  },
+  "real_go_m0_pcap_comparison": {
+    "real_go_m0": {
+      "evaluated_pcap_connections": 946,
+      "proxy_connections": 451,
+      "proxy_tp": 223,
+      "proxy_tpr": 0.49445676274944567,
+      "benign_connections": 495,
+      "benign_fp": 130,
+      "overall_benign_fpr": 0.26262626262626265,
+      "cp95_upper_bound": 0.2971773888191252,
+      "vpn_connections": 40,
+      "vpn_recognized": 40,
+      "vpn_recognition_rate": 1.0,
+      "strata": {
+        "gaming": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0
+        },
+        "p2p_bulk": {
+          "connections": 260,
+          "false_positives": 130,
+          "fpr": 0.5
+        },
+        "video_conferencing": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0
+        },
+        "cdn_web": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0
+        },
+        "enterprise_vpn": {
+          "connections": 40,
+          "false_positives": 0,
+          "fpr": 0.0
+        }
+      },
+      "per_proxy_family": {
+        "proxy_anytls_shadowtls": {
+          "connections": 55,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 0.7272727272727273
+        },
+        "proxy_fet_stream": {
+          "connections": 39,
+          "detected_as_proxy": 39,
+          "proxy_tpr": 1.0
+        },
+        "proxy_hysteria2": {
+          "connections": 51,
+          "detected_as_proxy": 45,
+          "proxy_tpr": 0.8823529411764706
+        },
+        "proxy_trojan_nested": {
+          "connections": 40,
+          "detected_as_proxy": 0,
+          "proxy_tpr": 0.0
+        },
+        "proxy_tuic_masque": {
+          "connections": 51,
+          "detected_as_proxy": 0,
+          "proxy_tpr": 0.0
+        },
+        "proxy_vless_reality": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0
+        },
+        "proxy_vless_vision": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0
+        },
+        "proxy_vless_xudp": {
+          "connections": 80,
+          "detected_as_proxy": 0,
+          "proxy_tpr": 0.0
+        },
+        "proxy_xhttp_naive": {
+          "connections": 55,
+          "detected_as_proxy": 19,
+          "proxy_tpr": 0.34545454545454546
+        }
+      }
+    },
+    "m1_on_same_pcap": {
+      "counts": {
+        "raw_flows": 946,
+        "sessions": 1,
+        "site_groups": 2,
+        "connections": 946,
+        "pcap_connections": 946,
+        "csv_connections": 0,
+        "windows": 2826,
+        "by_source": {
+          "docker": {
+            "raw_flows": 946,
+            "sessions": 1,
+            "connections": 946,
+            "windows": 2826
+          }
+        }
+      },
+      "thresholds": {
+        "min_prob": 0.9,
+        "min_margin": 0.25,
+        "osr_threshold": 2.5
+      },
+      "proxy_connections": 451,
+      "proxy_tp": 450,
+      "proxy_tpr": 0.9977827050997783,
+      "proxy_novel": 0,
+      "proxy_abstain": 1,
+      "benign_connections": 495,
+      "benign_fp": 0,
+      "benign_novel": 0,
+      "benign_abstain": 0,
+      "overall_benign_fpr": 0.0,
+      "cp95_upper_bound": 0.0060337080215048244,
+      "target_fpr_upper": 0.0002,
+      "statistical_power_ok": false,
+      "vpn_connections": 40,
+      "vpn_recognized_strict": 40,
+      "vpn_recognition_rate": 1.0,
+      "vpn_recognition_rate_raw_050": 1.0,
+      "ece": 0.002942,
+      "strata": {
+        "enterprise_vpn": {
+          "connections": 40,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0721575245055146
+        },
+        "gaming": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.045042258123013545
+        },
+        "video_conferencing": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.045042258123013545
+        },
+        "cdn_web": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.045042258123013545
+        },
+        "p2p_bulk": {
+          "connections": 260,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.011455922627235271
+        }
+      },
+      "per_proxy_family": {
+        "proxy_anytls_shadowtls": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_fet_stream": {
+          "connections": 39,
+          "detected_as_proxy": 39,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_hysteria2": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_trojan_nested": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 0.95,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_tuic_masque": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_reality": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_vision": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_xudp": {
+          "connections": 80,
+          "detected_as_proxy": 79,
+          "proxy_tpr": 0.9875,
+          "exact_family_tpr": 0.9625,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 1
+        },
+        "proxy_xhttp_naive": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        }
+      }
+    },
+    "cascade_gray_only_on_same_pcap": {
+      "counts": {
+        "raw_flows": 946,
+        "sessions": 1,
+        "site_groups": 2,
+        "connections": 946,
+        "pcap_connections": 946,
+        "csv_connections": 0,
+        "windows": 2826,
+        "by_source": {
+          "docker": {
+            "raw_flows": 946,
+            "sessions": 1,
+            "connections": 946,
+            "windows": 2826
+          }
+        }
+      },
+      "thresholds": {
+        "min_prob": 0.9,
+        "min_margin": 0.25,
+        "osr_threshold": 2.5
+      },
+      "proxy_connections": 451,
+      "proxy_tp": 451,
+      "proxy_tpr": 1.0,
+      "proxy_novel": 0,
+      "proxy_abstain": 0,
+      "benign_connections": 495,
+      "benign_fp": 0,
+      "benign_novel": 0,
+      "benign_abstain": 0,
+      "overall_benign_fpr": 0.0,
+      "cp95_upper_bound": 0.0060337080215048244,
+      "target_fpr_upper": 0.0002,
+      "statistical_power_ok": false,
+      "vpn_connections": 40,
+      "vpn_recognized_strict": 40,
+      "vpn_recognition_rate": 1.0,
+      "vpn_recognition_rate_raw_050": 1.0,
+      "ece": 0.001584,
+      "strata": {
+        "enterprise_vpn": {
+          "connections": 40,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.0721575245055146
+        },
+        "gaming": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.045042258123013545
+        },
+        "video_conferencing": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.045042258123013545
+        },
+        "cdn_web": {
+          "connections": 65,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.045042258123013545
+        },
+        "p2p_bulk": {
+          "connections": 260,
+          "false_positives": 0,
+          "fpr": 0.0,
+          "cp95_upper_bound": 0.011455922627235271
+        }
+      },
+      "per_proxy_family": {
+        "proxy_anytls_shadowtls": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_fet_stream": {
+          "connections": 39,
+          "detected_as_proxy": 39,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_hysteria2": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_trojan_nested": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 0.975,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_tuic_masque": {
+          "connections": 51,
+          "detected_as_proxy": 51,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_reality": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_vision": {
+          "connections": 40,
+          "detected_as_proxy": 40,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_vless_xudp": {
+          "connections": 80,
+          "detected_as_proxy": 80,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        },
+        "proxy_xhttp_naive": {
+          "connections": 55,
+          "detected_as_proxy": 55,
+          "proxy_tpr": 1.0,
+          "exact_family_tpr": 1.0,
+          "novel_routed": 0,
+          "novel_rate": 0.0,
+          "abstained": 0
+        }
+      }
+    },
+    "ml_incremental_over_go_m0": {
+      "m1_delta_proxy_tp": 227,
+      "m1_delta_benign_fp": -130,
+      "cascade_gray_delta_proxy_tp": 228,
+      "cascade_gray_delta_benign_fp": -130
+    }
+  },
+  "anti_shortcut_stress_tests": {
+    "pcap_blind_counts": {
+      "raw_flows": 946,
+      "sessions": 1,
+      "site_groups": 2,
+      "connections": 946,
+      "pcap_connections": 946,
+      "csv_connections": 0,
+      "windows": 2826,
+      "by_source": {
+        "docker": {
+          "raw_flows": 946,
+          "sessions": 1,
+          "connections": 946,
+          "windows": 2826
+        }
+      }
+    },
+    "m1_force_port443": {
+      "proxy_tpr": 0.9978,
+      "proxy_tp": 450,
+      "proxy_connections": 451,
+      "benign_fp": 0,
+      "benign_connections": 495,
+      "vpn_strict_rate": 1.0,
+      "ece": 0.003037
+    },
+    "m1_force_port443_zero_ep": {
+      "proxy_tpr": 0.9933,
+      "proxy_tp": 448,
+      "proxy_connections": 451,
+      "benign_fp": 0,
+      "benign_connections": 495,
+      "vpn_strict_rate": 1.0,
+      "ece": 0.005243
+    },
+    "m2_force_port443": {
+      "proxy_tpr": 0.9889,
+      "proxy_tp": 446,
+      "proxy_connections": 451,
+      "benign_fp": 0,
+      "benign_connections": 495,
+      "vpn_strict_rate": 1.0,
+      "ece": 0.002002
+    },
+    "m2_force_port443_zero_ep": {
+      "proxy_tpr": 0.9889,
+      "proxy_tp": 446,
+      "proxy_connections": 451,
+      "benign_fp": 0,
+      "benign_connections": 495,
+      "vpn_strict_rate": 1.0,
+      "ece": 0.002727
+    },
+    "m2_sequence_only_zero_tab": {
+      "proxy_tpr": 0.4146,
+      "proxy_tp": 187,
+      "proxy_connections": 451,
+      "benign_fp": 0,
+      "benign_connections": 495,
+      "vpn_strict_rate": 0.975,
+      "ece": 0.201977
+    }
+  }
+}
