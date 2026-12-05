@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dataplane
+
+import (
+	"context"
+	"errors"
+	"net"
+	"time"
+
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
+)
+
+var (
+	// ErrUnsupportedEnforcementScope is returned when a dataplane backend cannot execute
+	// the requested verdict without widening its blast radius (e.g., single-packet drop
+	// or payload modification on copy-only AF_PACKET). Callers must treat this as audit-only
+	// / failed enforcement and NEVER claim Enforced=true.
+	ErrUnsupportedEnforcementScope = errors.New("dataplane: unsupported enforcement scope")
+
+	// ErrEnforcerNotReady is returned when kernel enforcement tables/sets are unavailable.
+	ErrEnforcerNotReady = errors.New("dataplane: enforcement rules not installed")
+)
+
+// Capabilities declares the exact enforcement actions and granularities a PacketIO backend
+// can execute faithfully without widening the requested blast radius.
+type Capabilities struct {
+	InlinePacketDrop   bool
+	InlinePacketModify bool
+	Flow5TupleBlock    bool
+	StreamConntrack    bool
+	RoutePacketMark    bool
+	RouteStreamReset   bool
+	GlobalIPBlock      bool
+}
+
+// CapabilityProvider is optionally implemented by PacketIO backends to advertise supported actions.
+type CapabilityProvider interface {
+	Capabilities() Capabilities
+}
+
+// FlowBlocker is optionally implemented by backends that support out-of-band strict 5-tuple
+// flow blocking (e.g., AF_PACKET+nftables blocked_flow_v4/v6) for asynchronous verdicts.
+type FlowBlocker interface {
+	BlockFlow5Tuple(meta protocol.FlowMeta, ttl time.Duration) error
+}
+
+// IPBlocker is optionally implemented by backends that support explicit destination IP blocking
+// with explicit error confirmation.
+type IPBlocker interface {
+	BlockIPNowWithErr(ip net.IP, ttl time.Duration) error
+}
+
+// AuditStateCleaner is optionally implemented by backends that maintain out-of-band kernel
+// enforcement sets or offload caches which must be cleared synchronously when switching to audit mode.
+type AuditStateCleaner interface {
+	FlushForAudit() error
+}
+
+// PacketCallback handles each intercepted packet. Returning false unregisters the callback.
+type PacketCallback func(pkt protocol.Packet, err error) bool
+
+// PacketIO decouples kernel packet interception (NFQUEUE / AF_PACKET / mock) from the DPI engine.
+type PacketIO interface {
+	Register(ctx context.Context, cb PacketCallback) error
+	SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecision) error
+	ProtectedDialContext(ctx context.Context, network, address string) (net.Conn, error)
+	BackendName() string
+	Close() error
+}

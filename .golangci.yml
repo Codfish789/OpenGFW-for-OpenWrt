@@ -1,0 +1,36 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - misspell
+    - revive
+    - bodyclose
+    - contextcheck
+    - errorlint
+    - gocritic
+    - gosec
+    - unconvert
+  settings:
+    gosec:
+      excludes:
+        - G204 # Controlled subprocess execution for nft/iptables/ip commands
+        - G115 # Bounded protocol length conversions
+    revive:
+      rules:
+        - name: exported
+          disabled: false
+        - name: var-naming
+          disabled: false
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

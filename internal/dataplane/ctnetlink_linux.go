@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//go:build linux
+
+package dataplane
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
+)
+
+// Linux UAPI <linux/netfilter/nfnetlink.h> and <linux/netfilter/nfnetlink_conntrack.h> constants.
+const (
+	nfnlSubsysCTNetlink = 1
+	ipctnlMsgCTNew      = 0
+	ipctnlMsgCTGet      = 1
+
+	ctnlCTATupleOrig = 1
+	ctnlCTAMark      = 8
+	ctnlCTAZone      = 18
+	ctnlCTAMarkMask  = 21
+
+	ctnlNLAFNested = 0x8000
+)
+
+type ctEntryToClear struct {
+	tupleOrig []byte
+	hasZone   bool
+	zoneBytes []byte
+}
+
+// ClearConntrackMarkBits clears all bits covered by mask across every active Linux
+// IPv4 and IPv6 conntrack entry via NFNL_SUBSYS_CTNETLINK without invoking external
+// CLI binaries (which are absent on minimal OpenWrt images) and without disturbing
+// mark bits outside mask.
+func ClearConntrackMarkBits(mask uint32) (int, error) {
+	if mask == 0 {
+		return 0, nil
+	}
+	conn, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
+	if err != nil {
+		return 0, fmt.Errorf("dial ctnetlink: %w", err)
+	}
+	defer conn.Close()
+
+	cleared := 0
+	var errs []string
+	for _, fam := range []uint8{unix.AF_INET, unix.AF_INET6} {
+		n, fErr := clearConntrackFamily(conn, fam, mask)
+		cleared += n
+		if fErr != nil {
+			// IPv6 conntrack module may be absent on IPv4-only routers.
+			if fam == unix.AF_INET6 && (errors.Is(fErr, unix.EAFNOSUPPORT) || errors.Is(fErr, unix.ENOENT)) {
+				continue
+			}
+			errs = append(errs, fmt.Sprintf("af=%d: %v", fam, fErr))
+		}
+	}
+	if len(errs) > 0 {
+		return cleared, errors.New(strings.Join(errs, "; "))
+	}
+	return cleared, nil
+}
+
+func clearConntrackFamily(conn *netlink.Conn, family uint8, mask uint32) (int, error) {
+	dumpReq := netlink.Message{
+		Header: netlink.Header{
+			Type:  netlink.HeaderType((nfnlSubsysCTNetlink << 8) | ipctnlMsgCTGet),
+			Flags: netlink.Request | netlink.Dump,
+		},
+		Data: []byte{family, 0, 0, 0}, // nfgenmsg: family, NFNETLINK_V0, res_id=0
+	}
+	msgs, err := conn.Execute(dumpReq)
+	if err != nil {
+		return 0, err
+	}
+
+	var targets []ctEntryToClear
+	for _, m := range msgs {
+		if len(m.Data) <= 4 {
+			continue
+		}
+		ad, err := netlink.NewAttributeDecoder(m.Data[4:])
+		if err != nil {
+			continue
+		}
+		var (
+			ctMark    uint32
+			tupleOrig []byte
+			zoneBytes []byte
+			hasZone   bool
+		)
+		for ad.Next() {
+			switch ad.Type() {
+			case ctnlCTATupleOrig:
+				b := ad.Bytes()
+				tupleOrig = append([]byte(nil), b...)
+			case ctnlCTAMark:
+				if b := ad.Bytes(); len(b) == 4 {
+					ctMark = binary.BigEndian.Uint32(b)
+				}
+			case ctnlCTAZone:
+				b := ad.Bytes()
+				zoneBytes = append([]byte(nil), b...)
+				hasZone = true
+			}
+		}
+		if (ctMark&mask) != 0 && len(tupleOrig) > 0 {
+			targets = append(targets, ctEntryToClear{
+				tupleOrig: tupleOrig,
+				hasZone:   hasZone,
+				zoneBytes: zoneBytes,
+			})
+		}
+	}
+
+	cleared := 0
+	for _, t := range targets {
+		ae := netlink.NewAttributeEncoder()
+		ae.Bytes(ctnlCTATupleOrig|ctnlNLAFNested, t.tupleOrig)
+		if t.hasZone {
+			ae.Bytes(ctnlCTAZone, t.zoneBytes)
+		}
+		var zeroBuf [4]byte
+		var maskBuf [4]byte
+		binary.BigEndian.PutUint32(maskBuf[:], mask)
+		ae.Bytes(ctnlCTAMark, zeroBuf[:])
+		ae.Bytes(ctnlCTAMarkMask, maskBuf[:])
+		attrs, err := ae.Encode()
+		if err != nil {
+			continue
+		}
+		payload := make([]byte, 4+len(attrs))
+		payload[0] = family
+		copy(payload[4:], attrs)
+		upd := netlink.Message{
+			Header: netlink.Header{
+				Type:  netlink.HeaderType((nfnlSubsysCTNetlink << 8) | ipctnlMsgCTNew),
+				Flags: netlink.Request | netlink.Acknowledge,
+			},
+			Data: payload,
+		}
+		if _, err := conn.Execute(upd); err != nil {
+			// Flow may have expired between dump and update.
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return cleared, err
+		}
+		cleared++
+	}
+	return cleared, nil
+}

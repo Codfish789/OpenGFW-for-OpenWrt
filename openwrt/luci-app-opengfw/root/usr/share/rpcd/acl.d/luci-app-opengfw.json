@@ -1,0 +1,23 @@
+{
+  "luci-app-opengfw": {
+    "description": "Grant access to OpenGFW-for-OpenWrt configuration, multi-WAN routing, and live audit",
+    "read": {
+      "ubus": {
+        "opengfw": [ "status", "dashboard", "audit", "routes", "targets", "blocklist", "autolist", "clients", "doctor", "timeseries", "geo_status", "geo_lookup", "classifier", "export_bundle", "webhook_secret_status", "test_policy", "ml_status" ],
+        "network.interface": [ "dump" ]
+      },
+      "uci": [ "opengfw" ],
+      "file": {
+        "/etc/opengfw/custom-rules.yaml": [ "read" ],
+        "/etc/opengfw/whitelist.txt": [ "read" ],
+        "/etc/opengfw/blacklist.txt": [ "read" ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "opengfw": [ "service_action", "set_mode", "clear_audit", "sync_wan", "route_add", "route_del", "block_add", "block_del", "autolist_del", "import_custom_rules", "rollback_custom_rules", "save_access_list", "add_access_entry", "geo_update", "ml_set_config", "ml_add_prototype", "export_bundle_full", "set_webhook_secret", "set_webhook_url" ]
+      },
+      "uci": [ "opengfw" ]
+    }
+  }
+}

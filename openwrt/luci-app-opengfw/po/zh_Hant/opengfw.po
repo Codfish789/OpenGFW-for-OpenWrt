@@ -1,0 +1,1463 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hant\n"
+
+msgid "OpenGFW"
+msgstr "OpenGFW 防火牆"
+
+msgid "Overview & Shields"
+msgstr "總覽與協定防護"
+
+msgid "Multi-WAN Routing"
+msgstr "多 WAN 策略路由"
+
+msgid "Whitelist & Blacklist"
+msgstr "白名單與黑名單"
+
+msgid "Rules & Hardening"
+msgstr "規則與閘道加固"
+
+msgid "Live Audit"
+msgstr "即時記憶體稽核"
+
+msgid "Time"
+msgstr "時間"
+
+msgid "Source"
+msgstr "來源位址"
+
+msgid "Destination"
+msgstr "目標位址"
+
+msgid "Protocol"
+msgstr "協定"
+
+msgid "Rule"
+msgstr "命中規則"
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Detail"
+msgstr "詳情"
+
+msgid "Quick Action"
+msgstr "快速處置"
+
+msgid "No audited events in memory ring buffer."
+msgstr "記憶體稽核緩衝區暫無紀錄。"
+
+msgid "audit"
+msgstr "稽核"
+
+msgid "Instantly blocked %s in runtime dynamic blocklist."
+msgstr "已將 %s 立即加入即時動態黑名單並阻斷。"
+
+msgid "Block"
+msgstr "阻斷"
+
+msgid "Added %s to persistent Blacklist and reloaded."
+msgstr "已將 %s 加入永久黑名單並熱重載。"
+
+msgid "Blacklist"
+msgstr "黑名單"
+
+msgid "Diverted %s to WAN target %s"
+msgstr "已將 %s 分流至目標 WAN：%s"
+
+msgid "Route -> "
+msgstr "分流 -> "
+
+msgid "Whitelisted %s and hot-reloaded policy."
+msgstr "已將 %s 加入白名單並熱重載策略。"
+
+msgid "Whitelist"
+msgstr "白名單"
+
+msgid "Blocked IP"
+msgstr "已阻斷 IP"
+
+msgid "Reason"
+msgstr "阻斷原因"
+
+msgid "Expires"
+msgstr "過期時間"
+
+msgid "No active IPs in dynamic blocklist."
+msgstr "目前動態黑名單中無生效項目。"
+
+msgid "Unblock"
+msgstr "解除阻斷"
+
+msgid "Live Memory Audit Stream"
+msgstr "即時記憶體稽核串流"
+
+msgid "Events are stored exclusively in an in-memory circular buffer with zero flash write wear."
+msgstr "所有稽核事件 100% 儲存於記憶體環形緩衝區中，對路由器快閃記憶體零寫入磨損。"
+
+msgid "All Protocols"
+msgstr "全部協定"
+
+msgid "Game Accelerator"
+msgstr "遊戲加速器"
+
+msgid "DNS Pre-Route"
+msgstr "DNS 預分流"
+
+msgid "Dynamic Blocklist"
+msgstr "動態黑名單"
+
+msgid "All Actions"
+msgstr "全部動作"
+
+msgid "Route WAN"
+msgstr "分流 WAN"
+
+msgid "Modify"
+msgstr "改寫"
+
+msgid "Allow"
+msgstr "放行"
+
+msgid "Search IP / SNI / Rule..."
+msgstr "搜尋 IP / SNI / 規則名稱..."
+
+msgid "Clear Buffer"
+msgstr "清空記憶體快取"
+
+msgid "Active Runtime Dynamic Blocklist"
+msgstr "目前生效的即時動態黑名單"
+
+msgid "Whitelist Total"
+msgstr "白名單總數"
+
+msgid "IP"
+msgstr "IP"
+
+msgid "Domain"
+msgstr "網域"
+
+msgid "Blacklist Total"
+msgstr "黑名單總數"
+
+msgid "Runtime Dynamic Blocklist"
+msgstr "即時動態黑名單"
+
+msgid "Promote to Blacklist"
+msgstr "轉為永久黑名單"
+
+msgid "Quick Add to Whitelist or Blacklist"
+msgstr "快速新增白名單或黑名單"
+
+msgid "Whitelist always has the highest priority and overrides Blacklist, dynamic blocklist, and all DPI protocol shields."
+msgstr "白名單擁有最高優先級，始終優先於黑名單、動態黑名單以及所有 DPI 協定防護盾。"
+
+msgid "IP, CIDR, or Domain (e.g. 192.168.1.50 or *.example.com)"
+msgstr "IP、CIDR 網段或網域（例如 192.168.1.50 或 *.example.com）"
+
+msgid "Auto Detect"
+msgstr "自動辨識"
+
+msgid "Source IP / CIDR"
+msgstr "來源裝置 IP / 網段"
+
+msgid "Destination IP / CIDR"
+msgstr "目標 IP / 網段"
+
+msgid "Domain / Wildcard"
+msgstr "網域 / 萬用字元"
+
+msgid "Note (Optional)"
+msgstr "備註（選填）"
+
+msgid "Added %s to persistent Whitelist and reloaded."
+msgstr "已將 %s 加入永久白名單並熱重載。"
+
+msgid "Add to Whitelist"
+msgstr "加入白名單"
+
+msgid "Add to Blacklist"
+msgstr "加入黑名單"
+
+msgid "Manage global IP/CIDR and domain access lists. Whitelisted traffic bypasses all inspection and blocking; blacklisted traffic is dropped immediately."
+msgstr "集中管理全域 IP/CIDR 與網域黑白名單。命中白名單的流量直接放行；命中黑名單的流量立即阻斷。"
+
+msgid "Enabled"
+msgstr "啟用"
+
+msgid "IP / CIDR / Domain"
+msgstr "IP / 網段 / 網域"
+
+msgid "Online"
+msgstr "線上"
+
+msgid "Match Scope"
+msgstr "比對範圍"
+
+msgid "Note"
+msgstr "備註"
+
+msgid "Optional description"
+msgstr "選填說明"
+
+msgid "Global Whitelist (Always Allow)"
+msgstr "全域白名單（始終放行）"
+
+msgid "Matched LAN devices, destination IPs/CIDRs, or domains always bypass blocking and DPI shields."
+msgstr "符合的區域網路裝置、目標 IP/網段或網域將始終略過阻斷與 DPI 協定防護。"
+
+msgid "Global Blacklist (Always Block)"
+msgstr "全域黑名單（始終阻斷）"
+
+msgid "Matched IPs/CIDRs or domains are blocked immediately across TCP, UDP, TLS SNI, QUIC, HTTP, and DNS."
+msgstr "符合的 IP/網段或網域將在 TCP、UDP、TLS SNI、QUIC、HTTP 及 DNS 層面立即阻斷。"
+
+msgid "Bulk Whitelist & Blacklist Files"
+msgstr "批次黑白名單檔案編輯"
+
+msgid "Edit one IP, CIDR, or domain per line. Prefix with src:, dst:, or full: for exact matching. Invalid syntax triggers automatic rollback."
+msgstr "每行填寫一個 IP、CIDR 或網域，支援 src:、dst:、full: 前綴；語法驗證失敗將自動回滾。"
+
+msgid "Whitelist File"
+msgstr "白名單檔案"
+
+msgid "Validated, saved, and hot-reloaded Whitelist file."
+msgstr "白名單檔案已驗證、儲存並熱重載。"
+
+msgid "Save & Hot Reload Whitelist"
+msgstr "儲存並熱重載白名單"
+
+msgid "Blacklist File"
+msgstr "黑名單檔案"
+
+msgid "Validated, saved, and hot-reloaded Blacklist file."
+msgstr "黑名單檔案已驗證、儲存並熱重載。"
+
+msgid "Save & Hot Reload Blacklist"
+msgstr "儲存並熱重載黑名單"
+
+msgid "Game Accelerators (Anti-FP)"
+msgstr "遊戲加速器防誤殺護盾"
+
+msgid "UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag / KCP / RakNet (Exempt or Route to Gaming WAN)"
+msgstr "UU / 雷神 / 奇遊 / 迅遊 / Biubiu / GearUP / ExitLag / KCP / RakNet（預設豁免放行或分流至遊戲專口）"
+
+msgid "VLESS + REALITY"
+msgstr "VLESS + REALITY 防護"
+
+msgid "DNS-SNI-IP consistency + TLS 1.3 SessionID entropy"
+msgstr "依據 DNS-SNI-IP 一致性驗證與 TLS 1.3 SessionID 熵值偵測"
+
+msgid "Hysteria 2 (QUIC / Salamander)"
+msgstr "Hysteria 2（QUIC / Salamander 混淆）"
+
+msgid "QUIC Initial decryption + Port-Hopping + MTU-aware Salamander UDP-FET"
+msgstr "QUIC Initial 解密 + 連接埠跳躍關聯 + MTU 感知 Salamander UDP 高熵偵測"
+
+msgid "TUIC v4 / v5 (QUIC Proxy)"
+msgstr "TUIC v4 / v5（QUIC 代理）"
+
+msgid "QUIC Initial ALPN + DNS-SNI consistency + non-443 correlation"
+msgstr "QUIC Initial ALPN 特徵 + DNS-SNI 一致性 + 非 443 連接埠關聯"
+
+msgid "AnyTLS / ShadowTLS v3"
+msgstr "AnyTLS / ShadowTLS v3 防護"
+
+msgid "Padded TLS 1.3 multi-record burst + SNI-IP anomaly (CDN-safe)"
+msgstr "填充式 TLS 1.3 多紀錄突發特徵 + SNI-IP 異常驗證（相容共享 CDN）"
+
+msgid "XHTTP / SplitHTTP / NaiveProxy"
+msgstr "XHTTP / SplitHTTP / NaiveProxy 傳輸"
+
+msgid "Xray XHTTP x-padding/UUID streaming & NaiveProxy CONNECT padding"
+msgstr "辨識 Xray XHTTP 的 x-padding/UUID 分離串流與 NaiveProxy CONNECT 填充"
+
+msgid "Mieru (TCP / UDP Proxy)"
+msgstr "Mieru（TCP / UDP 代理）"
+
+msgid "Bidirectional XChaCha20-Poly1305 handshake & UDP port-hopping"
+msgstr "雙向 XChaCha20-Poly1305 交握特徵與 UDP 連接埠跳躍辨識"
+
+msgid "TCP Fully Encrypted (FET)"
+msgstr "TCP 全加密協定（FET）"
+
+msgid "Shadowsocks, SS-2022, raw VMess, raw VLESS, Mieru-TCP"
+msgstr "涵蓋 Shadowsocks、SS-2022、原生 VMess、原生 VLESS、Mieru-TCP"
+
+msgid "UDP Fully Encrypted"
+msgstr "UDP 全加密串流（UDP-FET）"
+
+msgid "AmneziaWG, Salamander, Shadowsocks-UDP (Game-tick exempted)"
+msgstr "涵蓋 AmneziaWG、Salamander、Shadowsocks-UDP（自動豁免小封包遊戲訊框）"
+
+msgid "Trojan / TLS-in-TLS"
+msgstr "Trojan / TLS-in-TLS 巢狀通道"
+
+msgid "Post-handshake TLS-in-TLS burst sequence detection"
+msgstr "交握後內層 TLS 巢狀互動長度序列特徵辨識"
+
+msgid "WireGuard / AmneziaWG VPN"
+msgstr "WireGuard / AmneziaWG VPN"
+
+msgid "Noise_IKpsk2 & AmneziaWG obfuscated handshake index correlation"
+msgstr "Noise_IKpsk2 標準交握與 AmneziaWG 混淆交握索引關聯辨識"
+
+msgid "OpenVPN (TCP & UDP)"
+msgstr "OpenVPN（TCP 與 UDP）"
+
+msgid "Control Hard-Reset handshake state machine"
+msgstr "OpenVPN 控制通道 Hard-Reset 雙向狀態機辨識"
+
+msgid "IPsec / L2TP / PPTP"
+msgstr "IPsec / L2TP / PPTP 傳統 VPN"
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723)"
+msgstr "支援 IKEv1/IKEv2、NAT-T（4500）、L2TP（1701）及 PPTP（1723）"
+
+msgid "SOCKS4 / SOCKS5 Proxy"
+msgstr "SOCKS4 / SOCKS5 代理"
+
+msgid "Full SOCKS4/4a/5 state machine (addr/port/user)"
+msgstr "完整 SOCKS4/4a/5 協定狀態機解析（位址/連接埠/驗證）"
+
+msgid "HTTP CONNECT Tunnel"
+msgstr "HTTP CONNECT 通道"
+
+msgid "HTTP proxy CONNECT tunnel detection"
+msgstr "辨識明文 HTTP 代理 CONNECT 通道請求"
+
+msgid "Outbound SSH Tunnel"
+msgstr "對外 SSH 通道"
+
+msgid "Bidirectional RFC 4253 SSH version banner detection"
+msgstr "雙向 RFC 4253 SSH 協定版本協商辨識"
+
+msgid "Smart"
+msgstr "智慧過濾"
+
+msgid "Audit Only"
+msgstr "僅稽核"
+
+msgid "Strict"
+msgstr "嚴格防禦"
+
+msgid "STOPPED"
+msgstr "已停止"
+
+msgid "RUNNING"
+msgstr "執行中"
+
+msgid "DNS Warmup"
+msgstr "DNS 預熱期"
+
+msgid "Configuration reloaded without interrupting LAN."
+msgstr "組態已熱重載，區域網路連線未中斷。"
+
+msgid "Hot Reload"
+msgstr "不斷線重載"
+
+msgid "Restart"
+msgstr "重啟服務"
+
+msgid "Stop"
+msgstr "停止服務"
+
+msgid "Environment Doctor"
+msgstr "執行環境診斷"
+
+msgid "Mode"
+msgstr "執行模式"
+
+msgid "Packets"
+msgstr "已檢封包"
+
+msgid "Streams"
+msgstr "連線串流"
+
+msgid "Blocked"
+msgstr "已阻斷"
+
+msgid "WAN Routed"
+msgstr "已分流 WAN"
+
+msgid "Active PBR"
+msgstr "生效分流項"
+
+msgid "DNS Cache"
+msgstr "DNS 快取數"
+
+msgid "Dyn Blocklist"
+msgstr "動態黑名單"
+
+msgid "Protocol Hit Breakdown"
+msgstr "協定命中分布"
+
+msgid "Environment Diagnostics"
+msgstr "路由器執行環境診斷"
+
+msgid "Collecting live traffic telemetry..."
+msgstr "正在蒐集即時流量遙測資料..."
+
+msgid "Live Traffic & Enforcement Trend (10s buckets)"
+msgstr "即時流量與阻斷/分流趨勢圖（10 秒粒度）"
+
+msgid "Blocked / WAN Routed"
+msgstr "已阻斷 / 已分流 WAN"
+
+msgid "OpenGFW-for-OpenWrt"
+msgstr "OpenGFW-for-OpenWrt"
+
+msgid "Enterprise DPI & Multi-WAN Policy-Based Routing firewall. Detected protocols can be audited, blocked, or dynamically steered to an alternate WAN interface."
+msgstr "企業級 DPI 深度封包檢測與多 WAN 策略路由防火牆。偵測到的協定可自由選擇僅稽核、阻斷或動態分流至備用 WAN 介面。"
+
+msgid "Core Service Settings"
+msgstr "核心服務設定"
+
+msgid "Enable OpenGFW"
+msgstr "啟用 OpenGFW"
+
+msgid "Enforcement Mode"
+msgstr "全域執行模式"
+
+msgid "Smart Filtering (Enforce confirmed rules)"
+msgstr "智慧過濾（僅阻斷/分流高置信命中）"
+
+msgid "Bypass Observation (Audit only, never block or reroute)"
+msgstr "旁路觀察（僅記錄稽核，絕不阻斷或分流）"
+
+msgid "Strict Defense (Enable high-sensitivity heuristic rules)"
+msgstr "嚴格防禦（同時啟用疑似啟發式規則）"
+
+msgid "Netfilter Hook Mode"
+msgstr "Netfilter 掛接模式"
+
+msgid "PREROUTING (Recommended: Full DPI + Multi-WAN PBR)"
+msgstr "PREROUTING（建議：完整 DPI + 多 WAN 首包策略路由）"
+
+msgid "FORWARD (Forwarding inspection only)"
+msgstr "FORWARD（僅轉發鏈檢測）"
+
+msgid "Firewall Backend"
+msgstr "防火牆後端"
+
+msgid "Auto Detect (nftables fw4 / iptables fw3)"
+msgstr "自動偵測（nftables fw4 / iptables fw3）"
+
+msgid "nftables (fw4)"
+msgstr "nftables（fw4）"
+
+msgid "iptables (fw3)"
+msgstr "iptables（fw3）"
+
+msgid "Send TCP RST on Block / Reroute"
+msgstr "阻斷或分流時傳送 TCP RST"
+
+msgid "Immediately resets matched TCP sessions so clients fail fast or reconnect cleanly onto the target WAN."
+msgstr "命中阻斷或分流規則時立即重設 TCP 工作階段，讓用戶端快速失敗或重新連線至目標 WAN。"
+
+msgid "DNS Response Snooping"
+msgstr "DNS 回應旁路擷取"
+
+msgid "Required for high-accuracy VLESS+REALITY and Hysteria 2 DNS-SNI-IP correlation."
+msgstr "高精度 VLESS+REALITY 與 Hysteria 2 DNS-SNI-IP 一致性驗證所必需。"
+
+msgid "Disposition"
+msgstr "處置動作"
+
+msgid "Disabled"
+msgstr "未啟用"
+
+msgid "Exempt / Allow (Anti-FP)"
+msgstr "豁免放行（防誤殺）"
+
+msgid "Block Connection"
+msgstr "阻斷連線"
+
+msgid "Route to Alternate WAN"
+msgstr "路由至備用 WAN 口"
+
+msgid "Target WAN Profile"
+msgstr "目標 WAN 策略"
+
+msgid "Enable Suspect Heuristic in Strict Mode"
+msgstr "嚴格模式下啟用疑似啟發式偵測"
+
+msgid "WAN Target"
+msgstr "目標 WAN"
+
+msgid "Matched Key / IP"
+msgstr "命中鍵 / IP"
+
+msgid "Mark"
+msgstr "標記"
+
+msgid "No active dynamic policy routes."
+msgstr "目前暫無生效的動態策略路由紀錄。"
+
+msgid "Removed dynamic route %s"
+msgstr "已移除動態策略路由 %s"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "Multi-WAN Policy-Based Routing"
+msgstr "多 WAN 策略路由（PBR）"
+
+msgid "Define alternate WAN or tunnel interfaces. When a DPI rule uses action \"Route to Alternate WAN\", matched endpoints are inserted into kernel policy sets and steered cleanly out the target WAN."
+msgstr "設定備用 WAN 或通道介面。當 DPI 規則動作為「路由至備用 WAN 口」時，命中目標將自動寫入核心策略集合並平滑分流至指定出口。"
+
+msgid "Global Routing Options"
+msgstr "全域分流選項"
+
+msgid "Enable Multi-WAN Policy Routing"
+msgstr "啟用多 WAN 策略路由"
+
+msgid "Enable Loose Reverse Path Filtering (rp_filter=2)"
+msgstr "啟用寬鬆反向路徑過濾（rp_filter=2）"
+
+msgid "Required by Linux for multi-WAN return packets to be accepted without asymmetric drop."
+msgstr "Linux 多 WAN 環境下允許非對稱回程封包通過所必需。"
+
+msgid "Alternate WAN / Tunnel Targets"
+msgstr "備用 WAN / 通道出口清單"
+
+msgid "Profile Name"
+msgstr "策略名稱"
+
+msgid "Linux Interface (dev)"
+msgstr "介面名稱（邏輯口或網卡裝置）"
+
+msgid "IPv4 Gateway (Optional)"
+msgstr "IPv4 閘道（留空自動取得）"
+
+msgid "Auto-detect"
+msgstr "自動偵測"
+
+msgid "Routing Table ID (1-252)"
+msgstr "獨立路由表號（1-252）"
+
+msgid "FWMark (Hex)"
+msgstr "FWMark 標記（十六進位）"
+
+msgid "Dynamic Route TTL"
+msgstr "動態路由存活時間"
+
+msgid "TCP RST on Reroute"
+msgstr "分流時觸發 TCP RST 重連"
+
+msgid "Granularity"
+msgstr "分流粒度"
+
+msgid "Destination IP"
+msgstr "目標 IP"
+
+msgid "Destination IP:Port"
+msgstr "目標 IP:連接埠"
+
+msgid "Source + Destination IP"
+msgstr "來源 IP + 目標 IP"
+
+msgid "Active Dynamic Policy Routes"
+msgstr "目前生效的動態策略路由"
+
+msgid "Synchronized WAN gateways and routing tables."
+msgstr "已同步所有 WAN 閘道與策略路由表。"
+
+msgid "Sync WAN Gateways"
+msgstr "同步 WAN 閘道"
+
+msgid "Rules & Gateway Hardening"
+msgstr "規則管理與閘道加固"
+
+msgid "Configure DNS enforcement, per-device scheduled rules, per-domain/GeoSite rules, dry-run simulation, and custom expr-lang YAML policies."
+msgstr "設定閘道 DNS 劫持加固、裝置排程策略、網域/GeoSite 規則、線上規則模擬與自訂 YAML 運算式規則。"
+
+msgid "Gateway DNS & QUIC Hardening"
+msgstr "閘道 DNS 與 QUIC 加固"
+
+msgid "Force LAN DNS to Router"
+msgstr "強制區域網路 DNS 導向路由器"
+
+msgid "Redirects LAN UDP/TCP port 53 to router DNS so DNS-SNI-IP consistency verification sees all resolutions."
+msgstr "將區域網路 TCP/UDP 53 連接埠重新導向至路由器本機 DNS，確保 DNS-SNI-IP 一致性驗證完整可見。"
+
+msgid "Block External DoT / DoQ (Port 853)"
+msgstr "阻斷外部 DoT / DoQ（853 連接埠）"
+
+msgid "Prevents clients from bypassing local DNS visibility via DNS-over-TLS or DNS-over-QUIC."
+msgstr "防止用戶端透過 DoT/DoQ 繞過路由器本機 DNS 監控。"
+
+msgid "Force QUIC/HTTP3 Fallback to TCP (Block UDP 443)"
+msgstr "強制 QUIC/HTTP3 回退 TCP（阻斷 UDP 443）"
+
+msgid "Optional aggressive control: browsers transparently fall back to TCP 443 while neutralizing QUIC proxies."
+msgstr "選用強控開關：瀏覽器將無感回退至 TCP 443，同時壓制基於 UDP 443 的 QUIC 代理。"
+
+msgid "Enable Protected Upstream DNS Verification"
+msgstr "啟用受保護上游 DNS 一致性驗證"
+
+msgid "Asynchronously cross-checks mismatched TLS/QUIC SNIs via a protected socket to eliminate CDN false positives."
+msgstr "透過受保護通訊端非同步查核異常 TLS/QUIC SNI，消除多節點 CDN 誤判。"
+
+msgid "Verification DNS Server"
+msgstr "驗證用上游 DNS 伺服器"
+
+msgid "UDP Port-Hopping Threshold (Distinct Ports / 60s)"
+msgstr "UDP 連接埠跳躍告警門檻（60 秒內不同連接埠數）"
+
+msgid "Global Port / Range Whitelist"
+msgstr "全域連接埠 / 範圍放行白名單"
+
+msgid "Comma-separated ports or ranges to bypass DPI (e.g. 123,500,20000-30000)."
+msgstr "以逗號分隔的免檢連接埠或範圍（例如 123,500,20000-30000）。"
+
+msgid "V2Ray GeoIP Database (geoip.dat)"
+msgstr "V2Ray GeoIP 資料庫（geoip.dat）"
+
+msgid "Optional path to V2Ray geoip.dat for geoip(ip.dst, \"cn\") rules."
+msgstr "選用的 V2Ray geoip.dat 路徑，用於 geoip(ip.dst, \"cn\") 規則。"
+
+msgid "V2Ray GeoSite Database (geosite.dat)"
+msgstr "V2Ray GeoSite 資料庫（geosite.dat）"
+
+msgid "Optional path to V2Ray geosite.dat for geosite(tls.sni, \"google@cn\") and geosite: domain rules."
+msgstr "選用的 V2Ray geosite.dat 路徑，用於 geosite(tls.sni, \"google@cn\") 與 geosite: 網域規則。"
+
+msgid "Custom Game Accelerator Domains (Anti-FP)"
+msgstr "自訂遊戲加速器網域白名單（防誤殺）"
+
+msgid "Comma-separated extra game booster domains automatically exempted from proxy rules (in addition to built-in UU/Leigod/Qiyou/XunYou/Biubiu/GearUP/ExitLag)."
+msgstr "逗號分隔的額外遊戲加速器網域，將自動豁免放行（於內建 UU/雷神/奇遊/迅遊/Biubiu/GearUP/ExitLag 之外補充）。"
+
+msgid "Custom Game Accelerator CIDRs (Anti-FP)"
+msgstr "自訂遊戲加速器網段白名單（防誤殺）"
+
+msgid "Comma-separated IP/CIDR blocks for custom game accelerator relay servers."
+msgstr "逗號分隔的自訂遊戲加速器中繼伺服器 IP/CIDR 網段。"
+
+msgid "Enable Async Webhook / Syslog Alerts"
+msgstr "啟用非同步 Webhook / Syslog 告警推送"
+
+msgid "Asynchronously forwards block/route alerts over a bounded non-blocking queue (never stalls packet forwarding)."
+msgstr "透過有界非阻塞佇列非同步推送阻斷/分流告警，絕不阻塞封包轉發。"
+
+msgid "Webhook URL (HTTP/HTTPS JSON)"
+msgstr "Webhook 推送位址（HTTP/HTTPS JSON）"
+
+msgid "Webhook HMAC-SHA256 Secret (Optional)"
+msgstr "Webhook HMAC-SHA256 簽章金鑰（選填）"
+
+msgid "Remote Syslog SIEM Server (UDP host:514)"
+msgstr "遠端 Syslog SIEM 伺服器（UDP host:514）"
+
+msgid "LAN Device / Subnet Policies"
+msgstr "區域網路裝置 / 網段策略"
+
+msgid "Client IP or CIDR"
+msgstr "用戶端 IP 或 CIDR 網段"
+
+msgid "Transport"
+msgstr "傳輸協定"
+
+msgid "All"
+msgstr "全部"
+
+msgid "Destination Ports (Optional)"
+msgstr "目標連接埠 / 範圍（選填）"
+
+msgid "Active Time Window"
+msgstr "生效時段"
+
+msgid "Weekdays"
+msgstr "生效星期"
+
+msgid "Bypass / Whitelist"
+msgstr "放行 / 加白"
+
+msgid "Route to WAN"
+msgstr "路由至備用 WAN"
+
+msgid "Target WAN"
+msgstr "目標 WAN"
+
+msgid "Domain Policies (SNI / QUIC / HTTP / DNS)"
+msgstr "網域策略（SNI / QUIC / HTTP / DNS）"
+
+msgid "Domain / Wildcard / GeoSite"
+msgstr "網域 / 萬用字元 / GeoSite 標籤"
+
+msgid "DNS Sinkhole Rewrite"
+msgstr "DNS 回應改寫（黑洞）"
+
+msgid "Sinkhole IPv4"
+msgstr "改寫目標 IPv4"
+
+msgid "Policy Dry-Run Simulator"
+msgstr "策略規則線上模擬器（Dry-Run）"
+
+msgid "Test how active rules and Pre-Route DNS-to-PBR evaluate a flow without modifying kernel sets or live traffic."
+msgstr "零副作用模擬測試目前生效規則及 DNS 預分流命中結果，不會修改核心集合或影響現網流量。"
+
+msgid "Source IP (192.168.1.100)"
+msgstr "來源裝置 IP (192.168.1.100)"
+
+msgid "Dest IP (198.51.100.1)"
+msgstr "目標 IP (198.51.100.1)"
+
+msgid "Port"
+msgstr "連接埠"
+
+msgid "Domain / SNI (e.g. api.openai.com)"
+msgstr "目標網域 / SNI (例如 api.openai.com)"
+
+msgid "No Proto Hint"
+msgstr "無協定模擬"
+
+msgid "Run Simulation"
+msgstr "執行模擬測試"
+
+msgid "GeoIP / GeoSite & Intelligence Databases"
+msgstr "GeoIP / GeoSite 與情報庫狀態"
+
+msgid "Databases and rules hot-reloaded."
+msgstr "情報資料庫與規則集已熱重載。"
+
+msgid "Hot Reload Databases"
+msgstr "熱重載資料庫"
+
+msgid "Export Config Backup"
+msgstr "匯出組態備份"
+
+msgid "codes"
+msgstr "個國家/地區碼"
+
+msgid "Not loaded"
+msgstr "未載入"
+
+msgid "tags"
+msgstr "個分類標籤"
+
+msgid "Offline Lists"
+msgstr "離線名單"
+
+msgid "Game Accelerators"
+msgstr "遊戲加速器庫"
+
+msgid "built-in"
+msgstr "個內建"
+
+msgid "custom"
+msgstr "個自訂"
+
+msgid "Custom YAML Rules"
+msgstr "自訂 YAML 規則"
+
+msgid "Validated, saved, and hot-reloaded custom YAML rules."
+msgstr "自訂 YAML 規則已驗證、儲存並熱重載。"
+
+msgid "Validate, Save & Hot Reload"
+msgstr "驗證、儲存並熱重載"
+
+msgid "Rolled back to last known-good custom rules and reloaded."
+msgstr "已回滾至上次正常執行的自訂規則並重載。"
+
+msgid "Rollback Last Good Rules"
+msgstr "回滾至上次正常規則"
+
+msgid "Allow / Bypass"
+msgstr "放行 / 豁免"
+
+msgid "Detection & Device Policy Rules"
+msgstr "偵測匹配與裝置策略規則"
+
+msgid "Match detected DPI protocols and/or LAN clients/subnets in order to Allow, Block, Route to a target WAN, or Audit before global Protocol Shields."
+msgstr "按順序匹配已偵測到的 DPI 協定與/或區網終端/網段，在全域協定防護之前執行放行、阻斷、分流至目標 WAN 或僅稽核。"
+
+msgid "Any LAN Client (All)"
+msgstr "所有區網終端 (全部)"
+
+msgid "Detected Protocol"
+msgstr "偵測到的協定"
+
+msgid "Any / Transport Only"
+msgstr "任意 / 僅按傳輸層"
+
+msgid "Category Hit Breakdown"
+msgstr "分類命中統計"
+
+msgid "Accelerator"
+msgstr "遊戲加速器"
+
+msgid "Circumvention / Proxy"
+msgstr "翻牆 / 代理"
+
+msgid "Other Tunnel"
+msgstr "其他隧道"
+
+msgid "Game Accelerators (Category: accelerator)"
+msgstr "第二層分類：遊戲加速器 (accelerator)"
+
+msgid "Commercial boosters (UU / Leigod / Qiyou / XunYou / Biubiu / GearUP / ExitLag) & native KCP / RakNet gaming tunnels."
+msgstr "商業遊戲加速器（UU / 雷神 / 奇遊 / 迅遊 / Biubiu / GearUP / ExitLag 及其國內中繼節點）與原生 KCP / RakNet 遊戲隧道。"
+
+msgid "Circumvention / Proxy (Category: circumvention)"
+msgstr "第二層分類：翻牆與代理 (circumvention)"
+
+msgid "Overseas circumvention proxies & VPN tunnels (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Trojan, Mieru, overseas SS/VMess/WireGuard/OpenVPN)."
+msgstr "跨境翻牆代理與 VPN 隧道（VLESS+REALITY、Hysteria 2、TUIC、AnyTLS、XHTTP、Trojan、Mieru 及境外 SS/VMess/WireGuard/OpenVPN）。"
+
+msgid "Other Tunnels & Domestic Encrypted (Category: other)"
+msgstr "第二層分類：其他隧道與國內加密 (other)"
+
+msgid "Enterprise VPNs (IPsec / L2TP / PPTP), outbound SSH tunnels, and domestic non-accelerator encrypted traffic."
+msgstr "企業級 VPN（IPsec / L2TP / PPTP）、出站 SSH 隧道及國內非加速器加密協定流量。"
+
+msgid "Audit & Allow (Log Only)"
+msgstr "僅稽核放行（記錄日誌，不阻斷）"
+
+msgid "Route to WAN / Gateway IP"
+msgstr "路由至指定 WAN 埠 / 閘道 IP"
+
+msgid "Delegate to Per-Protocol Shields"
+msgstr "交由下方單協定細則決定"
+
+msgid "Target Route (WAN / Next-Hop IP)"
+msgstr "目標路由出口（WAN 埠 / 下一跳 IP）"
+
+msgid "Define Layer-3 routing targets using either an alternate WAN/tunnel interface OR a next-hop Gateway IP (e.g. a LAN side-router / transparent proxy IP). Loop prevention and ICMP redirect suppression are applied automatically."
+msgstr "定義第三層路由出口：既可指定備用 WAN / 隧道網卡介面，也可直接填寫下一跳閘道 IP（如區網旁路由 / 透明代理 IP）。系統自動辨識出介面、停用 ICMP 重導向並排除回程防迴圈。"
+
+msgid "Route Targets (WAN Interface / Next-Hop Gateway IP)"
+msgstr "第三層路由出口目標（WAN 埠 / 下一跳閘道 IP）"
+
+msgid "Target Type"
+msgstr "出口類型"
+
+msgid "WAN / Tunnel Interface"
+msgstr "WAN / 隧道介面"
+
+msgid "Next-Hop Gateway IP (Side-Router)"
+msgstr "下一跳閘道 IP（旁路由 / 代理閘道）"
+
+msgid "Linux Interface (Optional for Gateway IP)"
+msgstr "Linux 出介面（填閘道 IP 時可留空自動辨識）"
+
+msgid "Auto via gateway / eth1 / wan2 / wg0"
+msgstr "自動辨識 / eth1 / wan2 / wg0"
+
+msgid "Next-Hop Gateway IP (Side-Router / WAN GW)"
+msgstr "下一跳閘道 IP（旁路由 IP / WAN 閘道）"
+
+msgid "192.168.1.2 (Side-Router) or Auto"
+msgstr "如 192.168.1.2（旁路由）或留空自動"
+
+msgid "Traffic Category (Layer 2)"
+msgstr "流量分類 (第二層)"
+
+msgid "All Categories"
+msgstr "全部分類"
+
+msgid "Game Accelerator (accelerator)"
+msgstr "遊戲加速器 (accelerator)"
+
+msgid "Circumvention / Proxy (circumvention)"
+msgstr "翻牆 / 代理 (circumvention)"
+
+msgid "Other Tunnel (other)"
+msgstr "其他隧道 (other)"
+
+msgid "Target Route"
+msgstr "目標路由出口"
+
+msgid "Category"
+msgstr "分類"
+
+msgid "Circumvention"
+msgstr "翻牆"
+
+msgid "Other"
+msgstr "其他"
+
+msgid "3-Layer DPI Detection, Programmable Traffic Classification & Policy-Based Routing firewall."
+msgstr "三層架構 DPI 深度偵測、可程式化流量分類與策略路由防火牆。"
+
+msgid "3-Layer Pipeline Architecture"
+msgstr "三層管線架構"
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, and manage WAN/side-router routing targets with automatic anti-loop protection."
+msgstr "為第二層的每個流量分類設定預設處置動作（阻斷、分流至指定 WAN 口或下一跳閘道 IP、放行或稽核），並管理多 WAN / 旁路由出口目標（自動防迴圈）。"
+
+msgid "Automatically downloads and hot-reloads the latest geoip.dat and geosite.dat in the background on schedule."
+msgstr "按設定週期於背景自動下載最新 geoip.dat 與 geosite.dat，驗證通過後無感熱重載。"
+
+msgid "Auto-Update Interval"
+msgstr "自動更新週期"
+
+msgid "By default, \"circumvention\" matches ONLY mainstream circumvention protocols (VLESS+REALITY, Hysteria 2, TUIC, AnyTLS, XHTTP, Mieru, Trojan, FET, UDP-FET, WireGuard) and whitelists domestic CN IPs via GeoIP Exclude = cn. Legacy/GFW-cracked protocols (SOCKS, HTTP CONNECT, OpenVPN, IPsec, SSH) are excluded from circumvention and placed in \"other\"."
+msgstr "預設「翻牆（circumvention）」規則僅偵測主流現代翻牆協定（VLESS+REALITY、Hysteria 2、TUIC、AnyTLS、XHTTP、Mieru、Trojan、FET、UDP-FET、WireGuard），並透過 GeoIP 排除 = cn 自動將中國大陸 IP 加入白名單；已被完整破解的傳統協定（SOCKS、HTTP CONNECT、OpenVPN、IPsec、SSH）已移出翻牆規則並歸入「其他（other）」。"
+
+msgid "Circumvention (circumvention)"
+msgstr "翻牆 / 代理 (circumvention)"
+
+msgid "Configure how each classified traffic category is handled: Block, Route to a WAN interface or Next-Hop Gateway IP, Allow, Audit, or Off."
+msgstr "設定第二層各流量分類的預設處置方式：阻斷、分流至指定 WAN 口或下一跳閘道 IP、放行、僅稽核或關閉。"
+
+msgid "Custom Destination CIDRs (CSV)"
+msgstr "自訂目標網段 CIDRs（逗號分隔）"
+
+msgid "Custom Domains / Wildcards (CSV)"
+msgstr "自訂網域 / 萬用字元（逗號分隔）"
+
+msgid "Custom GeoIP Download URL (Optional)"
+msgstr "自訂 GeoIP 下載網址（選填）"
+
+msgid "Custom GeoSite Download URL (Optional)"
+msgstr "自訂 GeoSite 下載網址（選填）"
+
+msgid "Daily (24h)"
+msgstr "每天（24 小時）"
+
+msgid "Delegate to Layer 2 (Recommended)"
+msgstr "交由第二層分類器處理（建議）"
+
+msgid "Direct Override Action"
+msgstr "第一層直接覆寫動作"
+
+msgid "Disabled (Off)"
+msgstr "已停用（關閉）"
+
+msgid "Domestic China (CN)"
+msgstr "中國大陸（國內）"
+
+msgid "Downloading & Verifying..."
+msgstr "正在下載並驗證資料庫..."
+
+msgid "Downloads latest V2Ray geoip.dat & geosite.dat (ISO countries + service categories like Cloudflare/Google/Telegram) via China-accessible mirrors with integrity verification."
+msgstr "透過高可用鏡像自動下載最新 V2Ray geoip.dat 與 geosite.dat（含全球國家/地區代碼及 Cloudflare/Google/Telegram 等服務類別），經完整性驗證後原子替換。"
+
+msgid "Enable Automatic GeoIP / GeoSite Updates"
+msgstr "啟用 GeoIP / GeoSite 排程自動更新"
+
+msgid "Every 3 Days (72h)"
+msgstr "每 3 天（72 小時）"
+
+msgid "Fine Rules & Hardening"
+msgstr "精細規則與加固"
+
+msgid "GeoIP & GeoSite Auto-Update Configuration"
+msgstr "GeoIP 與 GeoSite 自動更新設定"
+
+msgid "GeoIP & GeoSite updated: %d GeoIP codes, %d GeoSite tags."
+msgstr "GeoIP 與 GeoSite 更新成功：已載入 %d 個地區/類別碼、%d 個網域標籤。"
+
+msgid "GeoIP / GeoSite Intelligence & Auto-Update"
+msgstr "GeoIP / GeoSite 地區與類別資料庫及自動更新"
+
+msgid "GeoIP Database (geoip.dat)"
+msgstr "GeoIP 資料庫（geoip.dat）"
+
+msgid "GeoIP Database File Path"
+msgstr "GeoIP 資料庫檔案路徑"
+
+msgid "GeoIP DB"
+msgstr "GeoIP 地區庫"
+
+msgid "GeoIP Exclude (Whitelist)"
+msgstr "GeoIP 排除（地區白名單）"
+
+msgid "GeoIP Include (Region/Cat)"
+msgstr "GeoIP 包含（限定地區/類別）"
+
+msgid "GeoIP update failed."
+msgstr "GeoIP 更新失敗。"
+
+msgid "GeoSite Database (geosite.dat)"
+msgstr "GeoSite 資料庫（geosite.dat）"
+
+msgid "GeoSite Database File Path"
+msgstr "GeoSite 資料庫檔案路徑"
+
+msgid "GeoSite Exclude Tags (CSV)"
+msgstr "GeoSite 排除標籤（逗號分隔）"
+
+msgid "GeoSite Include Tags (CSV)"
+msgstr "GeoSite 包含標籤（逗號分隔）"
+
+msgid "Inspect how OpenGFW classifies any IPv4/IPv6 address by country, domestic/overseas region, GeoIP service categories, Cloud/CDN, and game accelerator database."
+msgstr "即時查詢任意 IPv4/IPv6 的國家/地區、國內外歸屬、GeoIP 服務類別（Cloudflare/Google/Telegram 等）、雲端 CDN 與遊戲加速器庫分類結果。"
+
+msgid "IP Region & Category Lookup"
+msgstr "IP 地區與類別即時查詢"
+
+msgid "Layer 0 (Whitelist / Blacklist) -> Layer 1 (Protocol Detection below) -> Layer 2 (Classifier & GeoIP tab) -> Layer 3 (Routing & Policies tab). Leave Layer-1 direct shields set to \"Delegate to Layer 2\" so Layer 2 classification governs cleanly."
+msgstr "第 0 層（黑白名單）-> 第 1 層（下方協定偵測）-> 第 2 層（分類器與 GeoIP 頁籤）-> 第 3 層（路由與分類處置頁籤）。建議保持第一層直接覆寫為「交由第二層分類器處理」，由第二層規則統一精準分類。"
+
+msgid "Layer 1"
+msgstr "第一層偵測"
+
+msgid "Layer 1 Protocols (CSV)"
+msgstr "第一層協定清單（逗號分隔）"
+
+msgid "Layer 2 Category"
+msgstr "第二層流量分類"
+
+msgid "Layer 2 Classification Rules (Evaluated in Order)"
+msgstr "第二層自訂分類規則（依序比對）"
+
+msgid "Layer 2 Classifier & GeoIP"
+msgstr "第二層：分類器與 GeoIP"
+
+msgid "Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, other). Enable, disable, edit, reorder, or add custom categories freely."
+msgstr "第二層將第一層偵測出的協定結合 GeoIP 地區/類別、GeoSite、網域與 CIDR 網段劃分為流量類別（預設內建：翻牆、遊戲加速器、其他），支援自由開關、編輯、排序與新增自訂分類。"
+
+msgid "Layer 2 Rules"
+msgstr "第二層規則"
+
+msgid "Layer 2: Programmable Traffic Classifier & GeoIP"
+msgstr "第二層：可程式化流量分類器與 GeoIP"
+
+msgid "Layer 3 Category Dispositions (From Layer 2 Classifier)"
+msgstr "第三層分類處置策略（承接第二層分類結果）"
+
+msgid "Layer 3 Routing & Policies"
+msgstr "第三層：路由與分類處置"
+
+msgid "Layer 3: Category Policies & Multi-WAN / Gateway IP Routing"
+msgstr "第三層：分類處置與多 WAN / 閘道 IP 路由"
+
+msgid "Leave blank to use built-in jsDelivr + GitHub fallback mirrors automatically."
+msgstr "留空將自動使用內建 jsDelivr + GitHub 備援鏡像。"
+
+msgid "Lookup failed."
+msgstr "查詢失敗。"
+
+msgid "Lookup IP"
+msgstr "查詢 IP 歸屬與類別"
+
+msgid "Match Game Accelerator DB"
+msgstr "聯動遊戲加速器特徵庫"
+
+msgid "Monthly (720h)"
+msgstr "每月（720 小時）"
+
+msgid "Overseas"
+msgstr "海外地區"
+
+msgid "Overview & Layer 1"
+msgstr "總覽與第一層偵測"
+
+msgid "Private / LAN"
+msgstr "區域網路 / 內網"
+
+msgid "Region / GeoIP"
+msgstr "地區 / GeoIP 類別"
+
+msgid "Rule Name"
+msgstr "規則名稱"
+
+msgid "Scheduled Auto-Update"
+msgstr "排程自動更新"
+
+msgid "Update GeoIP & GeoSite Now"
+msgstr "立即更新 GeoIP / GeoSite"
+
+msgid "Updated"
+msgstr "更新時間"
+
+msgid "Weekly (168h - Recommended)"
+msgstr "每週（168 小時，建議）"
+
+msgid "Overview"
+msgstr "執行總覽"
+
+msgid "Layer 1 Detection"
+msgstr "第一層：協定偵測"
+
+msgid "Layer 0 (Whitelist & Blacklist) -> Layer 1 (Protocol Detection) -> Layer 2 (Classifier & GeoIP) -> Layer 3 (Routing & Policies)."
+msgstr "第 0 層（黑白名單）-> 第 1 層（協定偵測）-> 第 2 層（分類器與 GeoIP）-> 第 3 層（路由與分類處置）。"
+
+msgid "Layer 1: Protocol Detection & Direct Overrides"
+msgstr "第一層：協定特徵偵測與直通覆寫"
+
+msgid "Layer 1 inspects TCP/UDP flows for 16 proxy, VPN, and accelerator protocols and feeds detections into the Layer 2 Classifier. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean 3-layer operation, or set a direct action to bypass Layer 2 for an individual protocol."
+msgstr "第一層對 TCP/UDP 流量執行 16 項代理、VPN 與遊戲加速器協定特徵辨識，並將偵測結果送入第二層分類器。常規三層架構建議保持「交由第二層分類器處理（建議）」；如需針對單一協定跳過第二層直接處置，可單獨設定直通覆寫動作。"
+
+msgid "Auto Add to List"
+msgstr "自動加入黑白名單"
+
+msgid "Do Not Add"
+msgstr "不新增"
+
+msgid "Add Dest IP to Blacklist"
+msgstr "將目標 IP 加入黑名單"
+
+msgid "Add Source IP to Blacklist"
+msgstr "將來源裝置 IP 加入黑名單"
+
+msgid "Add Dest IP to Whitelist"
+msgstr "將目標 IP 加入白名單"
+
+msgid "Add Source IP to Whitelist"
+msgstr "將來源裝置 IP 加入白名單"
+
+msgid "Auto List Expiry"
+msgstr "自動名單有效期"
+
+msgid "1 Hour"
+msgstr "1 小時"
+
+msgid "6 Hours"
+msgstr "6 小時"
+
+msgid "24 Hours (Default)"
+msgstr "24 小時（預設）"
+
+msgid "7 Days (168h)"
+msgstr "7 天（168 小時）"
+
+msgid "Until Restart"
+msgstr "直到重啟"
+
+msgid "Layer 3 Auto-Added Whitelist & Blacklist (Runtime)"
+msgstr "第三層自動加入的黑白名單（執行期）"
+
+msgid "IPs automatically added by Layer-3 policies take immediate effect in Layer 0 with zero flash wear. Promote any entry to save permanently."
+msgstr "由第三層規則自動加入的 IP 會立即於第 0 層生效（純記憶體、零快閃記憶體磨損），點擊「轉為永久名單」可寫入設定永久保存。"
+
+msgid "List"
+msgstr "名單類型"
+
+msgid "Scope"
+msgstr "比對方向"
+
+msgid "No active Layer-3 auto-added IPs."
+msgstr "暫無第三層自動加入的黑白名單項目。"
+
+msgid "Promote to Permanent"
+msgstr "轉為永久名單"
+
+msgid "Removed %s from runtime auto-list."
+msgstr "已從執行期自動名單中移除 %s。"
+
+msgid "Source IP"
+msgstr "來源裝置 IP"
+
+
+msgid "Layer 0 Access Lists"
+msgstr "第 0 層：黑白名單"
+
+msgid "Layer 0 · Access Lists"
+msgstr "Layer 0 · 黑白名單"
+
+msgid "Layer 1 · Protocol Detection"
+msgstr "Layer 1 · 協定偵測"
+
+msgid "Layer 2 · Classifier & GeoIP"
+msgstr "Layer 2 · 分類與 GeoIP"
+
+msgid "Layer 3 · Routing & Policies"
+msgstr "Layer 3 · 路由與策略"
+
+msgid "4-Layer DPI Pipeline: Layer 0 Access Lists, Layer 1 Protocol Detection, Layer 2 Classifier & GeoIP, and Layer 3 Policy Routing."
+msgstr "四層架構 DPI 管線：Layer 0 全域黑白名單 → Layer 1 協定偵測 → Layer 2 分類器與 GeoIP → Layer 3 路由與策略處置。"
+
+msgid "Highest-priority global allow / block"
+msgstr "最高優先級全域放行與阻斷"
+
+msgid "On-demand DPI analyzers & direct overrides"
+msgstr "按需啟用協定分析器與直通覆寫"
+
+msgid "Programmable categories & GeoIP lookup"
+msgstr "自訂分類規則與 GeoIP 地區查詢"
+
+msgid "Block, Multi-WAN / Gateway IP, Auto-List"
+msgstr "阻斷 / 多 WAN / 旁路由 IP / 自動加名單"
+
+msgid "protocols"
+msgstr "種協定"
+
+msgid "targets"
+msgstr "個出口"
+
+msgid "active"
+msgstr "條生效"
+
+msgid "Layer 0: Global Whitelist & Blacklist"
+msgstr "第 0 層：全域白名單與黑名單"
+
+msgid "Layer 0 executes FIRST before Layer 1 DPI detection, Layer 2 classification, and Layer 3 routing. Whitelisted traffic bypasses all inspection immediately; blacklisted traffic is dropped immediately."
+msgstr "第 0 層在所有 Layer 1 協定偵測、Layer 2 分類與 Layer 3 路由之前最先執行。命中白名單的流量立即免檢放行；命中黑名單的流量立即阻斷。"
+
+msgid "Layer 3 Auto-Added (Runtime)"
+msgstr "第 3 層自動加名單（執行期）"
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP flows for 16 proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr "第 1 層在第 0 層黑白名單之後執行，對 TCP/UDP 流量進行 16 類代理、VPN 與遊戲加速器協定特徵偵測，並將結果送入第 2 層分類器。建議保持「交由第二層分類器處理（建議）」以實現清晰的分層聯動。"
+
+msgid "Assign default actions (Block, Route to WAN or Next-Hop Gateway IP, Allow, or Audit) to every Layer-2 traffic category, optionally feed matched IPs back to Layer 0 Access Lists, and manage WAN/side-router targets with automatic anti-loop protection."
+msgstr "為第 2 層的每個流量分類設定預設處置動作（阻斷、分流至 WAN 口或下一跳閘道 IP、放行或稽核），支援將命中 IP 自動回饋至第 0 層黑白名單，並管理多 WAN / 旁路由出口目標（自動防迴圈）。"
+
+msgid "VLESS / XUDP / XTLS-Vision"
+msgstr "VLESS / XUDP / XTLS-Vision"
+
+msgid "Raw VLESS+XUDP wire parser, TLS Vision/XUDP multiplexed streams, encrypted XHTTP, and mKCP"
+msgstr "原生 VLESS+XUDP 訊框解析、TLS Vision/XUDP 多工串流、加密 XHTTP 與 mKCP 偵測"
+
+msgid "DNS-SNI-IP consistency, TLS 1.3 SessionID entropy & forged Ed25519 cert flight (ECH-safe)"
+msgstr "DNS-SNI-IP 一致性驗證、TLS 1.3 SessionID 熵值與偽造 Ed25519 憑證訊框長度分析（相容 ECH）"
+
+msgid "TUIC v4 / v5 / Juicity / MASQUE"
+msgstr "TUIC v4 / v5 / Juicity / MASQUE"
+
+msgid "QUIC Initial ALPN, RFC 9221 DATAGRAM transport parameters & SNI-IP correlation"
+msgstr "QUIC Initial ALPN、RFC 9221 DATAGRAM 傳輸參數與 SNI-IP 關聯分析"
+
+msgid "simple-obfs / Snell"
+msgstr "simple-obfs / Snell 混淆代理"
+
+msgid "Shadowsocks/Snell simple-obfs HTTP & forged SessionTicket TLS masquerading"
+msgstr "Shadowsocks / Snell 之 simple-obfs HTTP 偽裝與偽造 SessionTicket TLS 混淆偵測"
+
+msgid "Tor (ORPort / Bridge TLS)"
+msgstr "Tor（洋蔥路由 ORPort / 橋接 TLS）"
+
+msgid "514-byte Tor cell periodicity over TLS ApplicationData with constant AEAD overhead"
+msgstr "基於 TLS ApplicationData 固定 AEAD 開銷下之 514 位元組 Tor 單元週期性特徵偵測"
+
+msgid "Telegram MTProto Proxy"
+msgstr "Telegram MTProto 代理"
+
+msgid "MTProto FakeTLS (ee secret) 64-byte Obfuscated2-in-TLS detection"
+msgstr "MTProto FakeTLS（ee 金鑰）TLS 內嵌 64 位元組 Obfuscated2 初始化訊框偵測"
+
+msgid "DNS Tunneling (iodine / dnstt)"
+msgstr "DNS 隱蔽通道（iodine / dnstt）"
+
+msgid "High-entropy long-label DNS TXT/NULL/CNAME burst & subdomain tunneling detection"
+msgstr "高熵長標籤 DNS TXT/NULL/CNAME 突發查詢與子網域通道偵測"
+
+msgid "WireGuard / AmneziaWG / WARP / Tailscale"
+msgstr "WireGuard / AmneziaWG / WARP / Tailscale"
+
+msgid "Noise_IKpsk2, AmneziaWG S1/S2/Jc padding, Cloudflare WARP & Tailscale Disco"
+msgstr "Noise_IKpsk2、AmneziaWG S1/S2/Jc 填充、Cloudflare WARP 與 Tailscale Disco 協定偵測"
+
+msgid "OpenVPN (Classic / tls-crypt-v2)"
+msgstr "OpenVPN（經典 / tls-crypt-v2）"
+
+msgid "TCP & UDP Hard-Reset handshake including tls-crypt-v2 WKC packets"
+msgstr "TCP 與 UDP Hard-Reset 交握狀態機（完整支援 tls-crypt-v2 WKC 封裝封包）"
+
+msgid "IPsec / L2TP / PPTP / ZeroTier / ESP / GRE"
+msgstr "IPsec / L2TP / PPTP / ZeroTier / ESP / GRE"
+
+msgid "IKEv1/IKEv2, NAT-T (4500), L2TP (1701), PPTP (1723), ZeroTier VL1, ESP & GRE"
+msgstr "IKEv1/IKEv2、NAT-T (4500)、L2TP (1701)、PPTP (1723)、ZeroTier VL1、ESP 與 GRE 通道偵測"
+
+msgid "Layer 1 runs after Layer 0 Access Lists, inspecting TCP/UDP/ESP/GRE flows across 21 detector modules covering 30+ proxy, VPN, and accelerator protocols before passing detections to Layer 2. Leave direct override actions set to \"Delegate to Layer 2 (Recommended)\" for clean layered operation."
+msgstr "Layer 1 緊接於 Layer 0 黑白名單之後執行，內建 21 個偵測模組涵蓋 30+ 代理、VPN 與遊戲加速器協定（TCP/UDP/ESP/GRE），並將辨識結果交由 Layer 2 分類。建議將直控動作維持為「交由 Layer 2 處理（推薦）」，以保持清晰的分層架構。"
+
+msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in \"other\"."
+msgstr "預設情況下，「翻牆 (circumvention)」僅比對主流代理與翻牆協定（VLESS/XUDP、REALITY、Hysteria 2、TUIC/Juicity/MASQUE、AnyTLS、XHTTP、Mieru、Trojan、simple-obfs、Tor、MTProto、DNS 通道、FET、UDP-FET、WireGuard/AmneziaWG/WARP），並透過 GeoIP 排除 = cn 自動放行中國大陸 IP；企業/組網 VPN（IPsec/ESP/GRE、OpenVPN、SoftEther、SSTP、AnyConnect、Tailscale、ZeroTier、SOCKS、HTTP CONNECT、SSH）預設歸入「其他 (other)」。"
+
+msgid "Abstain Min Margin (Top1 - Top2)"
+msgstr "拒識最小間隔 (Top1 - Top2)"
+
+msgid "Abstain Min Probability"
+msgstr "拒識最小信心機率"
+
+msgid "Bytes Before Verdict P95"
+msgstr "裁決前已轉發位元組 P95"
+
+msgid "Classified / Abstain"
+msgstr "已識別 / 證據不足拒識"
+
+msgid "Decoupled Stage-2.5 ML recognition (IPQ9570+ / 2 GB RAM). Outputs protocol families, abstain, and audit-only novelty; Layer 2 / Layer 3 policies decide allow, route, or block."
+msgstr "解耦式 Stage-2.5 機器學習識別（IPQ9570+ / 2GB 記憶體）。僅輸出協定族、證據不足拒識與陌生流量稽核訊號，放行、分流或封鎖由第 2/3 層策略層獨立決定。"
+
+msgid "Early-Release Dormant Stub"
+msgstr "提前釋放休眠觀察樁"
+
+msgid "Fraction of early-released flows kept in full observation during Shadow mode to measure late-activation recall (default 0.05)."
+msgstr "影子模式下隨機保留原本提前釋放流的比例，用於實測提前釋放節省的記憶體與晚發特徵召回損失（預設 0.05）。"
+
+msgid "Holdout / Late Flips"
+msgstr "影子留存 / 晚發翻轉"
+
+msgid "Hybrid (Experimental)"
+msgstr "混合模式（實驗）"
+
+msgid "Hybrid (Experimental: Validate IPQ9570 Benchmark First)"
+msgstr "混合模式（實驗：須先通過 IPQ9570 實板壓測）"
+
+msgid "Independent switch: observe ML detections without blocking or rerouting in both Streaming and Hybrid modes."
+msgstr "獨立正交開關：在串流與混合模式下皆可先僅稽核觀察，不觸發封鎖或分流。"
+
+msgid "Inference P50 / P99"
+msgstr "推論延遲 P50 / P99"
+
+msgid "Local Benign Prototypes"
+msgstr "本機良性原型數"
+
+msgid "M1 Built-in Fallback"
+msgstr "M1 內建降級引擎"
+
+msgid "M1: LightGBM + 5-min Endpoint Stats"
+msgstr "M1：LightGBM + 5分鐘端點廉價統計"
+
+msgid "M2: + Length / IAT / RTT Sequence Model"
+msgstr "M2：+ 封包長度 / 時間間隔 / RTT 序列模型"
+
+msgid "M3: + 6x256B Raw-Byte NetMamba"
+msgstr "M3：+ 6x256B 原始位元組 NetMamba"
+
+msgid "M4: + Endpoint Flow-GAT Graph"
+msgstr "M4：+ 端點 Flow-GAT 圖模型"
+
+msgid "Mark Benign"
+msgstr "標記為良性"
+
+msgid "ML Detection Mode"
+msgstr "機器學習偵測模式"
+
+msgid "ML detection mode updated."
+msgstr "機器學習偵測模式已更新。"
+
+msgid "ML Encrypted Traffic Recognition"
+msgstr "機器學習加密流量識別"
+
+msgid "ML Encrypted Traffic Recognition Settings"
+msgstr "機器學習加密流量識別設定"
+
+msgid "ML Enterprise VPN"
+msgstr "ML 企業 VPN"
+
+msgid "ML Novel (Audit-Only)"
+msgstr "ML 陌生流量（僅稽核）"
+
+msgid "ML Off"
+msgstr "關閉 ML"
+
+msgid "ML Proxy"
+msgstr "ML 代理隧道"
+
+msgid "ML Shadow"
+msgstr "ML 影子觀察"
+
+msgid "Model Ablation Tier"
+msgstr "模型漸進消融檔位"
+
+msgid "Novel (Audit-Only)"
+msgstr "陌生流量（僅稽核）"
+
+msgid "Novel Audit"
+msgstr "陌生稽核"
+
+msgid "Open-Set Novelty Threshold"
+msgstr "開集陌生距離門檻"
+
+msgid "Orthogonal Shadow Mode (Audit-Only)"
+msgstr "獨立影子模式（僅稽核不處置）"
+
+msgid "Policy Enforcing"
+msgstr "策略生效中"
+
+msgid "Realtime (Bounded Timeout Fail-Open)"
+msgstr "即時模式（有界逾時自動放行）"
+
+msgid "Registered %s -> %s as Local Benign ML Prototype."
+msgstr "已將 %s -> %s 註冊為本機良性 ML 原型。"
+
+msgid "Release active buffers after two consecutive low-score windows while keeping a 32-byte burst wake-up stub."
+msgstr "連續兩個低分視窗後釋放活躍特徵快取，僅保留 32 位元組休眠樁以於流量突發時自動喚醒。"
+
+msgid "Shadow Audit"
+msgstr "影子觀察"
+
+msgid "Shadow Holdout Probe Rate"
+msgstr "影子留存探針比例"
+
+msgid "Shadow: OFF"
+msgstr "影子：關"
+
+msgid "Shadow: ON"
+msgstr "影子：開"
+
+msgid "Sidecar Connected"
+msgstr "推論邊車已連線"
+
+msgid "Streaming"
+msgstr "串流偵測"
+
+msgid "Streaming (Recommended: Zero Forwarding Latency)"
+msgstr "串流偵測（建議：零轉發延遲）"
+
+msgid "Tier"
+msgstr "模型檔位"
+
+msgid "Window Drop Rate"
+msgstr "視窗丟棄率"
+
+msgid "(configured — leave blank to keep)"
+msgstr "（已設定 — 留空保持不變）"
+
+msgid "actual"
+msgstr "實際"
+
+msgid "Async Enforcement Scope"
+msgstr "非同步處置範圍"
+
+msgid "Degraded"
+msgstr "已降級"
+
+msgid "Destination IP Ban (Non-CDN opt-in)"
+msgstr "封鎖目的 IP（僅限非 CDN 手動啟用）"
+
+msgid "Enter new HMAC secret"
+msgstr "輸入新的 HMAC 金鑰"
+
+msgid "Enterprise / Mesh VPN"
+msgstr "企業 / 組網 VPN"
+
+msgid "Enterprise / Mesh VPN (vpn)"
+msgstr "企業 / 組網 VPN (vpn)"
+
+msgid "Gray-Zone + Mid/Stream Windows"
+msgstr "灰區 + 中段/串流視窗"
+
+msgid "Gray-Zone Only (Recommended: lowest CPU, <0.1% M2 calls)"
+msgstr "僅灰區升級（推薦：CPU 開銷最低，M2 呼叫率 <0.1%）"
+
+msgid "M2 Escalation Policy"
+msgstr "M2 級聯升級策略"
+
+msgid "M2 Escalations"
+msgstr "M2 升級次數"
+
+msgid "M2: + Length / IAT / RTT Sequence Model (Recommended)"
+msgstr "M2：+ 封包長度 / 間隔 / RTT 序列模型（推薦）"
+
+msgid "Never (M1 Only)"
+msgstr "永不升級（僅 M1）"
+
+msgid "Shadow Blast Max / Ev"
+msgstr "影子波及峰值 / 次數"
+
+msgid "Sidecar"
+msgstr "推理側車"
+
+msgid "Single Flow 5-Tuple Only (Recommended: zero shared-IP collateral)"
+msgstr "僅單流五元組（推薦：零共享 IP 誤傷）"
+
+msgid "Stored strictly in root-only /etc/opengfw/webhook.secret (0600), never exposed via UCI or read-only exports. Leave blank to keep current secret."
+msgstr "僅儲存於 root 專用檔案 /etc/opengfw/webhook.secret (0600)，絕不透過 UCI 或唯讀匯出暴露。留空則保留目前金鑰。"
+
+msgid "Stored strictly in root-only /etc/opengfw/webhook.url (0600), never exposed via UCI or read-only exports. Leave blank to keep current URL."
+msgstr "僅儲存於 root 專用檔案 /etc/opengfw/webhook.url (0600)，絕不透過 UCI 或唯讀匯出暴露。留空則保留目前 URL。"
+
+msgid "VPN"
+msgstr "VPN"
+
+msgid "Enforcement mode switched to %s and saved."
+msgstr "執行模式已切換為 %s 並持久化儲存。"

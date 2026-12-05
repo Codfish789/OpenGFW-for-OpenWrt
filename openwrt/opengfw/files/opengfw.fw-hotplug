@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Restore OpenGFW nftables/iptables DPI, PBR, and guard tables after fw4/fw3 firewall reloads.
+# OpenWrt's fw4 reload runs `nft flush ruleset`, which deletes opengfw_dpi, opengfw_block,
+# opengfw_pbr, and opengfw_guard unless re-applied from /etc/hotplug.d/firewall/.
+
+[ "$ACTION" = "reload" ] || [ "$ACTION" = "restart" ] || [ "$ACTION" = "start" ] || exit 0
+
+. /lib/functions.sh
+config_load opengfw
+config_get_bool enabled main enabled 0
+[ "$enabled" -eq 1 ] || exit 0
+
+[ -x "/usr/libexec/opengfw/fw-helper.sh" ] && /usr/libexec/opengfw/fw-helper.sh apply >/dev/null 2>&1 || true
+
+if [ -S "/var/run/opengfw.sock" ] && [ -x "/usr/bin/opengfwd" ]; then
+	if command -v nft >/dev/null 2>&1; then
+		if ! nft list table inet opengfw_dpi >/dev/null 2>&1 && ! nft list table inet opengfw_block >/dev/null 2>&1; then
+			logger -t opengfw "firewall ${ACTION}: OpenGFW dataplane tables cleared by firewall reload; restarting opengfw"
+			/etc/init.d/opengfw restart >/dev/null 2>&1 || true
+			exit 0
+		fi
+	fi
+	logger -t opengfw "firewall ${ACTION}: restoring OpenGFW PBR/guard tables"
+	/etc/init.d/opengfw validate >/dev/null 2>&1 || true
+	/usr/bin/opengfwd ctl reload >/dev/null 2>&1 || true
+fi

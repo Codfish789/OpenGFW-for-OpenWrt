@@ -1,0 +1,55 @@
+# Build outputs
+/bin/
+/dist/
+/build/
+*.exe
+*.out
+*.test
+*.prof
+coverage
+coverage.txt
+coverage.html
+coverage.out
+
+# OpenWrt package artifacts
+*.ipk
+*.apk
+*.tar.gz
+*.sha256
+
+# Local runtime/dev configs
+config.local.yaml
+rules.local.yaml
+*.sock
+*.pid
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ML training environment, raw datasets, captures & large checkpoints
+ml/.venv/
+ml/datasets/raw/
+ml/datasets/extracted/
+ml/datasets/extracted_v2/
+ml/capture/pcaps/
+ml/capture/bin/
+ml/capture/scripts/
+ml/**/__pycache__/
+ml/trainer/artifacts_v2/
+ml/trainer/artifacts/*.pt
+ml/trainer/artifacts/*.onnx
+ml/trainer/artifacts/*.lgb
+ml/trainer/artifacts/*.ogml2
+ml/trainer/artifacts/*.pem
+ml/trainer/artifacts/*.pub.hex
+*ed25519*.pem
+!*_pub.pem
+ml/trainer/artifacts/*.tsv
+ml/trainer/artifacts/*.json
+ml/trainer/artifacts/lopo_*/
