@@ -4,6 +4,7 @@
 package routing
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -97,7 +98,9 @@ func resolveOpenWrtInterface(iface string) (l3Dev string, gw4 string, gw6 string
 	if _, err := os.Stat(filepath.Join("/sys/class/net", iface)); err == nil {
 		return iface, "", ""
 	}
-	out, err := exec.Command("ubus", "call", "network.interface."+iface, "status").Output()
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "ubus", "call", "network.interface."+iface, "status").Output()
 	if err != nil {
 		return iface, "", ""
 	}
@@ -142,7 +145,9 @@ func resolveGatewayDevice(gw string, ipv6 bool) string {
 	if ipv6 {
 		family = "-6"
 	}
-	out, err := exec.Command("ip", family, "route", "get", ip.String()).Output()
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "ip", family, "route", "get", ip.String()).Output()
 	if err != nil {
 		return ""
 	}
@@ -741,7 +746,9 @@ func (b *linuxBackend) Cleanup(targets []protocol.WANTarget) error {
 }
 
 func runCmd(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, name, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %v failed: %w (%s)", name, args, err, strings.TrimSpace(string(out)))
@@ -750,7 +757,9 @@ func runCmd(name string, args ...string) error {
 }
 
 func runCmdStdin(stdin string, name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, name, args...)
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

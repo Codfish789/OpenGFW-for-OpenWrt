@@ -52,15 +52,13 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, ac reas
 		f.worker.audit.IncStream()
 	}
 
-	pol := f.worker.getPolicy()
+	// Hard SYN-flood memory guard: aggressively reap stale flows when activeTCP spikes.
+	if len(f.worker.activeTCP) >= maxActiveTCPPerWorker*2 {
+		f.worker.tcpAssembler.FlushCloseOlderThan(firstSeen.Add(-5 * time.Second))
+	}
+
 	shared := &pkganalyzer.SharedFlowState{}
 	shared.SetLastPacketTime(firstSeen)
-	ctx := pkganalyzer.Context{
-		Flow:   meta,
-		Logger: f.worker.logger,
-		Intel:  f.worker.intel,
-		Shared: shared,
-	}
 
 	// Mid-stream TCP guard: if the first packet we observe for a TCP flow does NOT carry
 	// the SYN flag (e.g. an already-established long-lived BGP/HTTP/TLS connection picked up
@@ -70,31 +68,17 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, ac reas
 	// immediately upgrades to full DPI upon seeing SYN and never prematurely offloads on empty ACKs.
 	midStream := tcp != nil && !tcp.SYN
 
-	var entries []*tcpAnalyzerEntry
-	if !midStream {
-		for _, a := range pol.ActiveAnalyzers() {
-			ta, ok := a.(pkganalyzer.TCPAnalyzer)
-			if !ok {
-				continue
-			}
-			entries = append(entries, &tcpAnalyzerEntry{
-				name:     ta.Name(),
-				stream:   ta.NewTCPStream(ctx),
-				hasLimit: ta.ByteLimit() > 0,
-				quota:    ta.ByteLimit(),
-			})
-		}
-	}
-
+	// Defer allocating ~15-20 TCP analyzer instances until the first application payload byte
+	// arrives so bare SYN floods never multiply per-flow heap footprint before 3-way handshake.
 	st := &tcpStream{
-		worker:    f.worker,
-		meta:      meta,
-		shared:    shared,
-		bag:       make(protocol.PropertyBag),
-		active:    entries,
-		virgin:    true,
-		midStream: midStream,
-		finalDec:  protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
+		worker:           f.worker,
+		meta:             meta,
+		shared:           shared,
+		bag:              make(protocol.PropertyBag),
+		virgin:           true,
+		midStream:        midStream,
+		pendingAnalyzers: !midStream,
+		finalDec:         protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
 	}
 	f.worker.registerActiveTCP(st)
 	if f.worker.trackFlow != nil {
@@ -119,6 +103,7 @@ type tcpStream struct {
 	loggedRule          map[string]struct{}
 	virgin              bool
 	midStream           bool
+	pendingAnalyzers    bool
 	midStreamDataPkts   int
 	finalized           bool
 	finalDec            protocol.VerdictDecision
@@ -138,9 +123,11 @@ func (s *tcpStream) effectiveFinalDecision() protocol.VerdictDecision {
 	return s.finalDec
 }
 
-// upgradeFromMidStream activates the full TCP analyzer pipeline when a real SYN arrives on
-// a flow previously created by a pre-SYN/out-of-order segment (closes pre-SYN DPI bypass).
-func (s *tcpStream) upgradeFromMidStream() {
+func (s *tcpStream) ensureAnalyzers() {
+	if !s.pendingAnalyzers || s.midStream {
+		return
+	}
+	s.pendingAnalyzers = false
 	pol := s.worker.getPolicy()
 	if pol == nil {
 		return
@@ -164,12 +151,19 @@ func (s *tcpStream) upgradeFromMidStream() {
 			quota:    ta.ByteLimit(),
 		})
 	}
+	s.active = entries
+}
+
+// upgradeFromMidStream activates the full TCP analyzer pipeline when a real SYN arrives on
+// a flow previously created by a pre-SYN/out-of-order segment (closes pre-SYN DPI bypass).
+func (s *tcpStream) upgradeFromMidStream() {
 	s.midStream = false
 	s.midStreamDataPkts = 0
 	s.finalized = false
 	s.virgin = true
+	s.pendingAnalyzers = true
 	s.finalDec = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
-	s.active = entries
+	s.active = nil
 }
 
 func (s *tcpStream) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir reassembly.TCPFlowDirection, _ reassembly.Sequence, _ *bool, ac reassembly.AssemblerContext) bool {
@@ -215,7 +209,7 @@ func (s *tcpStream) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir reassem
 			return false
 		}
 	}
-	if !s.finalized && (len(s.active) > 0 || s.virgin || s.midStream) {
+	if !s.finalized && (len(s.active) > 0 || s.pendingAnalyzers || s.virgin || s.midStream) {
 		return true
 	}
 	if ctx, ok := ac.(*tcpContext); ok && ctx != nil {
@@ -261,6 +255,9 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 
 	if s.midStream && len(data) > 0 {
 		s.midStreamDataPkts++
+	}
+	if len(data) > 0 || skip > 0 {
+		s.ensureAnalyzers()
 	}
 
 	updated := false
@@ -325,7 +322,7 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 		}
 	}
 
-	if len(s.active) == 0 && !s.finalized {
+	if !s.pendingAnalyzers && len(s.active) == 0 && !s.finalized {
 		// Mid-stream flows never fast-path offload on empty/early pre-SYN packets so a genuine
 		// SYN arriving next still gets full DPI; genuine long-lived pre-existing flows offload
 		// after carrying >=4 real payload chunks without a SYN.

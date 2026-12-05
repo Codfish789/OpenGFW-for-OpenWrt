@@ -259,18 +259,24 @@ func (c *gameAccelClassifier) matchCustomCIDR(ip net.IP) bool {
 // explicit accelerator CIDR, a locally snooped DNS mapping for dstIP, or pass
 // VerifySNIConsistency == SNIConsistent.
 func (h *Hub) ClassifyGameAccelerator(dstIP net.IP, domain string) (bool, string) {
-	if h == nil || h.accel == nil {
+	if h == nil {
+		return false, ""
+	}
+	h.listMu.RLock()
+	accel := h.accel
+	h.listMu.RUnlock()
+	if accel == nil {
 		return false, ""
 	}
 	// 1. User-configured explicit accelerator CIDR whitelist.
-	if dstIP != nil && h.accel.matchCustomCIDR(dstIP) {
+	if dstIP != nil && accel.matchCustomCIDR(dstIP) {
 		return true, "custom_accelerator"
 	}
 	// 2. Trusted cross-layer DNS cache lookup: dstIP was resolved by the router's DNS
 	//    from a legitimate game/accelerator domain (covers subsequent raw UDP/KCP flows).
 	if dstIP != nil {
 		for _, resolvedDom := range h.LookupIPDomains(dstIP) {
-			if ok, vendor := h.accel.matchDomain(resolvedDom); ok {
+			if ok, vendor := accel.matchDomain(resolvedDom); ok {
 				return true, vendor
 			}
 		}
@@ -278,7 +284,7 @@ func (h *Hub) ClassifyGameAccelerator(dstIP net.IP, domain string) (bool, string
 	// 3. Direct domain / TLS SNI / QUIC SNI / HTTP Host match — strictly gated by
 	//    DNS-SNI-IP consistency so VLESS+REALITY borrowing a game CDN SNI cannot bypass DPI!
 	if dom := strings.TrimSpace(domain); dom != "" {
-		if ok, vendor := h.accel.matchDomain(dom); ok {
+		if ok, vendor := accel.matchDomain(dom); ok {
 			if dstIP == nil {
 				return true, vendor
 			}
@@ -339,7 +345,7 @@ func (h *Hub) ClassifyClientAcceleratorRelay(srcIP, dstIP net.IP, dstPort uint16
 	if !ok || now.After(sess.expiresAt) {
 		return false, ""
 	}
-	if isDomesticChinaRelayIP(dstIP) || h.MatchGeoIP(dstIP, "cn") {
+	if h.IsDomesticCN(dstIP) {
 		return true, sess.vendor + "_relay"
 	}
 	return false, ""

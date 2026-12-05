@@ -57,6 +57,19 @@ type AuditStateCleaner interface {
 	FlushForAudit() error
 }
 
+// ChecksumPartialPacket is optionally implemented by packets captured from Linux TX-offloaded
+// interfaces (e.g., AF_PACKET PACKET_OUTGOING with CHECKSUM_PARTIAL) where L4 checksums are
+// computed later by the NIC hardware and must not be discarded as invalid chaff.
+type ChecksumPartialPacket interface {
+	ChecksumIncomplete() bool
+}
+
+// ReassembledPacketProvider is optionally implemented by copy-based capture packets so the
+// engine can attach freshly parsed 5-tuple L4 metadata after IPv4/IPv6 fragment reassembly.
+type ReassembledPacketProvider interface {
+	WithReassembledMeta(meta ParsedPacketMeta, data []byte) protocol.Packet
+}
+
 // PacketCallback handles each intercepted packet. Returning false unregisters the callback.
 type PacketCallback func(pkt protocol.Packet, err error) bool
 

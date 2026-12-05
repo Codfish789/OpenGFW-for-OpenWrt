@@ -145,7 +145,16 @@ func (d *Dispatcher) safeDialContext(ctx context.Context, network, address strin
 		}
 		return baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	resolver := net.DefaultResolver
+	if d != nil && d.dial != nil {
+		resolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(c context.Context, netw, addr string) (net.Conn, error) {
+				return d.dial(c, netw, addr)
+			},
+		}
+	}
+	ips, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return nil, fmt.Errorf("resolve %q: %w", host, err)
 	}

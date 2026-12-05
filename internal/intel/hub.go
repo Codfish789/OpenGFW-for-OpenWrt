@@ -597,6 +597,10 @@ func (h *Hub) ReloadAccelerators(extraDomains, extraCIDRs []string) {
 	h.cfg.AcceleratorDomains = append([]string(nil), extraDomains...)
 	h.cfg.AcceleratorCIDRs = append([]string(nil), extraCIDRs...)
 	h.listMu.Unlock()
+
+	h.geoLookupMu.Lock()
+	clear(h.geoLookupCache)
+	h.geoLookupMu.Unlock()
 }
 
 // GeoStats returns current loaded GeoIP/GeoSite/offline list counts for LuCI & API observability.
@@ -650,6 +654,10 @@ func (h *Hub) SetGeoIP(db *GeoIPDB) {
 	h.listMu.Lock()
 	h.geoIP = db
 	h.listMu.Unlock()
+
+	h.geoLookupMu.Lock()
+	clear(h.geoLookupCache)
+	h.geoLookupMu.Unlock()
 }
 
 // SetGeoSite replaces the in-memory GeoSite database (useful for tests and custom loaders).
@@ -724,7 +732,7 @@ func (h *Hub) LookupGeoIP(ip net.IP) pkgintel.IPGeoInfo {
 		} else {
 			info.RegionGroup = "overseas"
 		}
-		if prov := ipCloudProvider(ip); prov != "" && prov != "china_domestic" {
+		if prov := h.cloudProviderForIP(ip); prov != "" && prov != "china_domestic" {
 			info.CloudCDN = prov
 		}
 		if h.IsPublicDNSResolver(ip) {
@@ -976,12 +984,11 @@ func (h *Hub) IsBlockedIP(ip net.IP) (bool, string) {
 // ListBlockedIPs returns all active non-expired runtime blocklist entries.
 func (h *Hub) ListBlockedIPs() []pkgintel.BlockedEntry {
 	now := time.Now()
-	h.blockMu.Lock()
-	defer h.blockMu.Unlock()
+	h.blockMu.RLock()
+	defer h.blockMu.RUnlock()
 	out := make([]pkgintel.BlockedEntry, 0, len(h.blocked))
-	for k, e := range h.blocked {
+	for _, e := range h.blocked {
 		if now.After(e.ExpiresAt) {
-			delete(h.blocked, k)
 			continue
 		}
 		out = append(out, e)
@@ -1437,8 +1444,8 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 		if h.cfg.EnableUpstreamVerify && h.resolver != nil {
 			ent, ok := h.resolveVerifyEntry(dom, time.Now())
 			if ok && ent != nil && !ent.failed {
-				if !matchVerifyEntry(ent, dstIP) {
-					dstProv := ipCloudProvider(dstIP)
+				if !h.matchVerifyEntry(ent, dstIP) {
+					dstProv := h.cloudProviderForIP(dstIP)
 					if dstProv != "" {
 						if _, same := ent.providers[dstProv]; !same && len(ent.ips) > 0 {
 							return pkgintel.SNIMismatch, "cdn_ip_spoofed_non_cdn_sni"
@@ -1511,7 +1518,7 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 	if !ok || entry == nil || entry.failed {
 		return false, false
 	}
-	if matchVerifyEntry(entry, dstIP) {
+	if h.matchVerifyEntry(entry, dstIP) {
 		return true, true
 	}
 
@@ -1623,7 +1630,7 @@ func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool)
 			if p := coarsePrefix(a.IP); p != "" {
 				built.prefixes[p] = struct{}{}
 			}
-			if prov := ipCloudProvider(a.IP); prov != "" {
+			if prov := h.cloudProviderForIP(a.IP); prov != "" {
 				built.providers[prov] = struct{}{}
 			}
 		}
@@ -1831,6 +1838,10 @@ func (h *Hub) storeVerifyEntry(dom string, entry *verifyEntry, now time.Time) {
 }
 
 func matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
+	return (*Hub)(nil).matchVerifyEntry(entry, dstIP)
+}
+
+func (h *Hub) matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
 	if _, ok := entry.ips[dstIP.String()]; ok {
 		return true
 	}
@@ -1842,7 +1853,7 @@ func matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
 	// Same-provider GeoDNS rotation (e.g. ecs.office.com resolving 20.x while client hits 52.123.x
 	// or 172.215.x — BOTH belong to Microsoft Azure). A VPS IP (provider=="") borrowing
 	// fastcdn.hoyoverse.com (CloudFront) or www.microsoft.com (Akamai/Microsoft) will NEVER match!
-	if dstProv := ipCloudProvider(dstIP); dstProv != "" {
+	if dstProv := h.cloudProviderForIP(dstIP); dstProv != "" {
 		if _, ok := entry.providers[dstProv]; ok {
 			return true
 		}
@@ -2158,10 +2169,13 @@ func init() {
 			"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
 			"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
 			"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
-			"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2606:4700::/32",
+			"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+			"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+			"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
 		}},
 		{"fastly", []string{
-			"23.235.32.0/20", "151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/17", "2a04:4e40::/32",
+			"23.235.32.0/20", "151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/17",
+			"2a04:4e40::/32", "2a04:4e42::/32",
 		}},
 		{"cloudfront", []string{
 			"3.160.0.0/12", "13.32.0.0/15", "13.224.0.0/14", "18.64.0.0/14", "18.154.0.0/15",
@@ -2191,7 +2205,12 @@ func init() {
 			"2603:1000::/24", "2620:1ec::/32",
 		}},
 		{"google", []string{
-			"142.250.0.0/15", "172.217.0.0/16", "216.58.192.0/19", "216.239.32.0/19", "2607:f8b0::/32",
+			"74.125.0.0/16", "142.250.0.0/15", "172.217.0.0/16", "173.194.0.0/16",
+			"209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
+			"2404:6800::/32", "2607:f8b0::/32", "2a00:1450::/32", "2800:3f0::/32",
+		}},
+		{"apple", []string{
+			"17.0.0.0/8", "2620:149::/32", "2403:300::/32", "2a01:b740::/32",
 		}},
 	}
 	for _, s := range spec {
@@ -2203,6 +2222,29 @@ func init() {
 	}
 }
 
+func (h *Hub) cloudProviderForIP(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	for _, entry := range majorCloudProviders {
+		if entry.net.Contains(ip) {
+			return entry.provider
+		}
+	}
+	// Use authoritative GeoIP ("cn") when loaded so coarse APNIC /10 fallback blocks
+	// never misclassify overseas JP/KR/HK/TW/SG/AU VPS IPs as china_domestic!
+	if h != nil {
+		if h.IsDomesticCN(ip) {
+			return "china_domestic"
+		}
+		return ""
+	}
+	if isDomesticChinaRelayIP(ip) {
+		return "china_domestic"
+	}
+	return ""
+}
+
 func ipCloudProvider(ip net.IP) string {
 	if ip == nil {
 		return ""
@@ -2212,9 +2254,6 @@ func ipCloudProvider(ip net.IP) string {
 			return entry.provider
 		}
 	}
-	// Mainland China multi-CDN GSLB pool (Bilibili/Douyin/WeChat/Taobao/Baidu/Wangsu
-	// rotate seamlessly across China Telecom/Unicom/Mobile/Alibaba/Tencent/Huawei/Baidu CN).
-	// Overseas proxy VPS servers never satisfy this, nor do domestic IPs spoofing foreign CDNs.
 	if isDomesticChinaRelayIP(ip) {
 		return "china_domestic"
 	}

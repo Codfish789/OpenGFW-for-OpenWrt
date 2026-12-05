@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
@@ -46,6 +47,7 @@ func ClearConntrackMarkBits(mask uint32) (int, error) {
 		return 0, fmt.Errorf("dial ctnetlink: %w", err)
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	cleared := 0
 	var errs []string
@@ -119,6 +121,7 @@ func clearConntrackFamily(conn *netlink.Conn, family uint8, mask uint32) (int, e
 	}
 
 	cleared := 0
+	var firstErr error
 	for _, t := range targets {
 		ae := netlink.NewAttributeEncoder()
 		ae.Bytes(ctnlCTATupleOrig|ctnlNLAFNested, t.tupleOrig)
@@ -149,9 +152,13 @@ func clearConntrackFamily(conn *netlink.Conn, family uint8, mask uint32) (int, e
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			return cleared, err
+			// Continue clearing remaining conntrack entries instead of stranding DropMark flows.
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		cleared++
 	}
-	return cleared, nil
+	return cleared, firstErr
 }

@@ -30,14 +30,24 @@ var (
 )
 
 type afPacket struct {
-	meta ParsedPacketMeta
-	ts   time.Time
-	data []byte
+	meta        ParsedPacketMeta
+	ts          time.Time
+	data        []byte
+	csumPartial bool
 }
 
-func (p *afPacket) StreamID() uint32     { return p.meta.StreamID }
-func (p *afPacket) Data() []byte         { return p.data }
-func (p *afPacket) Timestamp() time.Time { return p.ts }
+func (p *afPacket) StreamID() uint32       { return p.meta.StreamID }
+func (p *afPacket) Data() []byte           { return p.data }
+func (p *afPacket) Timestamp() time.Time   { return p.ts }
+func (p *afPacket) ChecksumIncomplete() bool { return p.csumPartial }
+func (p *afPacket) WithReassembledMeta(meta ParsedPacketMeta, data []byte) protocol.Packet {
+	return &afPacket{
+		meta:        meta,
+		ts:          p.ts,
+		data:        data,
+		csumPartial: p.csumPartial,
+	}
+}
 
 // AFPacketIO is a zero-kmod Linux AF_PACKET + nftables fallback dataplane.
 // It enables full 18-analyzer DPI, live audit, trend graphs, DNS-SNI intelligence,
@@ -357,6 +367,11 @@ func (a *AFPacketIO) isBypassedSubnet(m ParsedPacketMeta) bool {
 }
 
 func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP bool, cb PacketCallback) {
+	defer func() {
+		if r := recover(); r != nil {
+			a.logger.Error("recovered panic in afpacket readLoop", slog.String("iface", ifName), slog.Any("panic", r))
+		}
+	}()
 	buf := make([]byte, 65536)
 	for {
 		if ctx.Err() != nil {
@@ -374,9 +389,15 @@ func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP 
 			continue
 		}
 		capTS := time.Now()
+		csumPartial := false
 		if sll, ok := from.(*unix.SockaddrLinklayer); ok {
 			if sll.Pkttype == unix.PACKET_BROADCAST || sll.Pkttype == unix.PACKET_MULTICAST {
 				continue
+			}
+			// Linux TX checksum offload (CHECKSUM_PARTIAL) leaves L4 checksums unfinalized on
+			// PACKET_OUTGOING frames until NIC transmission; skip RFC 793 checksum rejection on them.
+			if sll.Pkttype == unix.PACKET_OUTGOING {
+				csumPartial = true
 			}
 		}
 		var (
@@ -415,9 +436,10 @@ func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP 
 			}
 		}
 		pkt := &afPacket{
-			meta: meta,
-			ts:   capTS,
-			data: ipPayload,
+			meta:        meta,
+			ts:          capTS,
+			data:        ipPayload,
+			csumPartial: csumPartial,
 		}
 		if !cb(pkt, nil) {
 			return
@@ -437,7 +459,9 @@ func (a *AFPacketIO) MutateElement(setName string, keyBytes []byte, cliElem stri
 	if add {
 		action = "add"
 	}
-	out, err := exec.Command("nft", action, "element", "inet", nftBlockTableName, setName, cliElem).CombinedOutput()
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "nft", action, "element", "inet", nftBlockTableName, setName, cliElem).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nft %s element %s: %w (%s)", action, setName, err, strings.TrimSpace(string(out)))
 	}
@@ -474,6 +498,9 @@ func (a *AFPacketIO) netlinkMutateSet(setName string, keyBytes []byte, ttl time.
 		}
 	}
 	if err := a.nftConn.Flush(); err != nil {
+		if !add && errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		a.nftConn = nil
 		return err
 	}

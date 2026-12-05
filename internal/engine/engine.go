@@ -764,7 +764,17 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 }
 
-func (e *Engine) dispatch(ctx context.Context, pkt protocol.Packet) bool {
+func (e *Engine) dispatch(ctx context.Context, pkt protocol.Packet) (keep bool) {
+	keep = true
+	defer func() {
+		if r := recover(); r != nil {
+			e.logger.Error("recovered panic in engine dispatch; failing open", slog.Any("panic", r))
+			if pkt != nil {
+				_ = e.io.SetVerdict(pkt, protocol.VerdictDecision{Verdict: protocol.VerdictAccept})
+			}
+			keep = true
+		}
+	}()
 	if e.audit != nil {
 		e.audit.IncPacket()
 	}
@@ -791,6 +801,9 @@ func (e *Engine) dispatch(ctx context.Context, pkt protocol.Packet) bool {
 		raw = reassembled
 		if meta, ok := dataplane.ComputeCanonicalStreamID(raw); ok {
 			streamID = meta.StreamID
+			if rp, ok := pkt.(dataplane.ReassembledPacketProvider); ok {
+				pkt = rp.WithReassembledMeta(meta, raw)
+			}
 		}
 	}
 
@@ -811,10 +824,15 @@ func (e *Engine) dispatch(ctx context.Context, pkt protocol.Packet) bool {
 		md.CaptureInfo.CaptureLength = len(raw)
 		md.CaptureInfo.Length = len(raw)
 	}
+	skipTCPChecksum := false
+	if cp, ok := pkt.(dataplane.ChecksumPartialPacket); ok && cp.ChecksumIncomplete() {
+		skipTCPChecksum = true
+	}
 	idx := int(streamID % uint32(len(e.workers)))
 	wp := &workerPacket{
-		streamID: streamID,
-		packet:   gp,
+		streamID:        streamID,
+		packet:          gp,
+		skipTCPChecksum: skipTCPChecksum,
 		setVerdict: func(dec protocol.VerdictDecision) error {
 			return e.io.SetVerdict(pkt, dec)
 		},

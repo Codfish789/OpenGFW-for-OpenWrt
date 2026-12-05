@@ -25,9 +25,10 @@ import (
 )
 
 type workerPacket struct {
-	streamID   uint32
-	packet     gopacket.Packet
-	setVerdict func(protocol.VerdictDecision) error
+	streamID        uint32
+	packet          gopacket.Packet
+	skipTCPChecksum bool
+	setVerdict      func(protocol.VerdictDecision) error
 }
 
 type asyncFlowResult struct {
@@ -502,7 +503,7 @@ func (w *worker) run(ctx context.Context) {
 		case <-flushTicker.C:
 			w.safeFlushIdleTCP()
 		case cmd := <-w.asyncCh:
-			res := w.handleAsyncCommand(cmd)
+			res := w.safeHandleAsyncCommand(cmd)
 			if cmd.reply != nil {
 				cmd.reply <- res
 			}
@@ -512,7 +513,7 @@ func (w *worker) run(ctx context.Context) {
 			}
 			w.deferSyncAudit = true
 			w.pendingSync = nil
-			dec := w.safeProcess(wp.streamID, wp.packet)
+			dec := w.safeProcess(wp.streamID, wp.packet, wp.skipTCPChecksum)
 			pending := w.pendingSync
 			w.pendingSync = nil
 			w.deferSyncAudit = false
@@ -590,7 +591,18 @@ func (w *worker) commitPendingAudit(p *pendingAuditCommit, verdictErr error) {
 	}
 }
 
-func (w *worker) safeProcess(streamID uint32, p gopacket.Packet) (dec protocol.VerdictDecision) {
+func (w *worker) safeHandleAsyncCommand(cmd asyncFlowCommand) (res asyncFlowResult) {
+	res = asyncFlowResult{outcome: "enforcement_failed", enforced: false}
+	defer func() {
+		if r := recover(); r != nil {
+			w.logger.Error("recovered panic in worker async command", slog.Int("worker_id", w.id), slog.Any("panic", r))
+			res = asyncFlowResult{outcome: "enforcement_failed", enforced: false}
+		}
+	}()
+	return w.handleAsyncCommand(cmd)
+}
+
+func (w *worker) safeProcess(streamID uint32, p gopacket.Packet, skipTCPChecksum bool) (dec protocol.VerdictDecision) {
 	dec = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
 	defer func() {
 		if r := recover(); r != nil {
@@ -601,10 +613,14 @@ func (w *worker) safeProcess(streamID uint32, p gopacket.Packet) (dec protocol.V
 			dec = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
 		}
 	}()
-	return w.process(streamID, p)
+	return w.processPacket(streamID, p, skipTCPChecksum)
 }
 
 func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDecision {
+	return w.processPacket(streamID, p, false)
+}
+
+func (w *worker) processPacket(streamID uint32, p gopacket.Packet, skipTCPChecksum bool) protocol.VerdictDecision {
 	netLayer := p.NetworkLayer()
 	if netLayer == nil {
 		return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
@@ -617,8 +633,9 @@ func (w *worker) process(streamID uint32, p gopacket.Packet) protocol.VerdictDec
 	}
 	switch tr := trLayer.(type) {
 	case *layers.TCP:
-		// Defeat bad-checksum chaff/desync DPI evasion before feeding the TCP reassembler.
-		if !verifyTCPChecksum(netLayer, tr) {
+		// Defeat bad-checksum chaff/desync DPI evasion before feeding the TCP reassembler,
+		// while permitting Linux TX-offloaded CHECKSUM_PARTIAL outgoing frames on AF_PACKET.
+		if !skipTCPChecksum && !verifyTCPChecksum(netLayer, tr) {
 			return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
 		}
 		return w.handleTCP(ipFlow, p.Metadata(), tr)

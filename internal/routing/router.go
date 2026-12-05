@@ -416,11 +416,14 @@ func (m *Manager) Targets() []protocol.WANTarget {
 }
 
 func (m *Manager) ActiveRoutes() []pkgrouting.RouteEntry {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.pruneExpiredLocked(time.Now())
+	now := time.Now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	out := make([]pkgrouting.RouteEntry, 0, len(m.entries))
 	for _, e := range m.entries {
+		if now.After(e.ExpiresAt) {
+			continue
+		}
 		out = append(out, e)
 	}
 	return out

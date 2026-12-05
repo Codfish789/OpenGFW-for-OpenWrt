@@ -90,8 +90,8 @@ func (h *Hub) RecordEndpointFlowStat(u pkgintel.EndpointFlowUpdate) {
 	epKey := u.SrcIP.String() + "|" + u.DstIP.String()
 	subKey := u.SrcIP.String() + "|" + peerPrefix24(u.DstIP)
 
-	h.epStatMu.RLock()
-	defer h.epStatMu.RUnlock()
+	h.epStatMu.Lock()
+	defer h.epStatMu.Unlock()
 
 	if len(h.epStats) >= epStatsMaxEntries {
 		cutoff := now.Add(-epStatsWindow)
@@ -275,8 +275,8 @@ func (h *Hub) GetEndpointStats(srcIP, dstIP net.IP, now time.Time) pkgintel.Endp
 
 func (h *Hub) sweepEndpointStats(now time.Time) {
 	cutoff := now.Add(-epStatsWindow)
-	h.epStatMu.RLock()
-	defer h.epStatMu.RUnlock()
+	h.epStatMu.Lock()
+	defer h.epStatMu.Unlock()
 	for k, v := range h.epStats {
 		if v.lastTouch.Before(cutoff) {
 			delete(h.epStats, k)
