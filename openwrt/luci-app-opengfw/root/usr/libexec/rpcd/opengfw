@@ -1,0 +1,660 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# rpcd/ubus bridge for OpenGFW-for-OpenWrt — zero external curl/jq dependencies.
+
+. /usr/share/libubox/jshn.sh
+
+PROG="/usr/bin/opengfwd"
+SOCK="/var/run/opengfw.sock"
+
+is_running() {
+	[ -S "$SOCK" ] || return 1
+	pidof opengfwd >/dev/null 2>&1 || pgrep -x opengfwd >/dev/null 2>&1
+}
+
+is_safe_token() {
+	case "$1" in
+		""|*[!a-zA-Z0-9_.:,-]*) return 1 ;;
+		-*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+# Permit IPv6 bracketed endpoints (e.g. [2001:db8::1]:443) for route_del keys.
+is_safe_route_key() {
+	case "$1" in
+		""|*[!a-zA-Z0-9_.:,\[\]-]*) return 1 ;;
+		-*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+  "status": {},
+  "dashboard": { "limit": 30 },
+  "audit": { "limit": 100, "protocol": "", "category": "", "action": "", "query": "" },
+  "routes": {},
+  "targets": {},
+  "blocklist": {},
+  "autolist": { "kind": "all" },
+  "autolist_del": { "kind": "blacklist", "scope": "dst", "ip": "" },
+  "clients": {},
+  "doctor": {},
+  "timeseries": { "limit": 30 },
+  "geo_status": {},
+  "geo_update": {},
+  "geo_lookup": { "ip": "" },
+  "classifier": {},
+  "export_bundle": {},
+  "export_bundle_full": {},
+  "webhook_secret_status": {},
+  "set_webhook_secret": { "secret": "" },
+  "set_webhook_url": { "url": "" },
+  "import_custom_rules": { "content": "" },
+  "rollback_custom_rules": {},
+  "save_access_list": { "kind": "whitelist", "content": "" },
+  "add_access_entry": { "kind": "whitelist", "entry": "", "scope": "auto", "note": "" },
+  "test_policy": { "src_ip": "", "dst_ip": "", "dst_port": 443, "proto": "tcp", "domain": "", "protocol": "" },
+  "set_mode": { "mode": "smart" },
+  "clear_audit": {},
+  "sync_wan": {},
+  "route_add": { "target": "wan2", "dst_ip": "" },
+  "route_del": { "target": "wan2", "key": "" },
+  "block_add": { "ip": "", "reason": "" },
+  "block_del": { "ip": "" },
+  "ml_status": {},
+  "ml_set_config": { "mode": "streaming", "shadow": true, "active_tier": "m1" },
+  "ml_add_prototype": { "src_ip": "", "dst_ip": "", "note": "" },
+  "service_action": { "cmd": "reload" }
+}
+EOF
+		;;
+	call)
+		case "$2" in
+			status)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" status 2>/dev/null || echo '{"running":false}'
+				else
+					echo '{"running":false,"mode":"stopped","stats":{},"wan_targets":[],"active_routes_count":0}'
+				fi
+				;;
+			dashboard)
+				read -r input
+				json_load "$input"
+				json_get_var limit limit 30
+				case "$limit" in *[!0-9]*|"") limit=30 ;; esac
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -limit "$limit" dashboard 2>/dev/null || echo '{"status":{"running":false},"timeseries":[]}'
+				else
+					echo '{"status":{"running":false,"mode":"stopped","stats":{},"wan_targets":[],"active_routes_count":0},"timeseries":[]}'
+				fi
+				;;
+			audit)
+				read -r input
+				json_load "$input"
+				json_get_var limit limit 100
+				json_get_var proto protocol ""
+				json_get_var cat category ""
+				json_get_var act action ""
+				json_get_var q query ""
+				case "$limit" in *[!0-9]*|"") limit=100 ;; esac
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -limit "$limit" -protocol "$proto" -category "$cat" -action "$act" -q "$q" audit 2>/dev/null || echo '{"events":[]}'
+				else
+					echo '{"events":[]}'
+				fi
+				;;
+			routes)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" routes 2>/dev/null || echo '{"routes":[]}'
+				else
+					echo '{"routes":[]}'
+				fi
+				;;
+			targets)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" targets 2>/dev/null || echo '{"targets":[]}'
+				else
+					echo '{"targets":[]}'
+				fi
+				;;
+			blocklist)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" blocklist 2>/dev/null || echo '{"entries":[]}'
+				else
+					echo '{"entries":[]}'
+				fi
+				;;
+			autolist)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "all"
+				case "$kind" in all|whitelist|blacklist) ;; *) kind="all" ;; esac
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" autolist "$kind" 2>/dev/null || echo '{"entries":[]}'
+				else
+					echo '{"entries":[]}'
+				fi
+				;;
+			autolist_del)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "blacklist"
+				json_get_var scope scope "dst"
+				json_get_var ip ip ""
+				case "$kind" in whitelist|blacklist) ;; *) kind="blacklist" ;; esac
+				case "$scope" in src|dst) ;; *) scope="dst" ;; esac
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" autolist-del "$kind" "$scope" "$ip" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			clients)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" clients 2>/dev/null || echo '{"clients":[]}'
+				else
+					echo '{"clients":[]}'
+				fi
+				;;
+			doctor)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" doctor 2>/dev/null || echo '{"healthy":false,"checks":[]}'
+				else
+					echo '{"healthy":false,"checks":[{"name":"daemon","status":"error","detail":"opengfwd is not running"}]}'
+				fi
+				;;
+			timeseries)
+				read -r input
+				json_load "$input"
+				json_get_var limit limit 30
+				case "$limit" in *[!0-9]*|"") limit=30 ;; esac
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -limit "$limit" timeseries 2>/dev/null || echo '{"points":[]}'
+				else
+					echo '{"points":[]}'
+				fi
+				;;
+			geo_status)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" geo 2>/dev/null || echo '{"geoip_loaded":false,"geosite_loaded":false}'
+				else
+					echo '{"geoip_loaded":false,"geosite_loaded":false}'
+				fi
+				;;
+			geo_update)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" geo-update 2>/dev/null || echo '{"updated":false,"error":"geo update request failed"}'
+				else
+					echo '{"updated":false,"error":"service not running"}'
+				fi
+				;;
+			geo_lookup)
+				read -r input
+				json_load "$input"
+				json_get_var ip ip ""
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" -dst "$ip" geo-lookup 2>/dev/null || echo '{"error":"lookup failed"}'
+				else
+					echo '{"error":"invalid ip or service stopped"}'
+				fi
+				;;
+			classifier)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" classifier 2>/dev/null || echo '{"rules":[],"required_analyzers":[]}'
+				else
+					echo '{"rules":[],"required_analyzers":[]}'
+				fi
+				;;
+			export_bundle)
+				# Redacted export safe for read-only roles: parses canonical `uci show opengfw`
+				# output (immune to inline '; option secret ...' smuggling) via an explicit safe-key
+				# allowlist, redacts embedded credentials in geoip_url/geosite_url, and NEVER reads
+				# root-only /etc/opengfw/webhook.* files.
+				uci_raw="$(uci show opengfw 2>/dev/null | awk '
+					BEGIN {
+						split("global classifier_rule wan_target category_policy shield device_policy domain_rule whitelist blacklist ml", st, " ")
+						for (i in st) allow_sec[st[i]] = 1
+						split("enabled mode hook_mode firewall_backend capture_mode capture_interfaces bypass_interfaces bypass_subnets enable_dns_snoop force_local_dns block_dot_doq block_quic_fallback rst queue_num queue_size ring_size log_level enable_upstream_verify upstream_dns port_hop_threshold bypass_ports geoip_file geosite_file geo_auto_update geo_update_interval geoip_url geosite_url whitelist_file blacklist_file accelerator_domains accelerator_cidrs routing_enabled loose_rp_filter notify_enabled syslog_addr custom_rules_file lan_interfaces name category protocols geoip_exclude geoip_include geosite_include geosite_exclude domains cidrs match_accel_vendor target_type interface gateway gateway6 table_id mark ttl reset_tcp granularity action route_target auto_list auto_list_ttl strict_suspect src detected_protocol proto ports schedule weekdays domain sinkhole_ip entry scope note shadow active_tier escalate_policy block_scope sidecar_socket model_file public_key_file verify_signature realtime_timeout early_release early_release_holdout_rate min_prob min_margin osr_threshold queue_high_watermark", ok, " ")
+						for (i in ok) allow_opt[ok[i]] = 1
+					}
+					{
+						eq = index($0, "=")
+						if (eq <= 0) next
+						lhs = substr($0, 1, eq - 1)
+						rhs = substr($0, eq + 1)
+						n = split(lhs, p, ".")
+						if (n == 2 && p[1] == "opengfw") {
+							if (rhs in allow_sec) {
+								sec_ok[p[2]] = 1
+								print $0
+							}
+							next
+						}
+						if (n == 3 && p[1] == "opengfw") {
+							if (!(p[2] in sec_ok)) next
+							opt = p[3]
+							if (opt in allow_opt) {
+								if (opt == "geoip_url" || opt == "geosite_url") {
+									gsub(/:\/\/[^\/@]+@/, "://REDACTED@", rhs)
+								}
+								print lhs "=" rhs
+							} else {
+								print "# " lhs "=REDACTED"
+							}
+						}
+					}
+				' || true)"
+				rules_raw="$(cat /etc/opengfw/custom-rules.yaml 2>/dev/null || true)"
+				wl_raw="$(cat /etc/opengfw/whitelist.txt 2>/dev/null || true)"
+				bl_raw="$(cat /etc/opengfw/blacklist.txt 2>/dev/null || true)"
+				json_init
+				json_add_boolean "redacted" 1
+				json_add_string "uci_config" "$uci_raw"
+				json_add_string "custom_rules" "$rules_raw"
+				json_add_string "whitelist_txt" "$wl_raw"
+				json_add_string "blacklist_txt" "$bl_raw"
+				json_dump
+				;;
+			export_bundle_full)
+				# Full unredacted backup strictly gated behind write ACL!
+				uci_raw="$(cat /etc/config/opengfw 2>/dev/null || true)"
+				rules_raw="$(cat /etc/opengfw/custom-rules.yaml 2>/dev/null || true)"
+				wl_raw="$(cat /etc/opengfw/whitelist.txt 2>/dev/null || true)"
+				bl_raw="$(cat /etc/opengfw/blacklist.txt 2>/dev/null || true)"
+				wh_url="$(cat /etc/opengfw/webhook.url 2>/dev/null || true)"
+				wh_sec="$(cat /etc/opengfw/webhook.secret 2>/dev/null || true)"
+				json_init
+				json_add_boolean "redacted" 0
+				json_add_string "uci_config" "$uci_raw"
+				json_add_string "custom_rules" "$rules_raw"
+				json_add_string "whitelist_txt" "$wl_raw"
+				json_add_string "blacklist_txt" "$bl_raw"
+				json_add_string "webhook_url" "$wh_url"
+				json_add_string "webhook_secret" "$wh_sec"
+				json_dump
+				;;
+			webhook_secret_status)
+				sec_cfg=0
+				url_cfg=0
+				[ -s /etc/opengfw/webhook.secret ] && sec_cfg=1
+				[ -s /etc/opengfw/webhook.url ] && url_cfg=1
+				json_init
+				json_add_boolean "configured" "$sec_cfg"
+				json_add_boolean "url_configured" "$url_cfg"
+				json_dump
+				;;
+			set_webhook_secret)
+				read -r input
+				json_load "$input"
+				json_get_var secret secret ""
+				secret="$(printf '%s' "$secret" | tr -d '\r\n')"
+				mkdir -p /etc/opengfw
+				if [ -z "$secret" ]; then
+					rm -f /etc/opengfw/webhook.secret
+				else
+					tmp_f="$(mktemp /etc/opengfw/webhook.secret.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
+					(umask 077 && printf '%s\n' "$secret" > "$tmp_f" && chmod 0600 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/webhook.secret) || { rm -f "$tmp_f"; echo '{"error":"write failed"}'; exit 0; }
+				fi
+				# Scrub any legacy UCI webhook_secret so read-only UCI ACLs can never read it.
+				uci -q delete opengfw.main.webhook_secret 2>/dev/null || true
+				uci -q commit opengfw 2>/dev/null || true
+				if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+					echo '{"status":"saved"}'
+				else
+					echo '{"status":"saved","warning":"reload failed"}'
+				fi
+				;;
+			set_webhook_url)
+				read -r input
+				json_load "$input"
+				json_get_var url url ""
+				url="$(printf '%s' "$url" | tr -d '\r\n\t')"
+				mkdir -p /etc/opengfw
+				if [ -z "$url" ]; then
+					rm -f /etc/opengfw/webhook.url
+				else
+					case "$url" in
+						http://*|https://*)
+							tmp_f="$(mktemp /etc/opengfw/webhook.url.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
+							(umask 077 && printf '%s\n' "$url" > "$tmp_f" && chmod 0600 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/webhook.url) || { rm -f "$tmp_f"; echo '{"error":"write failed"}'; exit 0; }
+							;;
+						*)
+							echo '{"error":"webhook_url must start with http:// or https://"}'
+							exit 0
+							;;
+					esac
+				fi
+				# Scrub any legacy UCI webhook_url so read-only UCI ACLs can never read URL tokens.
+				uci -q delete opengfw.main.webhook_url 2>/dev/null || true
+				uci -q commit opengfw 2>/dev/null || true
+				if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+					echo '{"status":"saved"}'
+				else
+					echo '{"status":"saved","warning":"reload failed"}'
+				fi
+				;;
+			save_access_list)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "whitelist"
+				json_get_var content content ""
+				content_len="$(printf '%s' "$content" | wc -c)"
+				if [ "${content_len:-0}" -gt 524288 ]; then
+					echo '{"error":"content exceeds 512 KB flash safety cap"}'
+					exit 0
+				fi
+				case "$kind" in
+					whitelist|blacklist)
+						target="/etc/opengfw/${kind}.txt"
+						bak="/var/etc/opengfw/${kind}.txt.bak"
+						mkdir -p /var/etc/opengfw /etc/opengfw
+						chmod 0700 /var/etc/opengfw
+						[ -f "$target" ] && cp -f "$target" "$bak" 2>/dev/null || true
+						tmp_f="$(mktemp "${target}.XXXXXX")" || { echo '{"error":"mktemp failed"}'; exit 0; }
+						printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" "$target"
+						if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
+							echo "{\"status\":\"saved\",\"kind\":\"${kind}\"}"
+						else
+							[ -f "$bak" ] && cp -f "$bak" "$target" 2>/dev/null || true
+							echo '{"error":"validation failed; automatically rolled back access list"}'
+						fi
+						;;
+					*)
+						echo '{"error":"invalid list kind"}'
+						;;
+				esac
+				;;
+			add_access_entry)
+				read -r input
+				json_load "$input"
+				json_get_var kind kind "whitelist"
+				json_get_var entry entry ""
+				json_get_var scope scope "auto"
+				json_get_var note note ""
+				entry="$(printf '%s' "$entry" | tr -cd 'a-zA-Z0-9_.:/*-')"
+				note="$(printf '%s' "$note" | tr -cd 'a-zA-Z0-9_.:/ -')"
+				case "$scope" in auto|src|dst|domain) ;; *) scope="auto" ;; esac
+				case "$kind" in
+					whitelist|blacklist)
+						bare_entry="${entry#dst:}"
+						bare_entry="${bare_entry#src:}"
+						if [ -z "$entry" ]; then
+							echo '{"error":"empty entry"}'
+						elif [ "$kind" = "blacklist" ] && { [ "$bare_entry" = "127.0.0.1" ] || [ "$bare_entry" = "::1" ] || ip addr show 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { split($2, a, "/"); print a[1] }' | grep -Fxq "$bare_entry"; }; then
+							echo '{"error":"refusing to blacklist router or loopback IP"}'
+						else
+							sid="$(uci add opengfw "$kind")"
+							uci set "opengfw.${sid}.enabled=1"
+							uci set "opengfw.${sid}.entry=${entry}"
+							uci set "opengfw.${sid}.scope=${scope}"
+							[ -n "$note" ] && uci set "opengfw.${sid}.note=${note}"
+							uci commit opengfw
+							if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
+								echo "{\"status\":\"added\",\"kind\":\"${kind}\",\"entry\":\"${entry}\"}"
+							else
+								uci delete "opengfw.${sid}" 2>/dev/null || true
+								uci commit opengfw 2>/dev/null || true
+								echo '{"error":"validation failed; entry rejected"}'
+							fi
+						fi
+						;;
+					*)
+						echo '{"error":"invalid list kind"}'
+						;;
+				esac
+				;;
+			import_custom_rules)
+				read -r input
+				json_load "$input"
+				json_get_var content content ""
+				content_len="$(printf '%s' "$content" | wc -c)"
+				if [ "${content_len:-0}" -gt 524288 ]; then
+					echo '{"error":"custom rules exceed 512 KB flash safety cap"}'
+					exit 0
+				fi
+				mkdir -p /var/etc/opengfw /etc/opengfw
+				chmod 0700 /var/etc/opengfw
+				[ -f /etc/opengfw/custom-rules.yaml ] && cp -f /etc/opengfw/custom-rules.yaml /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
+				tmp_f="$(mktemp /etc/opengfw/custom-rules.yaml.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
+				printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/custom-rules.yaml
+				if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
+					echo '{"status":"imported_and_reloaded"}'
+				else
+					[ -f /var/etc/opengfw/custom-rules.yaml.bak ] && cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+					echo '{"error":"validation failed; automatically rolled back to previous rules"}'
+				fi
+				;;
+			rollback_custom_rules)
+				if [ -f /var/etc/opengfw/custom-rules.yaml.bak ]; then
+					cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml
+					if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+						echo '{"status":"rolled_back"}'
+					else
+						echo '{"error":"rollback written but service reload failed"}'
+					fi
+				else
+					echo '{"error":"no backup snapshot available in RAM"}'
+				fi
+				;;
+			test_policy)
+				read -r input
+				json_load "$input"
+				json_get_var src_ip src_ip "192.168.1.100"
+				json_get_var dst_ip dst_ip "198.51.100.1"
+				json_get_var dst_port dst_port 443
+				json_get_var proto proto "tcp"
+				json_get_var domain domain ""
+				json_get_var protocol protocol ""
+				case "$dst_port" in *[!0-9]*|"") dst_port=443 ;; esac
+				case "$proto" in tcp|udp) ;; *) proto="tcp" ;; esac
+				[ -z "$src_ip" ] || is_safe_token "$src_ip" || src_ip="192.168.1.100"
+				[ -z "$dst_ip" ] || is_safe_token "$dst_ip" || dst_ip="198.51.100.1"
+				[ -z "$domain" ] || is_safe_token "$domain" || domain=""
+				[ -z "$protocol" ] || is_safe_token "$protocol" || protocol=""
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" -src "$src_ip" -dst "$dst_ip" -port "$dst_port" -proto "$proto" -domain "$domain" -protocol "$protocol" test 2>/dev/null || echo '{"error":"test failed"}'
+				else
+					echo '{"error":"service not running"}'
+				fi
+				;;
+			set_mode)
+				read -r input
+				json_load "$input"
+				json_get_var mode mode "smart"
+				case "$mode" in
+					smart|audit|strict)
+						prev_mode="$(uci -q get opengfw.main.mode 2>/dev/null || true)"
+						uci set opengfw.main=global 2>/dev/null || true
+						uci set "opengfw.main.mode=${mode}" 2>/dev/null || true
+						uci commit opengfw 2>/dev/null || true
+						chmod 0600 /etc/config/opengfw 2>/dev/null || true
+						# Regenerate & validate /var/etc/opengfw/{config,rules}.yaml so firewall hotplug
+						# `opengfwd ctl reload`, subpage saves, and restarts never revert to the old mode.
+						if ! /etc/init.d/opengfw validate >/dev/null 2>&1; then
+							if [ -n "$prev_mode" ]; then
+								uci set "opengfw.main.mode=${prev_mode}" 2>/dev/null || true
+							else
+								uci -q delete opengfw.main.mode 2>/dev/null || true
+							fi
+							uci commit opengfw 2>/dev/null || true
+							chmod 0600 /etc/config/opengfw 2>/dev/null || true
+							echo '{"error":"failed to generate runtime config"}'
+							exit 0
+						fi
+						if is_running; then
+							live_mode="$("$PROG" ctl -s "$SOCK" status 2>/dev/null | sed -n 's/.*"mode":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+							if "$PROG" ctl -s "$SOCK" mode "$mode" >/dev/null 2>&1; then
+								# Entering or leaving strict changes strict-suspect rules emitted into rules.yaml.
+								if [ "$prev_mode" = "strict" ] || [ "$live_mode" = "strict" ] || [ "$mode" = "strict" ]; then
+									"$PROG" ctl -s "$SOCK" reload >/dev/null 2>&1 || true
+								fi
+								echo "{\"status\":\"ok\",\"mode\":\"${mode}\",\"persisted\":true}"
+							else
+								if [ -n "$prev_mode" ]; then
+									uci set "opengfw.main.mode=${prev_mode}" 2>/dev/null || true
+								else
+									uci -q delete opengfw.main.mode 2>/dev/null || true
+								fi
+								uci commit opengfw 2>/dev/null || true
+								chmod 0600 /etc/config/opengfw 2>/dev/null || true
+								/etc/init.d/opengfw validate >/dev/null 2>&1 || true
+								echo '{"error":"failed to apply runtime mode"}'
+							fi
+						else
+							[ -x /usr/libexec/opengfw/fw-helper.sh ] && /usr/libexec/opengfw/fw-helper.sh apply >/dev/null 2>&1 || true
+							echo "{\"status\":\"ok\",\"mode\":\"${mode}\",\"persisted\":true,\"running\":false}"
+						fi
+						;;
+					*)
+						echo '{"error":"invalid mode"}'
+						;;
+				esac
+				;;
+			clear_audit)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" clear-audit 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"status":"cleared"}'
+				fi
+				;;
+			sync_wan)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" sync-wan 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"service not running"}'
+				fi
+				;;
+			route_add)
+				read -r input
+				json_load "$input"
+				json_get_var target target ""
+				json_get_var dst_ip dst_ip ""
+				if is_running && is_safe_token "$target" && is_safe_token "$dst_ip"; then
+					"$PROG" ctl -s "$SOCK" route-add "$target" "$dst_ip" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			route_del)
+				read -r input
+				json_load "$input"
+				json_get_var target target ""
+				json_get_var key key ""
+				if is_running && is_safe_token "$target" && is_safe_route_key "$key"; then
+					"$PROG" ctl -s "$SOCK" route-del "$target" "$key" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			block_add)
+				read -r input
+				json_load "$input"
+				json_get_var ip ip ""
+				json_get_var reason reason "luci-audit-block"
+				reason="$(printf '%s' "$reason" | tr -cd 'a-zA-Z0-9_.: -')"
+				[ -n "$reason" ] || reason="luci-audit-block"
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" block-add "$ip" "$reason" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			block_del)
+				read -r input
+				json_load "$input"
+				json_get_var ip ip ""
+				if is_running && is_safe_token "$ip"; then
+					"$PROG" ctl -s "$SOCK" block-del "$ip" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			ml_status)
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" ml-status 2>/dev/null || echo '{"mode":"off","shadow":true,"requested_tier":"M2","active_tier":"M1","backend":"disabled","degraded":true,"degraded_reason":"sidecar_not_connected","sidecar_connected":false}'
+				else
+					echo '{"mode":"off","shadow":true,"requested_tier":"M2","active_tier":"M1","backend":"disabled","degraded":true,"degraded_reason":"service_stopped","sidecar_connected":false}'
+				fi
+				;;
+			ml_set_config)
+				read -r input
+				json_load "$input"
+				json_get_var mode mode "off"
+				json_get_var shadow shadow 1
+				json_get_var tier active_tier "auto"
+				tier="$(printf '%s' "$tier" | tr 'A-Z' 'a-z')"
+				case "$mode" in off|streaming|realtime|hybrid) ;; *) echo '{"error":"invalid ml mode"}'; exit 0 ;; esac
+				case "$tier" in auto|m1|m2|m3|m4) ;; *) tier="auto" ;; esac
+				shadow_bool="true"
+				shadow_uci="1"
+				if [ "$shadow" = "0" ] || [ "$shadow" = "false" ]; then
+					shadow_bool="false"
+					shadow_uci="0"
+				fi
+				prev_mode="$(uci -q get opengfw.ml.mode 2>/dev/null || true)"
+				prev_shadow="$(uci -q get opengfw.ml.shadow 2>/dev/null || true)"
+				prev_tier="$(uci -q get opengfw.ml.active_tier 2>/dev/null || true)"
+				uci set opengfw.ml=ml 2>/dev/null || true
+				uci set "opengfw.ml.mode=${mode}" 2>/dev/null || true
+				uci set "opengfw.ml.shadow=${shadow_uci}" 2>/dev/null || true
+				uci set "opengfw.ml.active_tier=${tier}" 2>/dev/null || true
+				uci commit opengfw 2>/dev/null || true
+				chmod 0600 /etc/config/opengfw 2>/dev/null || true
+				# Keep /var/etc/opengfw/config.yaml in sync so firewall hotplug `ctl reload` never reverts ML config.
+				if ! /etc/init.d/opengfw validate >/dev/null 2>&1; then
+					[ -n "$prev_mode" ] && uci set "opengfw.ml.mode=${prev_mode}" 2>/dev/null || true
+					[ -n "$prev_shadow" ] && uci set "opengfw.ml.shadow=${prev_shadow}" 2>/dev/null || true
+					[ -n "$prev_tier" ] && uci set "opengfw.ml.active_tier=${prev_tier}" 2>/dev/null || true
+					uci commit opengfw 2>/dev/null || true
+					chmod 0600 /etc/config/opengfw 2>/dev/null || true
+					echo '{"error":"failed to generate runtime config"}'
+					exit 0
+				fi
+				# Only restart sidecar when mode or tier actually changed (shadow toggles live in opengfwd).
+				if [ -x /etc/init.d/opengfw-ml ] && { [ "$prev_mode" != "$mode" ] || [ "$prev_tier" != "$tier" ]; }; then
+					/etc/init.d/opengfw-ml restart >/dev/null 2>&1 || true
+				fi
+				if is_running; then
+					"$PROG" ctl -s "$SOCK" ml-config "$mode" "$shadow_bool" "$tier" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo "{\"ok\":true,\"mode\":\"${mode}\",\"shadow\":${shadow_bool},\"active_tier\":\"${tier}\"}"
+				fi
+				;;
+			ml_add_prototype)
+				read -r input
+				json_load "$input"
+				json_get_var src_ip src_ip ""
+				json_get_var dst_ip dst_ip ""
+				json_get_var note note "luci-local-benign"
+				note="$(printf '%s' "$note" | tr -cd 'a-zA-Z0-9_.: -')"
+				[ -n "$note" ] || note="luci-local-benign"
+				if is_running && is_safe_token "$src_ip" && is_safe_token "$dst_ip"; then
+					"$PROG" ctl -s "$SOCK" ml-proto-add "$src_ip" "$dst_ip" "$note" 2>/dev/null || echo '{"error":"failed"}'
+				else
+					echo '{"error":"invalid args or stopped"}'
+				fi
+				;;
+			service_action)
+				read -r input
+				json_load "$input"
+				json_get_var cmd cmd "reload"
+				case "$cmd" in
+					start|stop|restart|reload)
+						if /etc/init.d/opengfw "$cmd" >/dev/null 2>&1; then
+							echo "{\"status\":\"ok\",\"cmd\":\"${cmd}\"}"
+						else
+							echo "{\"error\":\"service ${cmd} failed\"}"
+						fi
+						;;
+					*)
+						echo '{"error":"invalid command"}'
+						;;
+				esac
+				;;
+		esac
+		;;
+esac

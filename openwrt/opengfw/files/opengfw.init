@@ -1,0 +1,1047 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+START=95
+STOP=10
+USE_PROCD=1
+EXTRA_COMMANDS="validate"
+EXTRA_HELP="        validate        Generate and validate OpenGFW config/rules without restarting"
+
+PROG="/usr/bin/opengfwd"
+RUN_DIR="/var/etc/opengfw"
+CFG_FILE="${RUN_DIR}/config.yaml"
+RULES_FILE="${RUN_DIR}/rules.yaml"
+FW_HELPER="/usr/libexec/opengfw/fw-helper.sh"
+LOCK_FILE="/var/lock/opengfw-gen.lock"
+
+bool_yaml() {
+	[ "$1" = "1" ] && echo "true" || echo "false"
+}
+
+# Strip quotes, backslashes, and control characters to prevent YAML / expr injection from UCI values.
+sanitize_val() {
+	printf '%s' "$1" | tr -d "\"'\\\\\r\n\t;"
+}
+
+sanitize_uint() {
+	local v="$1"
+	local def="$2"
+	case "$v" in
+		""|*[!0-9]*) echo "$def" ;;
+		*) echo "$v" ;;
+	esac
+}
+
+# Reject non-numeric strings including YAML .nan / .inf / -.inf so ML thresholds cannot be bypassed.
+sanitize_float() {
+	local v="$1"
+	local def="$2"
+	if printf '%s' "$v" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+		echo "$v"
+	else
+		echo "$def"
+	fi
+}
+
+sanitize_mark() {
+	local v="$1"
+	case "$v" in
+		0x[0-9a-fA-F]*|0X[0-9a-fA-F]*)
+			local hex="${v#0[xX]}"
+			case "$hex" in
+				""|*[!0-9a-fA-F]*) echo "" ;;
+				*) echo "$v" ;;
+			esac
+			;;
+		""|*[!0-9]*) echo "" ;;
+		*)
+			# Strip leading zeros on decimal values so POSIX $((...)) never parses them as octal.
+			local dec
+			dec="$(printf '%s' "$v" | sed 's/^0*//')"
+			[ -n "$dec" ] || dec="0"
+			echo "$dec"
+			;;
+	esac
+}
+
+scan_used_targets() {
+	local cfg="$1"
+	local enabled tid mk
+	config_get_bool enabled "$cfg" enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+	config_get tid "$cfg" table_id ""
+	config_get mk "$cfg" mark ""
+	tid="$(sanitize_uint "$tid" "")"
+	mk="$(sanitize_mark "$mk")"
+	[ -n "$tid" ] && USED_TABLE_IDS="${USED_TABLE_IDS} ${tid} "
+	if [ -n "$mk" ]; then
+		local mk_dec=$((mk))
+		USED_MARKS="${USED_MARKS} ${mk_dec} "
+	fi
+}
+
+append_target_yaml() {
+	local cfg="$1"
+	local enabled name ttype iface gw gw6 table_id mark ttl reset_tcp gran
+	config_get_bool enabled "$cfg" enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get name "$cfg" name "$cfg"
+	config_get ttype "$cfg" target_type ""
+	config_get iface "$cfg" interface ""
+	config_get gw "$cfg" gateway ""
+	config_get gw6 "$cfg" gateway6 ""
+	config_get table_id "$cfg" table_id ""
+	config_get mark "$cfg" mark ""
+	config_get ttl "$cfg" ttl "30m"
+	config_get_bool reset_tcp "$cfg" reset_tcp 1
+	config_get gran "$cfg" granularity "dst_ip"
+
+	name="$(sanitize_val "$name")"
+	ttype="$(sanitize_val "$ttype")"
+	iface="$(sanitize_val "$iface")"
+	gw="$(sanitize_val "$gw")"
+	gw6="$(sanitize_val "$gw6")"
+	table_id="$(sanitize_uint "$table_id" "")"
+	mark="$(sanitize_mark "$mark")"
+	ttl="$(sanitize_val "$ttl")"
+	gran="$(sanitize_val "$gran")"
+	[ -n "$iface" ] || [ -n "$gw" ] || [ -n "$gw6" ] || return 0
+	if [ -z "$ttype" ]; then
+		if [ -z "$iface" ] && { [ -n "$gw" ] || [ -n "$gw6" ]; }; then
+			ttype="gateway_ip"
+		else
+			ttype="wan"
+		fi
+	fi
+	if [ -z "$table_id" ]; then
+		while echo "$USED_TABLE_IDS" | grep -q " ${NEXT_TABLE_ID} "; do
+			NEXT_TABLE_ID=$((NEXT_TABLE_ID + 1))
+		done
+		table_id="$NEXT_TABLE_ID"
+		USED_TABLE_IDS="${USED_TABLE_IDS} ${table_id} "
+		NEXT_TABLE_ID=$((NEXT_TABLE_ID + 1))
+	fi
+	if [ -z "$mark" ]; then
+		while echo "$USED_MARKS" | grep -q " ${NEXT_MARK_VAL} "; do
+			NEXT_MARK_VAL=$((NEXT_MARK_VAL + 65536))
+		done
+		mark="$(printf '0x%08x' "$NEXT_MARK_VAL")"
+		USED_MARKS="${USED_MARKS} ${NEXT_MARK_VAL} "
+		NEXT_MARK_VAL=$((NEXT_MARK_VAL + 65536))
+	fi
+	cat >> "$CFG_FILE" <<EOF
+    - name: "${name}"
+      target_type: "${ttype}"
+      interface: "${iface}"
+      gateway: "${gw}"
+      gateway6: "${gw6}"
+      table_id: ${table_id}
+      mark: ${mark}
+      ttl: "${ttl}"
+      reset_tcp_on_reroute: $(bool_yaml "$reset_tcp")
+      granularity: "${gran}"
+EOF
+}
+
+append_schedule_clause() {
+	local expr="$1"
+	local sched="$2"
+	local days="$3"
+	if [ -n "$sched" ]; then
+		case "$sched" in
+			*-*)
+				local s_t="${sched%%-*}"
+				local e_t="${sched#*-}"
+				expr="${expr} && time_between(\"${s_t}\", \"${e_t}\")"
+				;;
+		esac
+	fi
+	if [ -n "$days" ]; then
+		expr="${expr} && weekday_in(\"${days}\")"
+	fi
+	printf '%s' "$expr"
+}
+
+protocol_match_expr() {
+	case "$1" in
+		game_accel)   echo "game_accel.detected == true" ;;
+		vless)        echo "vless.detected == true" ;;
+		reality)      echo "reality.detected == true" ;;
+		hysteria2)    echo "hysteria2.detected == true" ;;
+		tuic)         echo "tuic.detected == true" ;;
+		anytls)       echo "anytls.detected == true" ;;
+		xhttp)        echo "(http?.is_xhttp == true || http?.is_naive_proxy == true)" ;;
+		mieru)        echo "mieru.detected == true" ;;
+		obfs)         echo "(obfs?.detected == true || http?.is_obfs_http == true)" ;;
+		tor)          echo "tor.detected == true" ;;
+		mtproto)      echo "mtproto.detected == true" ;;
+		dns_tunnel)   echo "dns.tunnel_detected == true" ;;
+		fet)          echo "fet.yes == true" ;;
+		udp_fet)      echo "udp_fet.yes == true" ;;
+		trojan)       echo "trojan.detected == true" ;;
+		amneziawg)    echo "wireguard?.detected == true && wireguard?.variant == \"amneziawg\"" ;;
+		wireguard)    echo "wireguard.detected == true" ;;
+		openvpn)      echo "openvpn.detected == true" ;;
+		softether)    echo "http.is_softether == true" ;;
+		sstp)         echo "http.is_sstp == true" ;;
+		anyconnect)   echo "http.is_anyconnect == true" ;;
+		tailscale)    echo "(wireguard?.variant == \"tailscale_disco\" || http?.is_tailscale_derp == true)" ;;
+		zerotier)     echo "ipsec.subtype == \"zerotier\"" ;;
+		ipsec)        echo "ipsec.detected == true" ;;
+		socks)        echo "socks.detected == true" ;;
+		http_connect) echo "http.is_connect == true" ;;
+		ssh)          echo "ssh.detected == true" ;;
+		ml_proxy)     echo "ml?.status == \"classified\" && ml?.is_proxy_family == true && ml?.shadow == false && ml?.degraded == false" ;;
+		ml_vpn)       echo "ml?.status == \"classified\" && ml?.is_vpn_family == true && ml?.shadow == false && ml?.degraded == false" ;;
+		ml_novel)     echo "ml?.status == \"novel\"" ;;
+		*)            echo "" ;;
+	esac
+}
+
+append_expr_clause() {
+	local base="$1"
+	local clause="$2"
+	[ -n "$clause" ] || { printf '%s' "$base"; return 0; }
+	if [ -n "$base" ]; then
+		printf '%s && %s' "$base" "$clause"
+	else
+		printf '%s' "$clause"
+	fi
+}
+
+append_device_rule() {
+	local cfg="$1"
+	local enabled src cat_filter det_proto proto ports sched days action target auto_list auto_list_ttl
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get src "$cfg" src "any"
+	config_get cat_filter "$cfg" category "all"
+	config_get det_proto "$cfg" detected_protocol "all"
+	config_get proto "$cfg" proto "all"
+	config_get ports "$cfg" ports ""
+	config_get sched "$cfg" schedule ""
+	config_get days "$cfg" weekdays ""
+	config_get action "$cfg" action "allow"
+	config_get target "$cfg" route_target ""
+	config_get auto_list "$cfg" auto_list "none"
+	config_get auto_list_ttl "$cfg" auto_list_ttl "24h"
+	src="$(sanitize_val "$src")"
+	cat_filter="$(sanitize_val "$cat_filter")"
+	det_proto="$(sanitize_val "$det_proto")"
+	proto="$(sanitize_val "$proto")"
+	ports="$(sanitize_val "$ports")"
+	sched="$(sanitize_val "$sched")"
+	days="$(sanitize_val "$days")"
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
+	auto_list="$(sanitize_val "$auto_list")"
+	auto_list_ttl="$(sanitize_val "$auto_list_ttl")"
+
+	local expr_str=""
+	if [ -n "$src" ] && [ "$src" != "any" ] && [ "$src" != "*" ]; then
+		case "$src" in
+			*/*) expr_str="$(append_expr_clause "$expr_str" "cidr(ip.src, \"${src}\")")" ;;
+			*)   expr_str="$(append_expr_clause "$expr_str" "ip.src == \"${src}\"")" ;;
+		esac
+	fi
+
+	local rule_proto="device"
+	if [ -n "$cat_filter" ] && [ "$cat_filter" != "all" ]; then
+		expr_str="$(append_expr_clause "$expr_str" "classify.detected == true && classify.category == \"${cat_filter}\"")"
+		rule_proto="classify"
+	fi
+
+	local proto_expr=""
+	if [ -n "$det_proto" ] && [ "$det_proto" != "all" ]; then
+		proto_expr="$(protocol_match_expr "$det_proto")"
+		if [ -n "$proto_expr" ]; then
+			expr_str="$(append_expr_clause "$expr_str" "$proto_expr")"
+			rule_proto="$det_proto"
+		fi
+	fi
+
+	case "$proto" in
+		tcp|udp) expr_str="$(append_expr_clause "$expr_str" "proto == \"${proto}\"")" ;;
+	esac
+	if [ -n "$ports" ]; then
+		expr_str="$(append_expr_clause "$expr_str" "port_in(port.dst, \"${ports}\")")"
+	fi
+	[ -n "$expr_str" ] || return 0
+	expr_str="$(append_schedule_clause "$expr_str" "$sched" "$days")"
+
+	local yaml_action="$action"
+	local rule_log="true"
+	if [ "$action" = "audit" ]; then
+		yaml_action=""
+	elif [ "$action" = "allow" ]; then
+		rule_log="false"
+	fi
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "policy-${cfg}"
+  protocol: "${rule_proto}"
+EOF
+	[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
+	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	if [ -n "$auto_list" ] && [ "$auto_list" != "none" ]; then
+		echo "  auto_list: \"${auto_list}\"" >> "$RULES_FILE"
+		[ -n "$auto_list_ttl" ] && echo "  auto_list_ttl: \"${auto_list_ttl}\"" >> "$RULES_FILE"
+	fi
+	cat >> "$RULES_FILE" <<EOF
+  log: ${rule_log}
+  expr: '${expr_str}'
+EOF
+}
+
+append_domain_rule() {
+	local cfg="$1"
+	local enabled pattern action target sinkhole auto_list auto_list_ttl
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get pattern "$cfg" domain ""
+	config_get action "$cfg" action "block"
+	config_get target "$cfg" route_target ""
+	config_get sinkhole "$cfg" sinkhole_ip "0.0.0.0"
+	config_get auto_list "$cfg" auto_list "none"
+	config_get auto_list_ttl "$cfg" auto_list_ttl "24h"
+	pattern="$(sanitize_val "$pattern")"
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
+	sinkhole="$(sanitize_val "$sinkhole")"
+	auto_list="$(sanitize_val "$auto_list")"
+	auto_list_ttl="$(sanitize_val "$auto_list_ttl")"
+	[ -n "$pattern" ] || return 0
+
+	local is_geosite=0
+	local geosite_tag=""
+	case "$pattern" in
+		geosite:*)
+			is_geosite=1
+			geosite_tag="${pattern#geosite:}"
+			;;
+	esac
+
+	if [ "$action" = "dns_sinkhole" ]; then
+		local dns_expr="domain_match(dns.qname, \"${pattern}\")"
+		[ "$is_geosite" -eq 1 ] && dns_expr="geosite(dns.qname, \"${geosite_tag}\")"
+		cat >> "$RULES_FILE" <<EOF
+- name: "domain-sinkhole-${cfg}"
+  protocol: dns
+  action: modify
+  log: true
+  modifier:
+    name: dns_rewrite
+    args:
+      a: "${sinkhole}"
+      aaaa: "::"
+      ttl: 60
+  expr: '${dns_expr}'
+EOF
+		return 0
+	fi
+
+	local dom_expr="(tls != nil && domain_match(tls.sni, \"${pattern}\")) || (quic != nil && domain_match(quic.sni, \"${pattern}\")) || (http != nil && domain_match(http.host, \"${pattern}\"))"
+	if [ "$is_geosite" -eq 1 ]; then
+		dom_expr="(tls != nil && geosite(tls.sni, \"${geosite_tag}\")) || (quic != nil && geosite(quic.sni, \"${geosite_tag}\")) || (http != nil && geosite(http.host, \"${geosite_tag}\"))"
+	fi
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "domain-${cfg}"
+  protocol: domain
+  action: "${action}"
+EOF
+	[ "$action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	if [ -n "$auto_list" ] && [ "$auto_list" != "none" ]; then
+		echo "  auto_list: \"${auto_list}\"" >> "$RULES_FILE"
+		[ -n "$auto_list_ttl" ] && echo "  auto_list_ttl: \"${auto_list_ttl}\"" >> "$RULES_FILE"
+	fi
+	cat >> "$RULES_FILE" <<EOF
+  log: true
+  expr: '${dom_expr}'
+EOF
+}
+
+emit_category_rule() {
+	local cat="$1"
+	local action="$2"
+	local target="$3"
+	local auto_list="$4"
+	local auto_list_ttl="$5"
+	cat="$(sanitize_val "$cat")"
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
+	auto_list="$(sanitize_val "$auto_list")"
+	auto_list_ttl="$(sanitize_val "$auto_list_ttl")"
+	[ -n "$cat" ] || return 0
+	if [ "$action" = "off" ]; then
+		# Even when Layer-1 shield overrides are 'off' (default delegating to Layer-2/3),
+		# emit strict_only suspect rules when strict_suspect=1 so global ModeStrict is effective!
+		if [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
+			cat >> "$RULES_FILE" <<EOF
+- name: "shield-${id}-strict"
+  protocol: "${id}"
+  strict_only: true
+  action: "block"
+  log: true
+  expr: '${expr_strict}'
+EOF
+		fi
+		return 0
+	fi
+
+	local yaml_action="$action"
+	local cat_log="true"
+	if [ "$action" = "audit" ]; then
+		# Audit-and-allow: record the Layer-2 category match cleanly without falling through to Layer-1 block shields.
+		yaml_action="allow"
+		cat_log="true"
+	elif [ "$action" = "allow" ]; then
+		cat_log="false"
+	fi
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "category-${cat}"
+  protocol: "classify"
+  action: "${yaml_action}"
+EOF
+	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	if [ -n "$auto_list" ] && [ "$auto_list" != "none" ]; then
+		echo "  auto_list: \"${auto_list}\"" >> "$RULES_FILE"
+		[ -n "$auto_list_ttl" ] && echo "  auto_list_ttl: \"${auto_list_ttl}\"" >> "$RULES_FILE"
+	fi
+	cat >> "$RULES_FILE" <<EOF
+  log: ${cat_log}
+  expr: 'classify.detected == true && classify.category == "${cat}"'
+EOF
+}
+
+append_category_policy() {
+	local cfg="$1"
+	local cat action target auto_list auto_list_ttl
+	config_get cat "$cfg" category "$cfg"
+	config_get action "$cfg" action "off"
+	config_get target "$cfg" route_target "wan2"
+	config_get auto_list "$cfg" auto_list "none"
+	config_get auto_list_ttl "$cfg" auto_list_ttl "24h"
+	CAT_POLICY_COUNT=$((CAT_POLICY_COUNT + 1))
+	emit_category_rule "$cat" "$action" "$target" "$auto_list" "$auto_list_ttl"
+}
+
+emit_indented_csv_list() {
+	local indent="$1"
+	local key="$2"
+	local raw="$3"
+	[ -n "$raw" ] || return 0
+	printf '%s%s:\n' "$indent" "$key" >> "$CFG_FILE"
+	local old_ifs="$IFS"
+	set -f
+	IFS=", "
+	for item in $raw; do
+		item="$(sanitize_val "$item")"
+		[ -n "$item" ] && printf '%s  - "%s"\n' "$indent" "$item" >> "$CFG_FILE"
+	done
+	IFS="$old_ifs"
+	set +f
+}
+
+count_classifier_rule() {
+	CLASSIFIER_COUNT=$((CLASSIFIER_COUNT + 1))
+}
+
+append_classifier_rule_yaml() {
+	local cfg="$1"
+	local enabled name category protocols geoip_ex geoip_in geosite_in geosite_ex domains cidrs match_accel
+	config_get_bool enabled "$cfg" enabled 1
+	config_get name "$cfg" name "$cfg"
+	config_get category "$cfg" category "$cfg"
+	config_get protocols "$cfg" protocols ""
+	config_get geoip_ex "$cfg" geoip_exclude ""
+	config_get geoip_in "$cfg" geoip_include ""
+	config_get geosite_in "$cfg" geosite_include ""
+	config_get geosite_ex "$cfg" geosite_exclude ""
+	config_get domains "$cfg" domains ""
+	config_get cidrs "$cfg" cidrs ""
+	config_get_bool match_accel "$cfg" match_accel_vendor 0
+
+	name="$(sanitize_val "$name")"
+	category="$(sanitize_val "$category")"
+	[ -n "$category" ] || return 0
+	[ -n "$name" ] || name="$category"
+
+	cat >> "$CFG_FILE" <<EOF
+    - name: "${name}"
+      enabled: $(bool_yaml "$enabled")
+      category: "${category}"
+      match_accel_vendor: $(bool_yaml "$match_accel")
+EOF
+	emit_indented_csv_list "      " "protocols" "$protocols"
+	emit_indented_csv_list "      " "geoip_exclude" "$geoip_ex"
+	emit_indented_csv_list "      " "geoip_include" "$geoip_in"
+	emit_indented_csv_list "      " "geosite_include" "$geosite_in"
+	emit_indented_csv_list "      " "geosite_exclude" "$geosite_ex"
+	emit_indented_csv_list "      " "domains" "$domains"
+	emit_indented_csv_list "      " "cidrs" "$cidrs"
+}
+
+emit_shield_rule() {
+	local id="$1"
+	local expr_main="$2"
+	local expr_strict="$3"
+	local action target strict_suspect
+
+	config_get action "$id" action "off"
+	config_get target "$id" route_target "wan2"
+	config_get_bool strict_suspect "$id" strict_suspect 0
+
+	action="$(sanitize_val "$action")"
+	target="$(sanitize_val "$target")"
+	case "$action" in
+		off|audit|allow|block|drop|route) ;;
+		*) action="off" ;;
+	esac
+
+	if [ "$action" = "off" ]; then
+		# Even when Layer-1 shield overrides are 'off' (default delegating to Layer-2/3),
+		# emit strict_only suspect rules when strict_suspect=1 so global ModeStrict is effective!
+		if [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
+			cat >> "$RULES_FILE" <<EOF
+- name: "shield-${id}-strict"
+  protocol: "${id}"
+  strict_only: true
+  action: "block"
+  log: true
+  expr: '${expr_strict}'
+EOF
+		fi
+		return 0
+	fi
+
+	local yaml_action="$action"
+	if [ "$action" = "audit" ]; then
+		yaml_action=""
+	fi
+
+	local shield_log="true"
+	if [ "$yaml_action" = "allow" ]; then
+		shield_log="false"
+	fi
+
+	cat >> "$RULES_FILE" <<EOF
+- name: "shield-${id}"
+  protocol: "${id}"
+EOF
+	[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
+	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	cat >> "$RULES_FILE" <<EOF
+  log: ${shield_log}
+  expr: '${expr_main}'
+EOF
+
+	if [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
+		cat >> "$RULES_FILE" <<EOF
+- name: "shield-${id}-strict"
+  protocol: "${id}"
+  strict_only: true
+EOF
+		[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
+		[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+		cat >> "$RULES_FILE" <<EOF
+  log: true
+  expr: '${expr_strict}'
+EOF
+	fi
+}
+
+emit_yaml_csv_list() {
+	local key="$1"
+	local raw="$2"
+	[ -n "$raw" ] || return 0
+	echo "  ${key}:" >> "$CFG_FILE"
+	local old_ifs="$IFS"
+	set -f
+	IFS=", "
+	for item in $raw; do
+		item="$(sanitize_val "$item")"
+		[ -n "$item" ] && echo "    - \"${item}\"" >> "$CFG_FILE"
+	done
+	IFS="$old_ifs"
+	set +f
+}
+
+append_access_entry_yaml() {
+	local cfg="$1"
+	local enabled entry scope formatted
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get entry "$cfg" entry ""
+	config_get scope "$cfg" scope "auto"
+	entry="$(sanitize_val "$entry")"
+	scope="$(sanitize_val "$scope")"
+	[ -n "$entry" ] || return 0
+	case "$scope" in
+		src|dst|domain)
+			case "$entry" in
+				src:*|dst:*|domain:*) formatted="$entry" ;;
+				*) formatted="${scope}:${entry}" ;;
+			esac
+			;;
+		*)
+			formatted="$entry"
+			;;
+	esac
+	if [ "$ACCESS_HEADER_WRITTEN" -eq 0 ]; then
+		echo "  ${ACCESS_YAML_KEY}:" >> "$CFG_FILE"
+		ACCESS_HEADER_WRITTEN=1
+	fi
+	echo "    - \"${formatted}\"" >> "$CFG_FILE"
+}
+
+generate_runtime_configs() {
+	mkdir -p /var/lock "$RUN_DIR" /etc/opengfw
+	chmod 0700 "$RUN_DIR"
+	if command -v flock >/dev/null 2>&1; then
+		(
+			local tries=0
+			while ! flock -n 9 2>/dev/null; do
+				tries=$((tries + 1))
+				[ "$tries" -ge 15 ] && exit 1
+				sleep 1
+			done
+			_generate_runtime_configs_locked
+		) 9>"$LOCK_FILE"
+		return $?
+	fi
+	_generate_runtime_configs_locked
+}
+
+_generate_runtime_configs_locked() {
+	local mode hook_mode fw_backend capture_mode capture_ifaces bypass_ifaces bypass_subnets
+	local dns_snoop rst qnum qsize ring_size log_level
+	local upstream_verify upstream_dns hop_thresh bypass_ports geoip_file geosite_file
+	local geo_auto_update geo_update_interval geoip_url geosite_url
+	local whitelist_file blacklist_file
+	local accel_domains accel_cidrs routing_enabled loose_rp custom_rules
+	local notify_enabled webhook_url webhook_url_file webhook_secret webhook_secret_file syslog_addr
+
+	umask 077
+	mkdir -p "$RUN_DIR" /etc/opengfw
+	chmod 0700 "$RUN_DIR"
+	local ORIG_CFG_FILE="$CFG_FILE"
+	local ORIG_RULES_FILE="$RULES_FILE"
+	CFG_FILE="$(mktemp "${ORIG_CFG_FILE}.XXXXXX")" || return 1
+	RULES_FILE="$(mktemp "${ORIG_RULES_FILE}.XXXXXX")" || { rm -f "$CFG_FILE"; return 1; }
+	webhook_url_file="/etc/opengfw/webhook.url"
+	webhook_secret_file="/etc/opengfw/webhook.secret"
+
+	config_load opengfw
+	config_get mode main mode "smart"
+	config_get hook_mode main hook_mode "prerouting"
+	config_get fw_backend main firewall_backend "auto"
+	config_get capture_mode main capture_mode "auto"
+	config_get capture_ifaces main capture_interfaces ""
+	config_get bypass_ifaces main bypass_interfaces ""
+	config_get bypass_subnets main bypass_subnets ""
+	config_get_bool dns_snoop main enable_dns_snoop 1
+	config_get_bool rst main rst 1
+	config_get qnum main queue_num "100"
+	config_get qsize main queue_size "512"
+	config_get ring_size main ring_size "1024"
+	config_get log_level main log_level "info"
+	config_get_bool upstream_verify main enable_upstream_verify 1
+	config_get upstream_dns main upstream_dns "127.0.0.1:53"
+	config_get hop_thresh main port_hop_threshold "4"
+	config_get bypass_ports main bypass_ports ""
+	config_get geoip_file main geoip_file "/etc/opengfw/geoip.dat"
+	config_get geosite_file main geosite_file "/etc/opengfw/geosite.dat"
+	config_get_bool geo_auto_update main geo_auto_update 1
+	config_get geo_update_interval main geo_update_interval "168h"
+	config_get geoip_url main geoip_url ""
+	config_get geosite_url main geosite_url ""
+	config_get whitelist_file main whitelist_file "/etc/opengfw/whitelist.txt"
+	config_get blacklist_file main blacklist_file "/etc/opengfw/blacklist.txt"
+	config_get accel_domains main accelerator_domains ""
+	config_get accel_cidrs main accelerator_cidrs ""
+	config_get_bool routing_enabled main routing_enabled 1
+	config_get_bool loose_rp main loose_rp_filter 1
+	config_get_bool notify_enabled main notify_enabled 0
+	config_get webhook_url main webhook_url ""
+	config_get webhook_secret main webhook_secret ""
+	config_get syslog_addr main syslog_addr ""
+	config_get custom_rules main custom_rules_file "/etc/opengfw/custom-rules.yaml"
+
+	mode="$(sanitize_val "$mode")"
+	case "$mode" in smart|audit|strict) ;; *) mode="smart" ;; esac
+	hook_mode="$(sanitize_val "$hook_mode")"
+	case "$hook_mode" in prerouting|forward|local) ;; *) hook_mode="prerouting" ;; esac
+	fw_backend="$(sanitize_val "$fw_backend")"
+	case "$fw_backend" in auto|nftables|iptables) ;; *) fw_backend="auto" ;; esac
+	capture_mode="$(sanitize_val "$capture_mode")"
+	case "$capture_mode" in auto|nfqueue|afpacket) ;; *) capture_mode="auto" ;; esac
+	capture_ifaces="$(sanitize_val "$capture_ifaces")"
+	bypass_ifaces="$(sanitize_val "$bypass_ifaces")"
+	bypass_subnets="$(sanitize_val "$bypass_subnets")"
+	log_level="$(sanitize_val "$log_level")"
+	case "$log_level" in debug|info|warn|error) ;; *) log_level="info" ;; esac
+	qnum="$(sanitize_uint "$qnum" "100")"
+	qsize="$(sanitize_uint "$qsize" "512")"
+	ring_size="$(sanitize_uint "$ring_size" "1024")"
+	hop_thresh="$(sanitize_uint "$hop_thresh" "4")"
+	upstream_dns="$(sanitize_val "$upstream_dns")"
+	custom_rules="$(sanitize_val "$custom_rules")"
+	case "$custom_rules" in
+		/etc/opengfw/*)
+			case "$custom_rules" in
+				*../*|*/..|*/../*) custom_rules="/etc/opengfw/custom-rules.yaml" ;;
+			esac
+			;;
+		*) custom_rules="/etc/opengfw/custom-rules.yaml" ;;
+	esac
+	bypass_ports="$(sanitize_val "$bypass_ports")"
+	geoip_file="$(sanitize_val "$geoip_file")"
+	geosite_file="$(sanitize_val "$geosite_file")"
+	geo_update_interval="$(sanitize_val "$geo_update_interval")"
+	geoip_url="$(sanitize_val "$geoip_url")"
+	geosite_url="$(sanitize_val "$geosite_url")"
+	whitelist_file="$(sanitize_val "$whitelist_file")"
+	blacklist_file="$(sanitize_val "$blacklist_file")"
+	# Preserve legitimate special characters (e.g. ';', quotes) in migrated webhook secrets/URLs;
+	# only strip CR/LF control characters.
+	webhook_url="$(printf '%s' "$webhook_url" | tr -d '\r\n\t')"
+	webhook_secret="$(printf '%s' "$webhook_secret" | tr -d '\r\n')"
+	syslog_addr="$(sanitize_val "$syslog_addr")"
+
+	# Migrate any legacy UCI webhook_url and webhook_secret into root-only /etc/opengfw/
+	# files (0600) and scrub them from /etc/config/opengfw so read-only LuCI roles can
+	# never read URL tokens or HMAC secrets via UCI or config exports.
+	local scrubbed_uci=0
+	if [ -n "$webhook_url" ]; then
+		local wh_u_tmp
+		wh_u_tmp="$(mktemp "${webhook_url_file}.XXXXXX")" && {
+			printf '%s\n' "$webhook_url" > "$wh_u_tmp"
+			chmod 0600 "$wh_u_tmp"
+			mv -f "$wh_u_tmp" "$webhook_url_file"
+		}
+		uci -q delete opengfw.main.webhook_url 2>/dev/null || true
+		scrubbed_uci=1
+	fi
+	if [ -n "$webhook_secret" ]; then
+		local wh_s_tmp
+		wh_s_tmp="$(mktemp "${webhook_secret_file}.XXXXXX")" && {
+			printf '%s\n' "$webhook_secret" > "$wh_s_tmp"
+			chmod 0600 "$wh_s_tmp"
+			mv -f "$wh_s_tmp" "$webhook_secret_file"
+		}
+		uci -q delete opengfw.main.webhook_secret 2>/dev/null || true
+		scrubbed_uci=1
+	fi
+	if [ "$scrubbed_uci" -eq 1 ]; then
+		uci -q commit opengfw 2>/dev/null || true
+	fi
+	[ -f "$webhook_url_file" ] && chmod 0600 "$webhook_url_file" 2>/dev/null || true
+	[ -f "$webhook_secret_file" ] && chmod 0600 "$webhook_secret_file" 2>/dev/null || true
+
+	cat > "$CFG_FILE" <<EOF
+# Auto-generated in RAM by /etc/init.d/opengfw (zero flash wear)
+mode: "${mode}"
+rules_file: "${ORIG_RULES_FILE}"
+io:
+  capture_mode: "${capture_mode}"
+  queue_num: ${qnum}
+  queue_size: ${qsize}
+  read_buffer: 2097152
+  write_buffer: 2097152
+  hook_mode: "${hook_mode}"
+  firewall_backend: "${fw_backend}"
+  enable_dns_snoop: $(bool_yaml "$dns_snoop")
+  rst: $(bool_yaml "$rst")
+  accept_mark: 0x00010000
+  drop_mark: 0x00020000
+  mark_mask: 0x00FF0000
+  manage_firewall: true
+EOF
+	emit_yaml_csv_list "capture_interfaces" "$capture_ifaces"
+	emit_yaml_csv_list "bypass_interfaces" "$bypass_ifaces"
+	emit_yaml_csv_list "bypass_subnets" "$bypass_subnets"
+	cat >> "$CFG_FILE" <<EOF
+workers:
+  count: 0
+  queue_size: 128
+  tcp_max_buffered_pages_total: 4096
+  tcp_max_buffered_pages_per_conn: 48
+  udp_max_streams: 4096
+intel:
+  dns_cache_max_entries: 8192
+  dns_min_ttl: "2m"
+  dns_max_ttl: "1h"
+  warmup_grace: "30s"
+  enable_upstream_verify: $(bool_yaml "$upstream_verify")
+  upstream_dns: "${upstream_dns}"
+  verify_timeout: "500ms"
+  port_hop_window: "60s"
+  port_hop_threshold: ${hop_thresh}
+  port_hop_max_tracked: 4096
+  geoip_file: "${geoip_file}"
+  geosite_file: "${geosite_file}"
+  geo_auto_update: $(bool_yaml "$geo_auto_update")
+  geo_update_interval: "${geo_update_interval}"
+  geoip_url: "${geoip_url}"
+  geosite_url: "${geosite_url}"
+  whitelist_file: "${whitelist_file}"
+  blacklist_file: "${blacklist_file}"
+EOF
+	emit_yaml_csv_list "accelerator_domains" "$accel_domains"
+	emit_yaml_csv_list "accelerator_cidrs" "$accel_cidrs"
+	ACCESS_YAML_KEY="whitelist_entries"
+	ACCESS_HEADER_WRITTEN=0
+	config_foreach append_access_entry_yaml whitelist
+	ACCESS_YAML_KEY="blacklist_entries"
+	ACCESS_HEADER_WRITTEN=0
+	config_foreach append_access_entry_yaml blacklist
+
+	CLASSIFIER_COUNT=0
+	config_foreach count_classifier_rule classifier_rule
+	if [ "$CLASSIFIER_COUNT" -gt 0 ]; then
+		cat >> "$CFG_FILE" <<EOF
+classifier:
+  configured: true
+  rules:
+EOF
+		config_foreach append_classifier_rule_yaml classifier_rule
+	else
+		cat >> "$CFG_FILE" <<EOF
+classifier:
+  configured: false
+EOF
+	fi
+	cat >> "$CFG_FILE" <<EOF
+routing:
+  enabled: $(bool_yaml "$routing_enabled")
+  firewall_backend: "${fw_backend}"
+  mark_mask: 0x00FF0000
+  default_ttl: "30m"
+  loose_rp_filter: $(bool_yaml "$loose_rp")
+  targets:
+EOF
+	USED_TABLE_IDS=" "
+	USED_MARKS=" "
+	config_foreach scan_used_targets wan_target
+	NEXT_TABLE_ID=201
+	NEXT_MARK_VAL=196608
+	config_foreach append_target_yaml wan_target
+
+	local ml_mode ml_shadow ml_tier ml_escalate ml_block_scope ml_sock ml_model ml_pubkey ml_sig ml_rt_timeout ml_er ml_er_rate ml_min_prob ml_min_margin ml_osr ml_qwm
+	config_get ml_mode ml mode "off"
+	config_get_bool ml_shadow ml shadow 1
+	config_get ml_tier ml active_tier "auto"
+	config_get ml_escalate ml escalate_policy "gray_only"
+	config_get ml_block_scope ml block_scope "flow"
+	config_get ml_sock ml sidecar_socket "/var/run/opengfw-ml.sock"
+	config_get ml_model ml model_file "/etc/opengfw/models/opengfw_model.ogml2"
+	config_get ml_pubkey ml public_key_file "/etc/opengfw/models/opengfw_ml_pub.pem"
+	config_get_bool ml_sig ml verify_signature 1
+	config_get ml_rt_timeout ml realtime_timeout "8ms"
+	config_get_bool ml_er ml early_release 1
+	config_get ml_er_rate ml early_release_holdout_rate "0.05"
+	config_get ml_min_prob ml min_prob "0.90"
+	config_get ml_min_margin ml min_margin "0.25"
+	config_get ml_osr ml osr_threshold "2.50"
+	config_get ml_qwm ml queue_high_watermark "0.75"
+	ml_mode="$(sanitize_val "$ml_mode")"
+	ml_tier="$(sanitize_val "$ml_tier")"
+	ml_escalate="$(sanitize_val "$ml_escalate")"
+	ml_block_scope="$(sanitize_val "$ml_block_scope")"
+	ml_sock="$(sanitize_val "$ml_sock")"
+	ml_model="$(sanitize_val "$ml_model")"
+	ml_pubkey="$(sanitize_val "$ml_pubkey")"
+	ml_rt_timeout="$(sanitize_val "$ml_rt_timeout")"
+	ml_er_rate="$(sanitize_float "$ml_er_rate" "0.05")"
+	ml_min_prob="$(sanitize_float "$ml_min_prob" "0.90")"
+	ml_min_margin="$(sanitize_float "$ml_min_margin" "0.25")"
+	ml_osr="$(sanitize_float "$ml_osr" "2.50")"
+	ml_qwm="$(sanitize_float "$ml_qwm" "0.75")"
+
+	cat >> "$CFG_FILE" <<EOF
+audit:
+  ring_size: ${ring_size}
+  log_level: "${log_level}"
+  json_logs: false
+notify:
+  enabled: $(bool_yaml "$notify_enabled")
+  webhook_url_file: "${webhook_url_file}"
+  webhook_secret_file: "${webhook_secret_file}"
+  syslog_addr: "${syslog_addr}"
+  actions:
+    - "block"
+    - "route"
+  cooldown: "60s"
+  timeout: "3s"
+ml:
+  mode: "${ml_mode}"
+  shadow: $(bool_yaml "$ml_shadow")
+  active_tier: "${ml_tier}"
+  escalate_policy: "${ml_escalate}"
+  block_scope: "${ml_block_scope}"
+  sidecar_socket: "${ml_sock}"
+  model_file: "${ml_model}"
+  public_key_file: "${ml_pubkey}"
+  verify_signature: $(bool_yaml "$ml_sig")
+  realtime_timeout: "${ml_rt_timeout}"
+  early_release_enabled: $(bool_yaml "$ml_er")
+  early_release_holdout_rate: ${ml_er_rate}
+  min_prob: ${ml_min_prob}
+  min_margin: ${ml_min_margin}
+  osr_threshold: ${ml_osr}
+  queue_high_watermark: ${ml_qwm}
+api:
+  enabled: true
+  unix_socket: "/var/run/opengfw.sock"
+EOF
+
+	# Generate rules.yaml in RAM
+	cat > "$RULES_FILE" <<EOF
+# Auto-generated in RAM by /etc/init.d/opengfw
+- name: "allow-private-destinations"
+  protocol: system
+  action: allow
+  log: false
+  expr: 'is_private(ip.dst) && port.src != 53 && port.dst != 53'
+EOF
+
+	if [ -n "$bypass_ports" ]; then
+		cat >> "$RULES_FILE" <<EOF
+- name: "allow-global-bypass-ports"
+  protocol: system
+  action: allow
+  log: false
+  expr: 'port_in(port.dst, "${bypass_ports}") || port_in(port.src, "${bypass_ports}")'
+EOF
+	fi
+
+	config_foreach append_device_rule device_policy
+	config_foreach append_domain_rule domain_rule
+
+	# Layer 2 Classification -> Layer 3 Default Routing / Enforcement (supports default + user-defined categories)
+	CAT_POLICY_COUNT=0
+	config_foreach append_category_policy category_policy
+	if [ "$CAT_POLICY_COUNT" -eq 0 ]; then
+		emit_category_rule "circumvention" "block" "wan2"
+		emit_category_rule "accelerator" "allow" "wan2"
+		emit_category_rule "vpn" "audit" "wan2"
+		emit_category_rule "other" "audit" "wan2"
+	fi
+
+	# Layer 1 Per-Protocol Shield Rules (granular overrides & Strict-mode suspect heuristics)
+	emit_shield_rule "game_accel" "game_accel.detected == true" ""
+	emit_shield_rule "vless" "vless.detected == true" "vless.suspect == true"
+	emit_shield_rule "reality" "reality.detected == true" "reality.suspect == true"
+	emit_shield_rule "tuic" "tuic.detected == true" "tuic.suspect == true"
+	emit_shield_rule "hysteria2" "hysteria2.detected == true" "hysteria2.suspect == true"
+	emit_shield_rule "anytls" "anytls.detected == true" "anytls.suspect == true"
+	emit_shield_rule "xhttp" "http?.is_xhttp == true || http?.is_naive_proxy == true" ""
+	emit_shield_rule "mieru" "mieru.detected == true" "mieru.suspect == true"
+	emit_shield_rule "obfs" "obfs?.detected == true || http?.is_obfs_http == true" ""
+	emit_shield_rule "tor" "tor.detected == true" ""
+	emit_shield_rule "mtproto" "mtproto.detected == true" ""
+	emit_shield_rule "dns_tunnel" "dns.tunnel_detected == true" "dns.tunnel_suspect == true"
+	emit_shield_rule "fet" "fet.yes == true" ""
+	emit_shield_rule "udp_fet" "udp_fet.yes == true" "udp_fet.suspect == true"
+	emit_shield_rule "trojan" "trojan.detected == true" ""
+	emit_shield_rule "wireguard" "wireguard.detected == true" ""
+	emit_shield_rule "openvpn" "openvpn.detected == true" ""
+	emit_shield_rule "ipsec" "ipsec.detected == true" ""
+	emit_shield_rule "socks" "socks.detected == true" ""
+	emit_shield_rule "http_connect" "http.is_connect == true" ""
+	emit_shield_rule "ssh" "ssh.detected == true" ""
+
+	if [ -f "$custom_rules" ] && grep -q '^[[:space:]]*-' "$custom_rules" 2>/dev/null; then
+		echo "" >> "$RULES_FILE"
+		# Strip YAML document separators (--- / ...) so appended custom rules are never truncated!
+		sed -e '/^[[:space:]]*---[[:space:]]*$/d' -e '/^[[:space:]]*\.\.\.[[:space:]]*$/d' "$custom_rules" >> "$RULES_FILE"
+	fi
+	chmod 0600 "$CFG_FILE" "$RULES_FILE"
+	if ! "$PROG" validate -c "$CFG_FILE" -r "$RULES_FILE" >/dev/null 2>&1; then
+		rm -f "$CFG_FILE" "$RULES_FILE"
+		CFG_FILE="$ORIG_CFG_FILE"
+		RULES_FILE="$ORIG_RULES_FILE"
+		return 1
+	fi
+	mv -f "$CFG_FILE" "$ORIG_CFG_FILE"
+	mv -f "$RULES_FILE" "$ORIG_RULES_FILE"
+	CFG_FILE="$ORIG_CFG_FILE"
+	RULES_FILE="$ORIG_RULES_FILE"
+	return 0
+}
+
+validate() {
+	generate_runtime_configs
+}
+
+io_audit_fingerprint() {
+	[ -f "$1" ] || { echo ""; return 0; }
+	awk '/^(io|audit):/{s=1;print;next} /^[^ ]/{s=0} s{print}' "$1" | sha256sum 2>/dev/null | awk '{print $1}'
+}
+
+ensure_kernel_modules() {
+	for mod in nfnetlink nfnetlink_queue nft_queue xt_NFQUEUE nf_conntrack nf_conntrack_netlink nft_connmark xt_connmark; do
+		modprobe "$mod" 2>/dev/null || true
+	done
+}
+
+start_service() {
+	local enabled
+	config_load opengfw
+	config_get_bool enabled main enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	ensure_kernel_modules
+	if ! generate_runtime_configs; then
+		logger -t opengfw -p daemon.err "configuration/rules validation failed; aborting start to preserve connectivity"
+		return 1
+	fi
+
+	[ -x "$FW_HELPER" ] && "$FW_HELPER" apply
+
+	procd_open_instance opengfwd
+	procd_set_param command "$PROG" run -c "$CFG_FILE" -r "$RULES_FILE"
+	procd_set_param respawn 3600 5 5
+	procd_set_param limits nofile="16384 16384"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	[ -x "$FW_HELPER" ] && "$FW_HELPER" clear
+}
+
+reload_service() {
+	local enabled prev_fp next_fp
+	config_load opengfw
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		stop
+		return 0
+	fi
+	prev_fp="$(io_audit_fingerprint "$CFG_FILE")"
+	if ! generate_runtime_configs; then
+		logger -t opengfw -p daemon.err "reload validation failed; retaining active running ruleset"
+		return 1
+	fi
+	next_fp="$(io_audit_fingerprint "$CFG_FILE")"
+	[ -x "$FW_HELPER" ] && "$FW_HELPER" apply
+	if [ -n "$prev_fp" ] && [ "$prev_fp" != "$next_fp" ]; then
+		logger -t opengfw "io/audit startup parameters changed; performing full restart"
+		restart
+		return $?
+	fi
+	if [ -S "/var/run/opengfw.sock" ]; then
+		"$PROG" ctl reload >/dev/null 2>&1 || restart
+	else
+		restart
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "opengfw"
+}

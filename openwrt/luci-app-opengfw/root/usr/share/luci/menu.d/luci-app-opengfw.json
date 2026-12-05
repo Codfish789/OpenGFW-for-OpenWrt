@@ -1,0 +1,69 @@
+{
+  "admin/services/opengfw": {
+    "title": "OpenGFW",
+    "order": 60,
+    "action": {
+      "type": "firstchild"
+    },
+    "depends": {
+      "acl": [ "luci-app-opengfw" ],
+      "uci": { "opengfw": true }
+    }
+  },
+  "admin/services/opengfw/overview": {
+    "title": "Overview",
+    "order": 10,
+    "action": {
+      "type": "view",
+      "path": "opengfw/overview"
+    }
+  },
+  "admin/services/opengfw/lists": {
+    "title": "Layer 0 Access Lists",
+    "order": 11,
+    "action": {
+      "type": "view",
+      "path": "opengfw/lists"
+    }
+  },
+  "admin/services/opengfw/layer1": {
+    "title": "Layer 1 Detection",
+    "order": 15,
+    "action": {
+      "type": "view",
+      "path": "opengfw/layer1"
+    }
+  },
+  "admin/services/opengfw/classifier": {
+    "title": "Layer 2 Classifier & GeoIP",
+    "order": 20,
+    "action": {
+      "type": "view",
+      "path": "opengfw/classifier"
+    }
+  },
+  "admin/services/opengfw/routing": {
+    "title": "Layer 3 Routing & Policies",
+    "order": 30,
+    "action": {
+      "type": "view",
+      "path": "opengfw/routing"
+    }
+  },
+  "admin/services/opengfw/rules": {
+    "title": "Fine Rules & Hardening",
+    "order": 40,
+    "action": {
+      "type": "view",
+      "path": "opengfw/rules"
+    }
+  },
+  "admin/services/opengfw/audit": {
+    "title": "Live Audit",
+    "order": 50,
+    "action": {
+      "type": "view",
+      "path": "opengfw/audit"
+    }
+  }
+}

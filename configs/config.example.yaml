@@ -1,0 +1,176 @@
+# OpenGFW-for-OpenWrt — Production Router Configuration
+# Supports OpenWrt (fw4/nftables & fw3/iptables), iStoreOS, ImmortalWrt, LEDE.
+
+# Global enforcement mode:
+#   smart  - Enforce rules normally (block or multi-WAN route as configured)
+#   audit  - Observe & record detections in memory without blocking or rerouting
+#   strict - Enable strict_only heuristic rules for maximum defense
+mode: smart
+rules_file: /etc/opengfw/rules.yaml
+
+io:
+  # "auto" prefers inline NFQUEUE and falls back to zero-kmod AF_PACKET + nftables.
+  capture_mode: auto
+  queue_num: 100
+  queue_size: 512
+  read_buffer: 2097152     # 2 MiB netlink receive buffer
+  write_buffer: 2097152    # 2 MiB netlink send buffer
+  # "prerouting" enables first-packet multi-WAN PBR + full LAN DPI.
+  # Use "forward" if you only need forwarding inspection without PREROUTING marks.
+  hook_mode: prerouting
+  # "auto" prefers nftables (OpenWrt fw4) and falls back to iptables (fw3).
+  firewall_backend: auto
+  # Capture local dnsmasq/AdGuardHome replies so DNS-SNI-IP checks work accurately.
+  enable_dns_snoop: true
+  # Send TCP RST for blocked/rerouted TCP streams for instant client feedback.
+  rst: true
+  # Bitmask-isolated marks avoid colliding with mwan3 / pbr / VPN marks.
+  mark_mask: 0x00FF0000
+  accept_mark: 0x00010000
+  drop_mark: 0x00020000
+  manage_firewall: true
+  bypass_interfaces:
+    - lo
+  bypass_subnets:
+    - 127.0.0.0/8
+    - ::1/128
+
+workers:
+  count: 0                         # 0 = auto-detect CPU cores
+  queue_size: 128
+  tcp_max_buffered_pages_total: 4096
+  tcp_max_buffered_pages_per_conn: 48
+  udp_max_streams: 4096
+
+intel:
+  dns_cache_max_entries: 8192
+  dns_min_ttl: 2m
+  dns_max_ttl: 1h
+  # Startup grace window avoids false positives on clients holding pre-startup OS DNS caches.
+  warmup_grace: 30s
+  # Verify suspected SNI/IP mismatches using a protected socket (bypasses NFQUEUE).
+  enable_upstream_verify: true
+  upstream_dns: "127.0.0.1:53"
+  verify_timeout: 500ms
+  # Sliding-window detector for Hysteria 2 UDP port hopping.
+  port_hop_window: 60s
+  port_hop_threshold: 4
+  port_hop_max_tracked: 4096
+  # Optional extra shared CDN prefixes to avoid false positives:
+  # shared_cdn_cidrs:
+  #   - "1.2.3.0/24"
+  # Optional offline IP/CIDR and domain lists usable in rules via ip_in_list() / domain_in_list():
+  # ip_lists:
+  #   cn_direct: "/etc/opengfw/lists/cn_ipv4.txt"
+  #   vps_hosts: "/etc/opengfw/lists/vps_cidrs.txt"
+  # domain_lists:
+  #   route_wan2: "/etc/opengfw/lists/wan2_domains.txt"
+  # V2Ray geoip.dat / geosite.dat files usable via geoip() / geosite() and Layer-2 classifier
+  # (pure-Go unified O(log M) interval index with optional HTTPS auto-updater):
+  geoip_file: "/etc/opengfw/geoip.dat"
+  geosite_file: "/etc/opengfw/geosite.dat"
+  geo_auto_update: true
+  geo_update_interval: 168h        # 7 days
+  # geoip_url: ""                  # Optional HTTPS custom mirror URL
+  # geosite_url: ""                # Optional HTTPS custom mirror URL
+  # Layer-0 global whitelist & blacklist files (highest priority, IP/CIDR/src:/dst:/domain:):
+  whitelist_file: "/etc/opengfw/whitelist.txt"
+  blacklist_file: "/etc/opengfw/blacklist.txt"
+  # Optional extra commercial game accelerator domains / CIDRs exempted from proxy heuristics:
+  # accelerator_domains:
+  #   - "my-custom-booster.example"
+  # accelerator_cidrs:
+  #   - "203.0.113.0/24"
+
+# Layer-2 Programmable Traffic Classifier (ordered evaluation; omit or set configured: false for defaults)
+classifier:
+  configured: true
+  rules:
+    - name: circumvention
+      enabled: true
+      category: circumvention
+      # Mainstream circumvention proxy protocols only; domestic China IPs excluded by default.
+      protocols: [vless, reality, hysteria2, tuic, anytls, xhttp, mieru, trojan, obfs, tor, mtproto, dns_tunnel, fet, udp_fet, amneziawg]
+      geoip_exclude: [cn]
+    - name: accelerator
+      enabled: true
+      category: accelerator
+      protocols: [game_accel]
+      match_accel_vendor: true
+    - name: vpn
+      enabled: true
+      category: vpn
+      protocols: [wireguard, openvpn, ipsec, softether, sstp, anyconnect, tailscale, zerotier, ml_vpn]
+    - name: other
+      enabled: true
+      category: other
+      protocols: [ssh, socks, http_connect, fet, udp_fet]
+
+# Layer-3 Multi-WAN & Side-Router Gateway Policy-Based Routing (PBR)
+# Matched rules with `action: route` steer endpoints to a WAN interface or LAN gateway IP.
+routing:
+  enabled: true
+  firewall_backend: auto
+  mark_mask: 0x00FF0000
+  default_ttl: 30m
+  loose_rp_filter: true
+  targets:
+    - name: wan2
+      target_type: wan             # wan | gateway_ip
+      interface: eth1              # Secondary WAN / cellular / tunnel interface (e.g. wan2, wwan0, wg0)
+      gateway: ""                  # Leave empty to auto-discover via `ip route` / OpenWrt hotplug
+      table_id: 201
+      mark: 0x00030000
+      ttl: 30m
+      reset_tcp_on_reroute: true   # Send TCP RST once so client immediately reconnects on wan2
+      granularity: dst_ip          # dst_ip | dst_endpoint | src_dst_ip
+    # Optional LAN side-router / bypass-proxy next-hop IP example:
+    # - name: side_proxy
+    #   target_type: gateway_ip
+    #   gateway: "192.168.1.2"
+    #   table_id: 202
+    #   mark: 0x00040000
+    #   ttl: 30m
+    #   reset_tcp_on_reroute: true
+    #   granularity: dst_ip
+
+audit:
+  ring_size: 1024                  # 100% in-memory circular buffer (zero flash wear)
+  log_level: info
+  json_logs: false
+
+# Asynchronous bounded alerting to Webhook (Slack/Discord/WeCom/Custom) & RFC 3164 UDP Syslog SIEM
+notify:
+  enabled: false
+  webhook_url_file: "/etc/opengfw/webhook.url"       # Root-only 0600 file storing Webhook URL
+  webhook_secret_file: "/etc/opengfw/webhook.secret" # Root-only 0600 file storing HMAC-SHA256 secret
+  syslog_addr: ""                                    # e.g. "192.168.1.20:514"
+  actions:
+    - block
+    - route
+  cooldown: 60s
+  timeout: 3s
+
+# Optional Stage-2.5 ML Encrypted Traffic Recognition (recommended for ARM64 routers with >= 2 GB RAM)
+ml:
+  mode: off                        # off | streaming | realtime | hybrid
+  shadow: true                     # Orthogonal audit-only observation switch
+  active_tier: auto                # auto | m1 | m2
+  escalate_policy: gray_only       # gray_only | mid_and_gray | never
+  block_scope: flow                # flow (single-flow 5-tuple) | ip (non-CDN opt-in)
+  sidecar_socket: /var/run/opengfw-ml.sock
+  model_file: /etc/opengfw/models/opengfw_model.ogml2
+  public_key_file: /etc/opengfw/models/opengfw_ml_pub.pem
+  verify_signature: true
+  realtime_timeout: 8ms
+  early_release_enabled: true
+  min_prob: 0.90
+  min_margin: 0.25
+  osr_threshold: 2.50
+  queue_high_watermark: 0.75
+
+api:
+  enabled: true
+  unix_socket: /var/run/opengfw.sock
+  # listen_addr: "127.0.0.1:18080"
+  # auth_token: ""

@@ -1,0 +1,29 @@
+name: Feature / Protocol Request
+description: Suggest a new protocol analyzer, router integration, or LuCI feature
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component Area
+      options:
+        - Protocol Analyzer (Layer 1)
+        - Classifier & GeoIP/GeoSite (Layer 2)
+        - Policy & Multi-WAN PBR (Layer 3)
+        - Stage-2.5 ML Recognition (opengfw-ml)
+        - LuCI WebUI / CLI
+        - Router Distribution / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Use Case & Expected Behavior
+      description: Describe the problem you want to solve and how the feature should work.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Router model, OpenWrt version, protocol specification, or sample configuration.

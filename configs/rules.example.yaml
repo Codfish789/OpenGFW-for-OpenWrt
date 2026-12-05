@@ -1,0 +1,279 @@
+# OpenGFW-for-OpenWrt — Enhanced Protocol Detection & Multi-WAN Policy Ruleset
+#
+# Supported actions:
+#   allow  - Accept flow and offload to kernel fast-path
+#   block  - Drop / TCP RST flow permanently
+#   drop   - Drop single UDP packet
+#   modify - Rewrite UDP payload (e.g., dns_rewrite)
+#   route  - Steer detected destination/flow to another WAN interface (`route_target`)
+#
+# Switch any rule's `action` between `block` and `route` (with `route_target: wan2`)
+# to either terminate or divert matched traffic to a secondary WAN interface.
+
+# ---------------------------------------------------------------------------
+# 1. Local & Management Whitelist (Always Fast-Path)
+# ---------------------------------------------------------------------------
+- name: allow-private-traffic
+  protocol: system
+  action: allow
+  log: false
+  # Keep port 53 exempt so local dnsmasq responses are always snooped for DNS-SNI-IP intel
+  # and DNS sinkhole rules are never shadowed.
+  expr: is_private(ip.dst) && port.src != 53 && port.dst != 53
+
+# ---------------------------------------------------------------------------
+# 1a. Layer-2 Category -> Layer-3 Routing / Enforcement + Optional Auto-List
+#     Evaluates Layer-2 classifier categories (circumvention / accelerator / vpn / other / custom).
+#     Optional `auto_list` (`none|blacklist_dst|blacklist_src|whitelist_dst|whitelist_src`)
+#     dynamically feeds matched IPs into Layer-0 Access Lists in RAM (zero flash wear).
+# ---------------------------------------------------------------------------
+- name: category-circumvention
+  protocol: classify
+  action: block
+  # auto_list: blacklist_dst       # Optional: auto-add matched proxy server IP to Layer-0 blacklist
+  # auto_list_ttl: 24h             # 0 = until daemon reload/restart
+  log: true
+  expr: classify.detected == true && classify.category == "circumvention"
+
+- name: category-accelerator
+  protocol: classify
+  action: allow
+  # auto_list: whitelist_dst       # Optional: auto-whitelist verified game accelerator relay IP
+  # auto_list_ttl: 12h
+  log: true
+  expr: classify.detected == true && classify.category == "accelerator"
+
+- name: category-vpn
+  protocol: classify
+  action: allow
+  log: true
+  expr: classify.detected == true && classify.category == "vpn"
+
+- name: category-other
+  protocol: classify
+  action: allow
+  log: true
+  expr: classify.detected == true && classify.category == "other"
+
+# ---------------------------------------------------------------------------
+# 1b. Game Accelerator & Native Game Protocol Exemption (Zero False Positives)
+#     Matches UU, Leigod, Qiyou, XunYou, Biubiu, Tencent, GearUP, ExitLag, KCP, RakNet, Steam SDR.
+#     Change `action: allow` to `action: route` + `route_target: wan2` to steer games onto a gaming WAN!
+# ---------------------------------------------------------------------------
+- name: allow-game-accelerators
+  protocol: game_accel
+  action: allow
+  log: true
+  expr: game_accel.detected == true
+
+# ---------------------------------------------------------------------------
+# 2. VLESS (XUDP / XTLS-Vision / TLS-XHTTP / mKCP) & REALITY Detection
+# ---------------------------------------------------------------------------
+- name: block-vless-xudp-confirmed
+  protocol: vless
+  action: block
+  log: true
+  expr: vless.detected == true
+
+- name: strict-vless-xudp-suspect
+  protocol: vless
+  action: block
+  strict_only: true
+  log: true
+  expr: vless.suspect == true
+
+- name: block-vless-reality-confirmed
+  protocol: reality
+  action: block
+  # To divert instead of blocking, replace `action: block` with:
+  # action: route
+  # route_target: wan2
+  log: true
+  expr: reality.detected == true
+
+- name: strict-vless-reality-suspect
+  protocol: reality
+  action: block
+  strict_only: true
+  log: true
+  expr: reality.suspect == true
+
+# ---------------------------------------------------------------------------
+# 3. Hysteria 2 / TUIC Enhanced Detection (QUIC Initial + Port-Hop + Salamander)
+# ---------------------------------------------------------------------------
+- name: block-hysteria2-confirmed
+  protocol: hysteria2
+  action: block
+  # Or route to secondary WAN:
+  # action: route
+  # route_target: wan2
+  log: true
+  expr: hysteria2.detected == true
+
+- name: strict-hysteria2-suspect
+  protocol: hysteria2
+  action: block
+  strict_only: true
+  log: true
+  expr: hysteria2.suspect == true
+
+# ---------------------------------------------------------------------------
+# 3b. TUIC v4/v5 & AnyTLS / ShadowTLS v3 & XHTTP / NaiveProxy Detection
+# ---------------------------------------------------------------------------
+- name: block-tuic-confirmed
+  protocol: tuic
+  action: block
+  log: true
+  expr: tuic.detected == true
+
+- name: block-anytls-confirmed
+  protocol: anytls
+  action: block
+  log: true
+  expr: anytls.detected == true
+
+- name: block-xhttp-naiveproxy
+  protocol: xhttp
+  action: block
+  log: true
+  expr: http?.is_xhttp == true || http?.is_naive_proxy == true
+
+- name: block-mieru-confirmed
+  protocol: mieru
+  action: block
+  log: true
+  expr: mieru.detected == true
+
+- name: block-simple-obfs-snell
+  protocol: obfs
+  action: block
+  log: true
+  expr: obfs?.detected == true || http?.is_obfs_http == true
+
+- name: block-tor-tls
+  protocol: tor
+  action: block
+  log: true
+  expr: tor.detected == true
+
+- name: block-mtproto-faketls
+  protocol: mtproto
+  action: block
+  log: true
+  expr: mtproto.detected == true
+
+- name: block-dns-tunneling
+  protocol: dns_tunnel
+  action: block
+  log: true
+  expr: dns.tunnel_detected == true
+
+# ---------------------------------------------------------------------------
+# 4. Fully Encrypted Proxy Tunnels (Shadowsocks / SS-2022 / VMess / AmneziaWG)
+# ---------------------------------------------------------------------------
+- name: block-tcp-fully-encrypted
+  protocol: fet
+  action: block
+  log: true
+  expr: fet.yes == true
+
+- name: block-udp-fully-encrypted
+  protocol: udp_fet
+  action: block
+  log: true
+  expr: udp_fet.yes == true
+
+# ---------------------------------------------------------------------------
+# 5. Trojan & TLS-in-TLS Nested Encrypted Proxies
+# ---------------------------------------------------------------------------
+- name: block-trojan-tls-in-tls
+  protocol: trojan
+  action: block
+  log: true
+  expr: trojan.detected == true
+
+# ---------------------------------------------------------------------------
+# 6. Traditional VPN Protocols (WireGuard / OpenVPN / IPsec / L2TP / PPTP)
+# ---------------------------------------------------------------------------
+- name: block-wireguard
+  protocol: wireguard
+  action: block
+  log: true
+  expr: wireguard.detected == true
+
+- name: block-openvpn
+  protocol: openvpn
+  action: block
+  log: true
+  expr: openvpn.detected == true
+
+- name: block-ipsec-l2tp-pptp
+  protocol: ipsec
+  action: block
+  log: true
+  expr: ipsec.detected == true
+
+# ---------------------------------------------------------------------------
+# 7. Plaintext Proxy / Tunneling Protocols (SOCKS4/5, HTTP CONNECT, SSH)
+# ---------------------------------------------------------------------------
+- name: block-socks-proxy
+  protocol: socks
+  action: block
+  log: true
+  expr: socks.detected == true
+
+- name: block-http-connect-proxy
+  protocol: http
+  action: block
+  log: true
+  expr: http.is_connect == true
+
+# Example: Divert outbound SSH sessions to secondary WAN instead of blocking
+- name: route-outbound-ssh-to-wan2
+  enabled: false
+  protocol: ssh
+  action: route
+  route_target: wan2
+  log: true
+  expr: ssh.detected == true
+
+# Example: DNS sinkhole rewrite for blocked domains
+- name: sinkhole-example-domain
+  enabled: false
+  protocol: dns
+  action: modify
+  log: true
+  modifier:
+    name: dns_rewrite
+    args:
+      a: "0.0.0.0"
+      aaaa: "::"
+      ttl: 60
+  expr: domain_match(dns.qname, "*.blocked.example")
+
+# Example: Zero-reconnect Pre-Route DNS-to-PBR using V2Ray geosite.dat / geoip.dat
+# When enabled, resolved IPs are pre-inserted into wan2's kernel set on DNS reply
+# before the client sends TCP SYN #1!
+- name: preroute-geosite-to-wan2
+  enabled: false
+  protocol: tls
+  action: route
+  route_target: wan2
+  log: true
+  expr: tls != nil && geosite(tls.req.sni, "google@!cn")
+
+# Example: Multi-port / port-range whitelist using port_in()
+- name: allow-voice-and-game-ports
+  enabled: false
+  protocol: system
+  action: allow
+  log: false
+  expr: proto == "udp" && port_in(port.dst, "3478-3497,5060,20000-30000")
+
+# Example: Scheduled overnight curfew / parental control using time_between() + weekday_in()
+- name: curfew-block-overnight
+  enabled: false
+  protocol: device
+  action: block
+  log: true
+  expr: ip.src == "192.168.1.88" && time_between("22:00", "07:00") && weekday_in("sun-thu")

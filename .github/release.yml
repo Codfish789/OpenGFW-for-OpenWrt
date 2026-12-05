@@ -1,0 +1,25 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: New Features & Protocols
+      labels:
+        - enhancement
+        - feat
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Security & Hardening
+      labels:
+        - security
+    - title: Documentation & Translations
+      labels:
+        - documentation
+        - i18n
+    - title: Other Changes
+      labels:
+        - "*"

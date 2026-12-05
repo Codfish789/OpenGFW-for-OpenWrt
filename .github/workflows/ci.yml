@@ -1,0 +1,237 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1" # Weekly supply-chain vulnerability scan
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Lint & Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "stable"
+          check-latest: true
+          cache: true
+
+      - name: Verify go.mod tidiness
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit and race tests
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Enforce Corpus Precision & FPR Gate (<0.1% FPR, >=95% TPR)
+        run: go test -v -count=1 -run=^TestCorpusPrecisionAndFPR$ ./internal/analyzers
+
+      - name: Run quick fuzz smoke checks
+        run: |
+          go test -run=^$ -fuzz=^FuzzTLSClientHello$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzQUICDecryptInitial$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzFETAnalyze$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzDNSAndVPNAnalyzers$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzGeoDatParsers$ -fuzztime=2s ./internal/intel
+
+      - name: Run analyzer benchmark sanity check
+        run: go test -run=^$ -bench=. -benchtime=50ms ./internal/analyzers
+
+      - name: Check shell script syntax and static lint
+        run: |
+          for s in \
+            openwrt/opengfw/files/opengfw.init \
+            openwrt/opengfw/files/opengfw.hotplug \
+            openwrt/opengfw/files/opengfw.fw-hotplug \
+            openwrt/opengfw/files/opengfw-fw.sh \
+            openwrt/opengfw-ml/files/opengfw-ml.init \
+            openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw \
+            openwrt/scripts/install.sh \
+            openwrt/scripts/build-ipk.sh \
+            openwrt/scripts/build-packages.sh; do
+            sh -n "$s"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error -s sh \
+              openwrt/opengfw/files/opengfw.hotplug \
+              openwrt/opengfw/files/opengfw.fw-hotplug \
+              openwrt/opengfw/files/opengfw-fw.sh \
+              openwrt/scripts/build-ipk.sh \
+              openwrt/scripts/build-packages.sh
+          fi
+
+      - name: Check LuCI JS syntax and XSS safety (no bare dynamic scalar E() children)
+        run: |
+          for f in openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/*.js; do
+            node --check "$f"
+          done
+          python3 - <<'PY'
+          import glob, re, sys
+          bad = []
+          # Flag E('tag', {...}, expr) where 3rd argument is a bare expression referencing dynamic data
+          # (e.g. ev., r., item., info., st., t.) instead of wrapped in [ ... ] or document.createTextNode().
+          pat = re.compile(r"E\(\s*'[^']+'\s*,\s*(?:\{[^}]*\}|null)\s*,(?!\s*(?:\[|'|\x22|_\(|E\(|document\.createTextNode|null|undefined|render))\s*([^)\n]+)\)")
+          for path in sorted(glob.glob("openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/*.js")):
+              text = open(path, encoding="utf-8").read()
+              for m in pat.finditer(text):
+                  expr = m.group(1).strip()
+                  if re.search(r"\b(ev|r|item|info|st|t|ent|row|res|d|c|rule)\.", expr) or "String(" in expr:
+                      line = text.count("\n", 0, m.start()) + 1
+                      bad.append(f"{path}:{line}: unsafe bare dynamic E() child: {expr}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("LuCI JS syntax & XSS static check passed.")
+          PY
+
+      - name: Compile C++20 opengfw-ml sidecar (-Werror) and run UDS smoke test
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I ml/sidecar/src ml/sidecar/src/main.cpp -o /tmp/opengfw-ml-ci
+          SOCK="/tmp/ogml_ci_$$.sock"
+          /tmp/opengfw-ml-ci --socket "$SOCK" --abstain-only >/tmp/ogml_ci.log 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; rm -f /tmp/opengfw-ml-ci "$SOCK" /tmp/ogml_ci.log' EXIT
+          for _ in $(seq 1 30); do [ -S "$SOCK" ] && break; sleep 0.1; done
+          test "$(stat -c '%a' "$SOCK")" = "600"
+          python3 - "$SOCK" <<'PY'
+          import socket, struct, sys
+          req = bytearray(4096)
+          struct.pack_into("<IHHQQQQBBBBHHIQ", req, 0, 0x4F474D32, 1, 4096, 7, 1, 2, 1000, 6, 1, 1, 0, 0, 0, 6, 512)
+          s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          s.settimeout(2.0)
+          s.connect(sys.argv[1])
+          s.sendall(req)
+          resp = s.recv(256)
+          s.close()
+          assert len(resp) == 256
+          magic, ver, sz, sid = struct.unpack_from("<IHHQ", resp, 0)
+          assert (magic, ver, sz, sid) == (0x4F474D32, 1, 256, 7)
+          PY
+          kill -TERM "$PID"
+          wait "$PID" || true
+
+      - name: Validate JSON descriptors, Python trainer syntax, and Markdown links
+        run: |
+          python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/luci/menu.d/luci-app-opengfw.json > /dev/null
+          python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/rpcd/acl.d/luci-app-opengfw.json > /dev/null
+          python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json > /dev/null
+          python3 -m py_compile ml/trainer/dataset.py ml/trainer/models.py ml/trainer/train_ablation.py ml/trainer/eval_cascade.py ml/trainer/export_ogml2.py ml/trainer/eval_fpr.py
+          python3 - <<'PY'
+          import os, re, sys
+          link_re = re.compile(r'\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)')
+          broken = []
+          for dp, dn, fn in os.walk("."):
+              dn[:] = [d for d in dn if d not in (".git", ".venv", "node_modules")]
+              for f in fn:
+                  if not f.endswith(".md"):
+                      continue
+                  p = os.path.join(dp, f)
+                  for m in link_re.finditer(open(p, encoding="utf-8").read()):
+                      tgt = m.group(1).strip()
+                      if tgt.startswith(("http://", "https://", "mailto:")):
+                          continue
+                      if not os.path.exists(os.path.normpath(os.path.join(dp, tgt))):
+                          broken.append(f"{p} -> {tgt}")
+          if broken:
+              print("Broken relative links:\n" + "\n".join(broken), file=sys.stderr)
+              sys.exit(1)
+          print("Markdown link check passed.")
+          PY
+
+      - name: Smoke-test build-ipk.sh (opengfw + luci)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/opengfwd-smoke ./cmd/opengfwd
+          sh openwrt/scripts/build-ipk.sh opengfw /tmp/opengfwd-smoke aarch64_generic /tmp/ipk-smoke v0.8.0
+          sh openwrt/scripts/build-ipk.sh luci /tmp/ipk-smoke v0.8.0
+          ls -lh /tmp/ipk-smoke/opengfw_0.8.0-1_aarch64_generic.ipk /tmp/ipk-smoke/luci-app-opengfw_0.8.0-1_all.ipk
+          rm -rf /tmp/opengfwd-smoke /tmp/ipk-smoke
+
+  vulncheck:
+    name: Vulnerability Scan (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "stable"
+          check-latest: true
+          cache: true
+
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...
+
+  cross-compile:
+    name: Cross-Compile Router Targets
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            goarm: ""
+            gomips: ""
+          - goos: linux
+            goarch: arm64
+            goarm: ""
+            gomips: ""
+          - goos: linux
+            goarch: arm
+            goarm: "7"
+            gomips: ""
+          - goos: linux
+            goarch: mipsle
+            goarm: ""
+            gomips: softfloat
+          - goos: linux
+            goarch: mips
+            goarm: ""
+            gomips: softfloat
+          - goos: linux
+            goarch: riscv64
+            goarm: ""
+            gomips: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "stable"
+          check-latest: true
+          cache: true
+
+      - name: Build static binary & scan release artifact (govulncheck -mode=binary)
+        run: |
+          CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" GOARM="${{ matrix.goarm }}" GOMIPS="${{ matrix.gomips }}" \
+            go build -trimpath -ldflags="-s -w" -o "dist/opengfwd-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/opengfwd
+          ls -lh "dist/opengfwd-${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "arm64" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+            govulncheck -mode=binary "dist/opengfwd-${{ matrix.goos }}-${{ matrix.goarch }}"
+          fi

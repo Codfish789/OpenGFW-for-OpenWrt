@@ -1,0 +1,8 @@
+# OpenGFW-for-OpenWrt Global Whitelist (highest priority: always allow)
+# One entry per line. Lines starting with '#' are comments.
+# Supported formats:
+#   192.168.1.50           (IPv4/IPv6 or CIDR matching source or destination)
+#   src:192.168.1.20       (match source LAN client IP/CIDR only)
+#   dst:1.1.1.1            (match destination IP/CIDR only)
+#   *.trusted.example.com  (domain suffix / wildcard)
+#   full:api.example.com   (exact domain match only)
