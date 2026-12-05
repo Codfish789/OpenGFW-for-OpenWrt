@@ -362,7 +362,13 @@ func (b *Bridge) AddLocalBenignPrototype(endpointHash uint64, note string) {
 		cleanNote := strings.ReplaceAll(strings.ReplaceAll(snapshot[k], "\n", " "), "\r", " ")
 		fmt.Fprintf(&sb, "0x%x # %s\n", k, cleanNote)
 	}
-	_ = os.WriteFile(path, []byte(sb.String()), 0o600)
+	tmpPath := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
+	if err := os.WriteFile(tmpPath, []byte(sb.String()), 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+	}
 }
 
 // IsLocalBenignPrototype reports whether endpointHash was marked benign locally by the admin.
@@ -509,8 +515,8 @@ func (b *Bridge) executeRequest(req pkgml.FlowRequest, timeout time.Duration) pk
 					b.sidecarCoolNS.Store(time.Now().Add(2 * time.Second).UnixNano())
 				}
 				if errors.Is(err, context.DeadlineExceeded) || isNetTimeout(err) {
-					b.realtimeTimeouts.Add(1)
 					if req.Priority == 1 {
+						b.realtimeTimeouts.Add(1)
 						return pkgml.Prediction{
 							StreamID:           req.StreamID,
 							Status:             pkgml.StatusAbstain,
@@ -567,7 +573,14 @@ func (b *Bridge) callSidecar(sockPath string, req pkgml.FlowRequest, timeout tim
 	if _, err := io.ReadFull(conn, wireResp[:]); err != nil {
 		return pkgml.Prediction{}, err
 	}
-	return pkgml.DecodeResponse(wireResp[:], req.Proto)
+	pred, err := pkgml.DecodeResponse(wireResp[:], req.Proto)
+	if err != nil {
+		return pkgml.Prediction{}, err
+	}
+	if pred.StreamID != req.StreamID {
+		return pkgml.Prediction{}, fmt.Errorf("ml sidecar stream_id mismatch: got %d want %d", pred.StreamID, req.StreamID)
+	}
+	return pred, nil
 }
 
 // applyAbstainAndOSRGuards enforces the architectural contract:

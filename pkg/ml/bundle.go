@@ -249,7 +249,10 @@ func VerifyAndActivateBundle(bundlePath, pubKeyPEMPath, activeDir string, requir
 		escPol = "gray_only"
 	}
 	switch escPol {
-	case "gray_only", "mid_plus_gray":
+	case "gray_only", "mid_plus_gray", "mid_and_gray":
+		if escPol == "mid_and_gray" {
+			escPol = "mid_plus_gray"
+		}
 	default:
 		return nil, fmt.Errorf("unsupported manifest escalate_policy %q", manifest.EscalatePolicy)
 	}
@@ -409,6 +412,13 @@ func VerifyAndActivateBundle(bundlePath, pubKeyPEMPath, activeDir string, requir
 			act.TCPLGBPath = dst
 		case "m1_udp.lgb":
 			act.UDPLGBPath = dst
+		case "m1_gbdt.lgb":
+			if act.TCPLGBPath == "" {
+				act.TCPLGBPath = dst
+			}
+			if act.UDPLGBPath == "" {
+				act.UDPLGBPath = dst
+			}
 		case "multimodal_int8.onnx", "multimodal.onnx":
 			if act.ONNXPath == "" || name == "multimodal_int8.onnx" {
 				act.ONNXPath = dst

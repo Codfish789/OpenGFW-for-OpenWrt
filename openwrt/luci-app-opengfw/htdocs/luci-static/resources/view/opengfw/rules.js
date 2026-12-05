@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 'use strict';
 'require view';
 'require form';
@@ -415,8 +416,14 @@ return view.extend({
 					E('button', {
 						'class': 'cbi-button cbi-button-apply',
 						'click': function() {
-							return callServiceAction('reload').then(function() {
+							return callServiceAction('reload').then(function(res) {
+								if (res && res.error) {
+									ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+									return;
+								}
 								ui.addNotification(null, E('p', _('Databases and rules hot-reloaded.')));
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 							});
 						}
 					}, _('Hot Reload Databases')),
@@ -425,10 +432,14 @@ return view.extend({
 						'click': function() {
 							return callExportBundle().then(function(bundle) {
 								var blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+								var url = URL.createObjectURL(blob);
 								var a = document.createElement('a');
-								a.href = URL.createObjectURL(blob);
+								a.href = url;
 								a.download = 'opengfw-backup-' + new Date().toISOString().slice(0, 10) + '.json';
 								a.click();
+								setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 							});
 						}
 					}, _('Export Config Backup'))
@@ -475,7 +486,13 @@ return view.extend({
 								ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'warning');
 							} else {
 								ui.addNotification(null, E('p', {}, [ _('Rolled back to last known-good custom rules and reloaded.') ]));
+								return fs.read_direct(CUSTOM_RULES_PATH).then(function(freshYaml) {
+									var ta = document.getElementById('opengfw-custom-yaml');
+									if (ta) ta.value = freshYaml || '';
+								}).catch(function() {});
 							}
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 						});
 					}
 				}, [ _('Rollback Last Good Rules') ])

@@ -576,7 +576,6 @@ def run_neural_tier(
             "udp_std": udp_std.tolist(),
             "osr_threshold": round(float(osr_thr), 4),
             "temperature": fitted_t,
-            "osr_threshold": osr_thr,
             "osr_centroids": {int(k): {"sigma": float(v[0]), "mu": v[1].tolist()} for k, v in centroids.items()},
         }, save_ckpt)
 

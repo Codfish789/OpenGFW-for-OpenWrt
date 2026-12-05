@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 'use strict';
 'require view';
 'require form';
@@ -67,10 +68,11 @@ function formatBytesMB(b) {
 }
 
 function renderMLPanel(st, actions) {
-	var ml = (st && st.ml) || { mode: 'off', shadow: true, requested_tier: 'M2', active_tier: 'M1', sidecar_connected: false, backend: 'disabled', degraded: true };
+	var uciTier = uci.get('opengfw', 'ml', 'active_tier') || 'auto';
+	var ml = (st && st.ml) || { mode: 'off', shadow: true, requested_tier: uciTier, active_tier: 'M1', sidecar_connected: false, backend: 'disabled', degraded: true };
 	var mode = ml.mode || 'off';
 	var shadow = ml.shadow !== false;
-	var reqTier = String(ml.requested_tier || ml.active_tier || 'm2').toLowerCase();
+	var reqTier = String(ml.requested_tier || uciTier || 'auto').toLowerCase();
 	var actTier = String(ml.active_tier || 'm1').toLowerCase();
 	var dropPct = ((ml.window_drop_rate || 0) * 100).toFixed(2) + '%';
 	var backendLabel = ml.backend || (ml.sidecar_connected ? 'sidecar' : 'builtin-fallback');
@@ -519,6 +521,8 @@ return view.extend({
 					ui.addNotification(null, E('p', {}, [ _('Enforcement mode switched to %s and saved.').format(modeLabel(nextMode)) ]));
 					return refreshOverview();
 				});
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 			});
 		};
 
@@ -534,6 +538,8 @@ return view.extend({
 					ui.addNotification(null, E('p', {}, [ _('ML detection mode updated.') ]));
 					return refreshOverview();
 				});
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 			});
 		};
 
@@ -545,6 +551,8 @@ return view.extend({
 					ui.addNotification(null, E('p', _('Configuration reloaded without interrupting LAN.')));
 				}
 				return refreshOverview();
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 			});
 		};
 
@@ -604,11 +612,12 @@ return view.extend({
 		mo.default = '1';
 
 		mo = ms.option(form.ListValue, 'active_tier', _('Model Ablation Tier'));
+		mo.value('auto', _('Auto Detect'));
 		mo.value('m1', _('M1: LightGBM + 5-min Endpoint Stats'));
 		mo.value('m2', _('M2: + Length / IAT / RTT Sequence Model (Recommended)'));
 		mo.value('m3', _('M3: + 6x256B Raw-Byte NetMamba'));
 		mo.value('m4', _('M4: + Endpoint Flow-GAT Graph'));
-		mo.default = 'm2';
+		mo.default = 'auto';
 
 		mo = ms.option(form.ListValue, 'escalate_policy', _('M2 Escalation Policy'));
 		mo.value('gray_only', _('Gray-Zone Only (Recommended: lowest CPU, <0.1% M2 calls)'));

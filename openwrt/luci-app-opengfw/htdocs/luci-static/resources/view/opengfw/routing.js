@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 'use strict';
 'require view';
 'require form';
@@ -53,8 +54,21 @@ function buildRoutesTable(routes) {
 					E('button', {
 						'class': 'cbi-button cbi-button-remove',
 						'click': function() {
-							return callRouteDel(r.target, r.key).then(function() {
+							return callRouteDel(r.target, r.key).then(function(res) {
+								if (res && res.error) {
+									ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+									return;
+								}
 								ui.addNotification(null, E('p', {}, [ _('Removed dynamic route %s').format(String(r.key || '')) ]));
+								return callRoutes().then(function(fresh) {
+									var el = document.getElementById('opengfw-active-routes');
+									if (el) {
+										el.innerHTML = '';
+										el.appendChild(buildRoutesTable(fresh));
+									}
+								}).catch(function() {});
+							}).catch(function(err) {
+								ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 							});
 						}
 					}, [ _('Remove') ])
@@ -235,8 +249,14 @@ return view.extend({
 				E('button', {
 					'class': 'cbi-button cbi-button-action',
 					'click': function() {
-						return callSyncWAN().then(function() {
+						return callSyncWAN().then(function(res) {
+							if (res && res.error) {
+								ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+								return;
+							}
 							ui.addNotification(null, E('p', _('Synchronized WAN gateways and routing tables.')));
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 						});
 					}
 				}, _('Sync WAN Gateways'))

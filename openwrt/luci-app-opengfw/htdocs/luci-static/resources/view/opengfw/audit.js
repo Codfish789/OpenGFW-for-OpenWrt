@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 'use strict';
 'require view';
 'require rpc';
@@ -281,11 +282,14 @@ return view.extend({
 			return E('table', { 'class': 'table' }, rows);
 		}
 
+		var refreshSeq = 0;
 		function refresh() {
+			var seq = ++refreshSeq;
 			return Promise.all([
 				callAudit(100, state.protocol, state.category, state.action, state.query),
 				callBlocklist()
 			]).then(function(res) {
+				if (seq !== refreshSeq) return;
 				var el = document.getElementById('opengfw-audit-table');
 				if (el) {
 					el.innerHTML = '';
@@ -296,7 +300,7 @@ return view.extend({
 					bl.innerHTML = '';
 					bl.appendChild(renderBlocklist(res[1]));
 				}
-			});
+			}).catch(function() {});
 		}
 
 		var searchTimer = null;
@@ -352,9 +356,10 @@ return view.extend({
 						E('option', { 'value': '' }, _('All Categories')),
 						E('option', { 'value': 'circumvention' }, _('Circumvention')),
 						E('option', { 'value': 'accelerator' }, _('Accelerator')),
+						E('option', { 'value': 'vpn' }, _('VPN')),
 						E('option', { 'value': 'other' }, _('Other'))
 					];
-					var seen = { circumvention: true, accelerator: true, other: true };
+					var seen = { circumvention: true, accelerator: true, vpn: true, other: true };
 					uci.sections('opengfw', 'classifier_rule', function(s) {
 						var c = (s.category || '').trim();
 						if (c && !seen[c]) {

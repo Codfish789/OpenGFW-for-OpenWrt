@@ -96,13 +96,11 @@ def export_onnx_and_quantize(
     dummy_grp = torch.zeros(1, 16, dtype=torch.float32)
 
     onnx_out.parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(
-        wrapper,
-        (dummy_tab, dummy_seq, dummy_raw, dummy_grp),
-        str(onnx_out),
-        input_names=["tab_feats", "seq_feats", "raw_bytes", "graph_feats"],
-        output_names=["probs", "embedding"],
-        dynamic_axes={
+    import inspect
+    export_kwargs: Dict[str, object] = {
+        "input_names": ["tab_feats", "seq_feats", "raw_bytes", "graph_feats"],
+        "output_names": ["probs", "embedding"],
+        "dynamic_axes": {
             "tab_feats": {0: "batch"},
             "seq_feats": {0: "batch"},
             "raw_bytes": {0: "batch"},
@@ -110,8 +108,15 @@ def export_onnx_and_quantize(
             "probs": {0: "batch"},
             "embedding": {0: "batch"},
         },
-        opset_version=17,
-        dynamo=False,
+        "opset_version": 17,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+    torch.onnx.export(
+        wrapper,
+        (dummy_tab, dummy_seq, dummy_raw, dummy_grp),
+        str(onnx_out),
+        **export_kwargs,
     )
 
     final_onnx = onnx_out

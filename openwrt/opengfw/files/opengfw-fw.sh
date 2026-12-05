@@ -20,10 +20,10 @@ clear_nft() {
 clear_ipt() {
 	for bin in iptables ip6tables; do
 		command -v "$bin" >/dev/null 2>&1 || continue
-		"$bin" -t nat -D PREROUTING -j "$IPT_NAT_CHAIN" 2>/dev/null || true
+		while "$bin" -t nat -D PREROUTING -j "$IPT_NAT_CHAIN" 2>/dev/null; do :; done
 		"$bin" -t nat -F "$IPT_NAT_CHAIN" 2>/dev/null || true
 		"$bin" -t nat -X "$IPT_NAT_CHAIN" 2>/dev/null || true
-		"$bin" -t filter -D FORWARD -j "$IPT_FWD_CHAIN" 2>/dev/null || true
+		while "$bin" -t filter -D FORWARD -j "$IPT_FWD_CHAIN" 2>/dev/null; do :; done
 		"$bin" -t filter -F "$IPT_FWD_CHAIN" 2>/dev/null || true
 		"$bin" -t filter -X "$IPT_FWD_CHAIN" 2>/dev/null || true
 	done
@@ -49,8 +49,22 @@ is_valid_ipv6_cidr() {
 	BEGIN { ok = 1 }
 	{
 		if (NF > 2) { ok = 0; exit }
-		if ($1 !~ /^[0-9a-fA-F:]+$/ || index($1, ":") == 0) { ok = 0; exit }
+		addr = $1
+		if (addr !~ /^[0-9a-fA-F:]+$/ || index(addr, ":") == 0 || index(addr, ":::") > 0) { ok = 0; exit }
 		if (NF == 2 && ($2 !~ /^[0-9]{1,3}$/ || $2 + 0 > 128)) { ok = 0; exit }
+		# Allow at most one "::" compression and validate 1..4 hex digits per group.
+		tmp = addr
+		cc = gsub(/::/, "::", tmp)
+		if (cc > 1) { ok = 0; exit }
+		n = split(addr, g, ":")
+		nonempty = 0
+		for (i = 1; i <= n; i++) {
+			if (g[i] == "") continue
+			if (g[i] !~ /^[0-9a-fA-F]{1,4}$/) { ok = 0; exit }
+			nonempty++
+		}
+		if (cc == 0 && nonempty != 8) { ok = 0; exit }
+		if (cc == 1 && nonempty > 7) { ok = 0; exit }
 	}
 	END { exit (ok ? 0 : 1) }'
 }
@@ -93,6 +107,13 @@ collect_whitelist_src() {
 
 collect_whitelist_file() {
 	local wf="$1"
+	case "$wf" in
+		/etc/opengfw/*) ;;
+		*) return 0 ;;
+	esac
+	case "$wf" in
+		*..*) return 0 ;;
+	esac
 	[ -f "$wf" ] || return 0
 	local line tok
 	while IFS= read -r line || [ -n "$line" ]; do
@@ -104,6 +125,7 @@ collect_whitelist_file() {
 }
 
 flush_audit_kernel_sets() {
+	local pbr_sets s
 	if has_nft; then
 		if nft list table inet opengfw_block >/dev/null 2>&1; then
 			for s in blocked_v4 blocked_v6 blocked_flow_v4 blocked_flow_v6 reroute_rst_v4 reroute_rst_v6; do
@@ -111,12 +133,17 @@ flush_audit_kernel_sets() {
 			done
 		fi
 		if nft list table inet opengfw_pbr >/dev/null 2>&1; then
-			local pbr_sets s
 			pbr_sets="$(nft list table inet opengfw_pbr 2>/dev/null | awk '/^[[:space:]]*set[[:space:]]+[a-zA-Z0-9_]+/{print $2}')"
 			for s in $pbr_sets; do
 				nft flush set inet opengfw_pbr "$s" 2>/dev/null || true
 			done
 		fi
+	fi
+	if command -v ipset >/dev/null 2>&1; then
+		pbr_sets="$(ipset list -n 2>/dev/null | awk '/^ogfw_pbr/{print $1}')"
+		for s in $pbr_sets; do
+			ipset flush "$s" 2>/dev/null || true
+		done
 	fi
 }
 

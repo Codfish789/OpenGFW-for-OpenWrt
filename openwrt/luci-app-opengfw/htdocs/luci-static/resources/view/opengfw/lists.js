@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 'use strict';
 'require view';
 'require form';
@@ -178,9 +179,15 @@ return view.extend({
 							E('button', {
 								'class': 'cbi-button cbi-button-reset',
 								'click': function() {
-									return callAutoListDel(item.kind, item.scope || 'dst', item.ip).then(function() {
+									return callAutoListDel(item.kind, item.scope || 'dst', item.ip).then(function(res) {
+										if (res && res.error) {
+											ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+											return;
+										}
 										ui.addNotification(null, E('p', {}, [ _('Removed %s from runtime auto-list.').format(String(item.ip || '')) ]));
 										refreshLive();
+									}).catch(function(err) {
+										ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 									});
 								}
 							}, [ _('Remove') ])

@@ -37,6 +37,13 @@ start_service() {
 
 	config_get ml_tier ml active_tier "auto"
 	config_get sock ml sidecar_socket "/var/run/opengfw-ml.sock"
+	case "$sock" in
+		/var/run/opengfw-ml*) ;;
+		*) sock="/var/run/opengfw-ml.sock" ;;
+	esac
+	case "$sock" in
+		*..*) sock="/var/run/opengfw-ml.sock" ;;
+	esac
 	config_get model_bundle ml model_file "/etc/opengfw/models/opengfw_model.ogml2"
 	config_get pub_key ml public_key_file "/etc/opengfw/models/opengfw_ml_pub.pem"
 	config_get_bool verify_sig ml verify_signature 1
@@ -47,7 +54,7 @@ start_service() {
 
 	mkdir -p /var/run /var/run/opengfw-ml /etc/opengfw/models
 	chmod 0700 /var/run/opengfw-ml
-	[ -f "$BENIGN_LIST" ] || { umask 077 && touch "$BENIGN_LIST"; }
+	[ -f "$BENIGN_LIST" ] || ( umask 077 && touch "$BENIGN_LIST" )
 
 	# Strict signature enforcement:
 	# - When verify_signature=1, ONLY accept Ed25519-verified .ogml2 releases bound to the

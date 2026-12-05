@@ -31,60 +31,8 @@ struct NeuralOutput {
     float              modality_weights[4]{0.0f, 0.5f, 0.5f, 0.0f};
 };
 
-// Bounded LRU streaming hidden-state pool (max 4,096 concurrent flows * ~2KB = ~8MB RAM,
-// strictly bounded well inside IPQ9570's 2GB RAM budget).
-class HiddenStatePool {
-public:
-    static constexpr size_t kMaxFlows   = 4096;
-    static constexpr size_t kStateFloats = 128;
-
-    using StateVec = std::array<float, kStateFloats>;
-
-    StateVec get_or_init(uint64_t stream_id) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = map_.find(stream_id);
-        if (it != map_.end()) {
-            lru_.splice(lru_.begin(), lru_, it->second);
-            return it->second->second;
-        }
-        StateVec z{};
-        return z;
-    }
-
-    void put(uint64_t stream_id, const StateVec& st) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = map_.find(stream_id);
-        if (it != map_.end()) {
-            it->second->second = st;
-            lru_.splice(lru_.begin(), lru_, it->second);
-            return;
-        }
-        if (lru_.size() >= kMaxFlows) {
-            auto last = lru_.back().first;
-            map_.erase(last);
-            lru_.pop_back();
-        }
-        lru_.emplace_front(stream_id, st);
-        map_[stream_id] = lru_.begin();
-    }
-
-    void evict(uint64_t stream_id) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = map_.find(stream_id);
-        if (it != map_.end()) {
-            lru_.erase(it->second);
-            map_.erase(it);
-        }
-    }
-
-private:
-    std::mutex mu_;
-    std::list<std::pair<uint64_t, StateVec>> lru_;
-    std::unordered_map<uint64_t, decltype(lru_)::iterator> map_;
-};
-
 // Tier-2b ONNX Runtime engine for M2 (Seq-Mamba/1D-ResNet), M3 (6x256B NetMamba-S),
-// and M4 (Endpoint Flow-GAT). Uses 2 threads pinned to Cortex-A73 cores 2-3.
+// and M4 (Endpoint Tabular MLP fusion). Uses 2 threads pinned to Cortex-A73 cores 2-3.
 class ONNXEngine {
 public:
     ONNXEngine() = default;

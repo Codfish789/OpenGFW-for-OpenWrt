@@ -338,8 +338,20 @@ EOF
 				fi
 				;;
 			save_access_list)
-				read -r input
-				json_load "$input"
+				in_tmp="$(mktemp /tmp/opengfw-rpc-in.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
+				cat > "$in_tmp"
+				in_len="$(wc -c < "$in_tmp" 2>/dev/null || echo 0)"
+				if [ "${in_len:-0}" -gt 700000 ]; then
+					rm -f "$in_tmp"
+					echo '{"error":"request exceeds 512 KB flash safety cap"}'
+					exit 0
+				fi
+				if ! json_load_file "$in_tmp" 2>/dev/null; then
+					rm -f "$in_tmp"
+					echo '{"error":"invalid JSON payload"}'
+					exit 0
+				fi
+				rm -f "$in_tmp"
 				json_get_var kind kind "whitelist"
 				json_get_var content content ""
 				content_len="$(printf '%s' "$content" | wc -c)"
@@ -353,13 +365,27 @@ EOF
 						bak="/var/etc/opengfw/${kind}.txt.bak"
 						mkdir -p /var/etc/opengfw /etc/opengfw
 						chmod 0700 /var/etc/opengfw
-						[ -f "$target" ] && cp -f "$target" "$bak" 2>/dev/null || true
+						had_orig=0
+						if [ -f "$target" ]; then
+							had_orig=1
+							cp -f "$target" "$bak" 2>/dev/null || true
+						else
+							rm -f "$bak" 2>/dev/null || true
+						fi
 						tmp_f="$(mktemp "${target}.XXXXXX")" || { echo '{"error":"mktemp failed"}'; exit 0; }
-						printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" "$target"
+						if ! { printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" "$target"; }; then
+							rm -f "$tmp_f"
+							echo '{"error":"failed to write access list to flash"}'
+							exit 0
+						fi
 						if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
 							echo "{\"status\":\"saved\",\"kind\":\"${kind}\"}"
 						else
-							[ -f "$bak" ] && cp -f "$bak" "$target" 2>/dev/null || true
+							if [ "$had_orig" -eq 1 ] && [ -f "$bak" ]; then
+								cp -f "$bak" "$target" 2>/dev/null || true
+							elif [ "$had_orig" -eq 0 ]; then
+								rm -f "$target" 2>/dev/null || true
+							fi
 							echo '{"error":"validation failed; automatically rolled back access list"}'
 						fi
 						;;
@@ -384,7 +410,7 @@ EOF
 						bare_entry="${bare_entry#src:}"
 						if [ -z "$entry" ]; then
 							echo '{"error":"empty entry"}'
-						elif [ "$kind" = "blacklist" ] && { [ "$bare_entry" = "127.0.0.1" ] || [ "$bare_entry" = "::1" ] || ip addr show 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { split($2, a, "/"); print a[1] }' | grep -Fxq "$bare_entry"; }; then
+						elif [ "$kind" = "blacklist" ] && { [ "$bare_entry" = "127.0.0.1" ] || [ "$bare_entry" = "::1" ] || ip addr show 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { split($2, a, "/"); print a[1] }' | grep -Fxq -- "$bare_entry"; }; then
 							echo '{"error":"refusing to blacklist router or loopback IP"}'
 						else
 							sid="$(uci add opengfw "$kind")"
@@ -408,8 +434,20 @@ EOF
 				esac
 				;;
 			import_custom_rules)
-				read -r input
-				json_load "$input"
+				in_tmp="$(mktemp /tmp/opengfw-rpc-in.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
+				cat > "$in_tmp"
+				in_len="$(wc -c < "$in_tmp" 2>/dev/null || echo 0)"
+				if [ "${in_len:-0}" -gt 700000 ]; then
+					rm -f "$in_tmp"
+					echo '{"error":"custom rules exceed 512 KB flash safety cap"}'
+					exit 0
+				fi
+				if ! json_load_file "$in_tmp" 2>/dev/null; then
+					rm -f "$in_tmp"
+					echo '{"error":"invalid JSON payload"}'
+					exit 0
+				fi
+				rm -f "$in_tmp"
 				json_get_var content content ""
 				content_len="$(printf '%s' "$content" | wc -c)"
 				if [ "${content_len:-0}" -gt 524288 ]; then
@@ -418,13 +456,27 @@ EOF
 				fi
 				mkdir -p /var/etc/opengfw /etc/opengfw
 				chmod 0700 /var/etc/opengfw
-				[ -f /etc/opengfw/custom-rules.yaml ] && cp -f /etc/opengfw/custom-rules.yaml /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
+				had_orig=0
+				if [ -f /etc/opengfw/custom-rules.yaml ]; then
+					had_orig=1
+					cp -f /etc/opengfw/custom-rules.yaml /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
+				else
+					rm -f /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
+				fi
 				tmp_f="$(mktemp /etc/opengfw/custom-rules.yaml.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
-				printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/custom-rules.yaml
+				if ! { printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/custom-rules.yaml; }; then
+					rm -f "$tmp_f"
+					echo '{"error":"failed to write custom rules to flash"}'
+					exit 0
+				fi
 				if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
 					echo '{"status":"imported_and_reloaded"}'
 				else
-					[ -f /var/etc/opengfw/custom-rules.yaml.bak ] && cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+					if [ "$had_orig" -eq 1 ] && [ -f /var/etc/opengfw/custom-rules.yaml.bak ]; then
+						cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+					elif [ "$had_orig" -eq 0 ]; then
+						rm -f /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+					fi
 					echo '{"error":"validation failed; automatically rolled back to previous rules"}'
 				fi
 				;;

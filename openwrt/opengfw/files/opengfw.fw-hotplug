@@ -16,7 +16,13 @@ config_get_bool enabled main enabled 0
 if [ -S "/var/run/opengfw.sock" ] && [ -x "/usr/bin/opengfwd" ]; then
 	if command -v nft >/dev/null 2>&1; then
 		if ! nft list table inet opengfw_dpi >/dev/null 2>&1 && ! nft list table inet opengfw_block >/dev/null 2>&1; then
-			logger -t opengfw "firewall ${ACTION}: OpenGFW dataplane tables cleared by firewall reload; restarting opengfw"
+			logger -t opengfw "firewall ${ACTION}: OpenGFW nftables dataplane tables cleared by firewall reload; restarting opengfw"
+			/etc/init.d/opengfw restart >/dev/null 2>&1 || true
+			exit 0
+		fi
+	elif command -v iptables >/dev/null 2>&1; then
+		if ! iptables -t mangle -L OGFW_DPI >/dev/null 2>&1; then
+			logger -t opengfw "firewall ${ACTION}: OpenGFW iptables DPI chain cleared by firewall reload; restarting opengfw"
 			/etc/init.d/opengfw restart >/dev/null 2>&1 || true
 			exit 0
 		fi

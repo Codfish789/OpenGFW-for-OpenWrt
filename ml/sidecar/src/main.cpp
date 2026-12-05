@@ -694,6 +694,13 @@ int main(int argc, char** argv) {
                   << cfg.socket_path.size() << " >= " << sizeof(addr.sun_path) << ")\n";
         return 1;
     }
+    const bool allowed_sock_prefix =
+        (cfg.socket_path.rfind("/var/run/opengfw-ml", 0) == 0 ||
+         cfg.socket_path.rfind("/tmp/", 0) == 0);
+    if (!allowed_sock_prefix || cfg.socket_path.find("..") != std::string::npos) {
+        std::cerr << "[opengfw-ml] fatal: refusing unsafe unix socket path: " << cfg.socket_path << "\n";
+        return 1;
+    }
 
     ::unlink(cfg.socket_path.c_str());
     int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -780,6 +787,7 @@ int main(int argc, char** argv) {
                     std::cerr << "[opengfw-ml] warn: reload rejected (invalid activated.json); preserving previous models\n";
                     continue;
                 }
+                next_cfg.abstain_only = false;
             }
             if (!next_cfg.abstain_only) {
                 auto next_gbdt = std::make_unique<ogml::GBDTEngine>();
@@ -787,7 +795,9 @@ int main(int argc, char** argv) {
                 auto next_osr  = std::make_unique<ogml::OSRPrototypeRegistry>();
                 bool next_lgb_ok = next_gbdt->load_models(next_cfg.tcp_lgb_path, next_cfg.udp_lgb_path);
                 bool next_onnx_ok = next_onnx->load(next_cfg.onnx_model_path, next_cfg.active_tier);
-                next_osr->load_centroids(next_cfg.osr_centroids);
+                if (!next_cfg.osr_centroids.empty() && !next_osr->load_centroids(next_cfg.osr_centroids)) {
+                    std::cerr << "[opengfw-ml] warn: failed to load OSR centroids on reload: " << next_cfg.osr_centroids << "\n";
+                }
                 next_osr->load_local_benign(next_cfg.local_benign_txt);
 
                 bool prev_had_lgb = false;

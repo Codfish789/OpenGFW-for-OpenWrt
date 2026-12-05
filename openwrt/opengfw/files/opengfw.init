@@ -323,8 +323,8 @@ append_domain_rule() {
 	esac
 
 	if [ "$action" = "dns_sinkhole" ]; then
-		local dns_expr="domain_match(dns.qname, \"${pattern}\")"
-		[ "$is_geosite" -eq 1 ] && dns_expr="geosite(dns.qname, \"${geosite_tag}\")"
+		local dns_expr="dns != nil && dns.qr == true && domain_match(dns.qname, \"${pattern}\")"
+		[ "$is_geosite" -eq 1 ] && dns_expr="dns != nil && dns.qr == true && geosite(dns.qname, \"${geosite_tag}\")"
 		cat >> "$RULES_FILE" <<EOF
 - name: "domain-sinkhole-${cfg}"
   protocol: dns
@@ -374,21 +374,11 @@ emit_category_rule() {
 	auto_list="$(sanitize_val "$auto_list")"
 	auto_list_ttl="$(sanitize_val "$auto_list_ttl")"
 	[ -n "$cat" ] || return 0
-	if [ "$action" = "off" ]; then
-		# Even when Layer-1 shield overrides are 'off' (default delegating to Layer-2/3),
-		# emit strict_only suspect rules when strict_suspect=1 so global ModeStrict is effective!
-		if [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
-			cat >> "$RULES_FILE" <<EOF
-- name: "shield-${id}-strict"
-  protocol: "${id}"
-  strict_only: true
-  action: "block"
-  log: true
-  expr: '${expr_strict}'
-EOF
-		fi
-		return 0
-	fi
+	case "$action" in
+		off|"") return 0 ;;
+		allow|audit|block|drop|route) ;;
+		*) return 0 ;;
+	esac
 
 	local yaml_action="$action"
 	local cat_log="true"

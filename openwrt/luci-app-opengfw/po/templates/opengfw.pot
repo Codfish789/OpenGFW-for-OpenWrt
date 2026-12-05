@@ -1143,9 +1143,6 @@ msgstr ""
 msgid "Source IP"
 msgstr ""
 
-msgid "Destination IP"
-msgstr ""
-
 
 msgid "Layer 0 Access Lists"
 msgstr ""
