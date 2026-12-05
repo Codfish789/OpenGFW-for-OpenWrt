@@ -60,18 +60,39 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 在路由器上安装
+> 本项目不提供预编译 GitHub Release，请根据路由器 CPU 架构（`uname -m`：`aarch64` → `arm64`，`x86_64` → `amd64`，`armv7l` → `armv7`，`mipsel` → `mipsle`，`mips` → `mips`，`riscv64` → `riscv64`）从源码自行编译。
 
-按路由器 CPU 架构（`uname -m`：`aarch64` → `arm64`，`x86_64` → `amd64`，`armv7l` → `armv7`，`mipsel` → `mipsle`，`mips` → `mips`，`riscv64` → `riscv64`）下载对应发布包：
+### 1. 从源码编译
+
+需要 Go 1.25+（纯静态 `CGO_ENABLED=0`，无需 C 交叉编译工具链）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+git clone https://github.com/Codfish789/OpenGFW-for-OpenWrt.git
+cd OpenGFW-for-OpenWrt
+
+# 一键交叉编译全部 6 种架构的压缩包（.tar.gz）与 .ipk 软件包到 dist/release/
+sh openwrt/scripts/build-packages.sh
+
+# 或仅编译单一目标架构二进制（以 ARM64 为例）
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/opengfwd ./cmd/opengfwd
+
+# 离线校验配置与规则语法
+make build
+./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
+```
+
+### 2. 在路由器上安装
+
+将本地编译生成的 `dist/release/` 对应架构压缩包上传至路由器（同时兼容 `apk` / `opkg` 与 `fw4` / `fw3`）：
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
-或在 `opkg` 环境中直接安装 `.ipk` 软件包：
+或在 `opkg` 环境中直接安装本地构建的 `.ipk` 软件包：
 
 ```sh
 opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
@@ -79,19 +100,6 @@ opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
 ```
 
 安装完成后打开 LuCI **服务 → OpenGFW**。建议先在 **`Audit Only`（仅审计）** 模式下观察流量分类结果，确认符合预期后再切换为 **`Smart`** 模式。
-
-### 2. 从源码构建
-
-```sh
-# 构建本机静态二进制到 dist/opengfwd
-make build
-
-# 交叉编译全部 6 种架构的发布压缩包与 .ipk 软件包
-sh openwrt/scripts/build-packages.sh
-
-# 离线校验配置与规则语法
-./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
-```
 
 ### 3. 常用 CLI 命令
 

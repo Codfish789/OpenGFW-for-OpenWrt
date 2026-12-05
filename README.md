@@ -60,18 +60,39 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Install on Router
+> Pre-built binaries are not published on GitHub Releases — build locally from source for your router architecture (`uname -m`: `aarch64` → `arm64`, `x86_64` → `amd64`, `armv7l` → `armv7`, `mipsel` → `mipsle`, `mips` → `mips`, `riscv64` → `riscv64`).
 
-Download the release archive for your architecture (`uname -m`: `aarch64` → `arm64`, `x86_64` → `amd64`, `armv7l` → `armv7`, `mipsel` → `mipsle`, `mips` → `mips`, `riscv64` → `riscv64`):
+### 1. Build from Source
+
+Requires Go 1.25+ (`CGO_ENABLED=0`, no cross-C toolchain needed):
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+git clone https://github.com/Codfish789/OpenGFW-for-OpenWrt.git
+cd OpenGFW-for-OpenWrt
+
+# Build static archives (.tar.gz) and .ipk packages for all 6 router architectures into dist/release/
+sh openwrt/scripts/build-packages.sh
+
+# Or build only a single target binary (example: ARM64)
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/opengfwd ./cmd/opengfwd
+
+# Validate configuration and ruleset syntax locally
+make build
+./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
+```
+
+### 2. Install on Router
+
+Copy your built archive from `dist/release/` to the router (works on both `apk` and `opkg`, `fw4` and `fw3`):
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
-Or install standalone `.ipk` packages on `opkg` systems:
+Or install the generated standalone `.ipk` packages on `opkg` systems:
 
 ```sh
 opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
@@ -79,19 +100,6 @@ opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
 ```
 
 Open **Services → OpenGFW** in LuCI. Start in **`Audit Only`** mode to observe traffic classifications safely, then switch to **`Smart`** when ready.
-
-### 2. Build from Source
-
-```sh
-# Build native binary into dist/opengfwd
-make build
-
-# Cross-compile static release archives and .ipk packages for all 6 architectures
-sh openwrt/scripts/build-packages.sh
-
-# Validate configuration and ruleset syntax
-./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
-```
 
 ### 3. Common CLI Commands
 

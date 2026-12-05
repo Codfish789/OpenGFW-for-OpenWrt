@@ -39,22 +39,29 @@
 
 ---
 
-## 2. 安装方法
+## 2. 编译与安装方法
 
-### 方式 A：发布包通用安装脚本（推荐）
-
-自动识别 `apk` / `opkg` 与 `firewall4` / `firewall3`：
+部署前请先在本地从源码编译（需要 Go 1.25+，无需 C 交叉编译工具链）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+sh openwrt/scripts/build-packages.sh
+# 编译产物（各架构 .tar.gz 压缩包与 .ipk 软件包）会输出到 dist/release/
+```
+
+### 方式 A：本地编译压缩包 + 通用安装脚本（推荐）
+
+将 `dist/release/` 中对应路由器 `uname -m` 的压缩包上传到路由器 `/tmp/`，脚本自动识别 `apk` / `opkg` 与 `firewall4` / `firewall3`：
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
 脚本会自动部署 `/usr/bin/opengfwd`、默认 UCI 配置（`/etc/config/opengfw`，权限 `0600`）、启动与防火墙/接口 hotplug 脚本、LuCI 页面、`rpcd` 后端与多语言包，并刷新 LuCI 缓存。
 
-### 方式 B：独立 `.ipk` 软件包（`opkg`）
+### 方式 B：本地构建的 `.ipk` 软件包（`opkg`）
 
 ```sh
 opkg install opengfw_<ver>-1_<arch>.ipk luci-app-opengfw_<ver>-1_all.ipk

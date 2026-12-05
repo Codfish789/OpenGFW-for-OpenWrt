@@ -60,18 +60,39 @@ flowchart LR
 
 ## クイックスタート
 
-### 1. ルーターへのインストール
+> ビルド済みバイナリは GitHub Releases では配布していません。ルーターの CPU アーキテクチャ（`uname -m`：`aarch64` → `arm64`、`x86_64` → `amd64`、`armv7l` → `armv7`、`mipsel` → `mipsle`、`mips` → `mips`、`riscv64` → `riscv64`）に合わせてソースからビルドしてください。
 
-ルーターの CPU アーキテクチャ（`uname -m`：`aarch64` → `arm64`、`x86_64` → `amd64`、`armv7l` → `armv7`、`mipsel` → `mipsle`、`mips` → `mips`、`riscv64` → `riscv64`）に対応するリリースアーカイブを取得して実行します：
+### 1. ソースからビルド
+
+Go 1.25+ が必要です（`CGO_ENABLED=0` の純静的ビルドのため C クロスコンパイラ不要）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+git clone https://github.com/Codfish789/OpenGFW-for-OpenWrt.git
+cd OpenGFW-for-OpenWrt
+
+# 全 6 アーキテクチャ向けアーカイブ（.tar.gz）と .ipk パッケージを dist/release/ にビルド
+sh openwrt/scripts/build-packages.sh
+
+# または単一アーキテクチャのみビルド（例：ARM64）
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/opengfwd ./cmd/opengfwd
+
+# 設定ファイルとルールの構文検証
+make build
+./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
+```
+
+### 2. ルーターへのインストール
+
+`dist/release/` に生成された対象アーキテクチャのアーカイブをルーターへ転送して実行します（`apk` / `opkg`、`fw4` / `fw3` 両対応）：
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
-`opkg` 環境では `.ipk` パッケージからもインストールできます：
+`opkg` 環境では生成された `.ipk` パッケージからもインストールできます：
 
 ```sh
 opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
@@ -79,19 +100,6 @@ opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
 ```
 
 インストール後、LuCI の **サービス → OpenGFW** を開きます。最初は **`Audit Only`（監査のみ）** で分類結果を確認し、問題なければ **`Smart`** に切り替えることを推奨します。
-
-### 2. ソースからのビルド
-
-```sh
-# ローカル環境向け静的バイナリを dist/opengfwd にビルド
-make build
-
-# 全 6 アーキテクチャ向けリリースアーカイブと .ipk パッケージをクロスビルド
-sh openwrt/scripts/build-packages.sh
-
-# 設定ファイルとルールの構文検証
-./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
-```
 
 ### 3. 主な CLI コマンド
 

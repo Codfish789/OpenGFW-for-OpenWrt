@@ -39,22 +39,29 @@ This guide covers router compatibility, installation, LuCI WebUI configuration, 
 
 ---
 
-## 2. Installation
+## 2. Building & Installation
 
-### Option A: Release Archive & Universal Installer (Recommended)
-
-Works across both `apk` and `opkg`, as well as `firewall4` and `firewall3`:
+Build locally from source (Go 1.25+, no C cross-compiler required) before deploying to your router:
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+sh openwrt/scripts/build-packages.sh
+# Generated archives (.tar.gz) and .ipk packages are placed in dist/release/
+```
+
+### Option A: Built Archive & Universal Installer (Recommended)
+
+Copy the archive matching your router's `uname -m` from `dist/release/` to `/tmp/` on the router. Works across both `apk` and `opkg`, as well as `firewall4` and `firewall3`:
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
 The installer deploys `/usr/bin/opengfwd`, UCI defaults (`/etc/config/opengfw`, mode `0600`), init and firewall/interface hotplug scripts, LuCI views, `rpcd` handler, and translations, then refreshes LuCI caches.
 
-### Option B: Standalone `.ipk` Packages (`opkg`)
+### Option B: Built `.ipk` Packages (`opkg`)
 
 ```sh
 opkg install opengfw_<ver>-1_<arch>.ipk luci-app-opengfw_<ver>-1_all.ipk

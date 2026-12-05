@@ -39,22 +39,29 @@
 
 ---
 
-## 2. 安裝方式
+## 2. 編譯與安裝方式
 
-### 方式 A：發佈封存檔與通用安裝腳本（建議）
-
-自動偵測 `apk` / `opkg` 及 `firewall4` / `firewall3`：
+部署前請先於本機從原始碼編譯（需要 Go 1.25+，無需 C 交叉編譯工具鏈）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+sh openwrt/scripts/build-packages.sh
+# 編譯產物（各架構 .tar.gz 封存檔與 .ipk 套件）將輸出至 dist/release/
+```
+
+### 方式 A：本機編譯封存檔 + 通用安裝腳本（建議）
+
+將 `dist/release/` 中對應路由器 `uname -m` 的封存檔上傳至路由器 `/tmp/`，腳本自動偵測 `apk` / `opkg` 及 `firewall4` / `firewall3`：
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
 腳本會部署 `/usr/bin/opengfwd`、預設 UCI 設定（`/etc/config/opengfw`，權限 `0600`）、啟動與防火牆/介面 hotplug 腳本、LuCI 介面、`rpcd` 後端與多語系翻譯並更新快取。
 
-### 方式 B：獨立 `.ipk` 套件（`opkg`）
+### 方式 B：本機建置的 `.ipk` 套件（`opkg`）
 
 ```sh
 opkg install opengfw_<ver>-1_<arch>.ipk luci-app-opengfw_<ver>-1_all.ipk

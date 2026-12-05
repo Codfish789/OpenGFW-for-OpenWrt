@@ -39,22 +39,29 @@
 
 ---
 
-## 2. インストール
+## 2. ビルドとインストール
 
-### 方法 A：リリースアーカイブ & 汎用インストーラー（推奨）
-
-`apk` / `opkg` および `firewall4` / `firewall3` を自動検出します：
+ルーターへ配備する前に、ローカル環境でソースからビルドします（Go 1.25+、C クロスコンパイラ不要）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+sh openwrt/scripts/build-packages.sh
+# 各アーキテクチャの .tar.gz アーカイブと .ipk パッケージが dist/release/ に生成されます
+```
+
+### 方法 A：ビルド済みアーカイブ & 汎用インストーラー（推奨）
+
+ルーターの `uname -m` に一致するアーカイブを `dist/release/` からルーターの `/tmp/` へ転送してください。`apk` / `opkg` および `firewall4` / `firewall3` を自動検出します：
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
 インストーラーは `/usr/bin/opengfwd`、既定 UCI 設定（`/etc/config/opengfw`、`0600`）、init およびファイアウォール／インターフェース hotplug、LuCI ビュー、`rpcd`、翻訳ファイルを配置して LuCI キャッシュを更新します。
 
-### 方法 B：単体 `.ipk` パッケージ（`opkg`）
+### 方法 B：ビルド済み `.ipk` パッケージ（`opkg`）
 
 ```sh
 opkg install opengfw_<ver>-1_<arch>.ipk luci-app-opengfw_<ver>-1_all.ipk

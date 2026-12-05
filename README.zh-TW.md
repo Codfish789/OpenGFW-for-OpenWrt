@@ -60,18 +60,39 @@ flowchart LR
 
 ## 快速開始
 
-### 1. 在路由器上安裝
+> 本專案不提供預先編譯的 GitHub Release，請依路由器 CPU 架構（`uname -m`：`aarch64` → `arm64`，`x86_64` → `amd64`，`armv7l` → `armv7`，`mipsel` → `mipsle`，`mips` → `mips`，`riscv64` → `riscv64`）從原始碼自行編譯。
 
-依路由器 CPU 架構（`uname -m`：`aarch64` → `arm64`，`x86_64` → `amd64`，`armv7l` → `armv7`，`mipsel` → `mipsle`，`mips` → `mips`，`riscv64` → `riscv64`）下載對應發佈封存檔：
+### 1. 從原始碼編譯
+
+需要 Go 1.25+（純靜態 `CGO_ENABLED=0`，無需 C 交叉編譯工具鏈）：
 
 ```sh
-tar -xzf opengfw-for-openwrt-0.8.0-linux-arm64.tar.gz -C /tmp
-cd /tmp/opengfw-for-openwrt-0.8.0-linux-arm64
+git clone https://github.com/Codfish789/OpenGFW-for-OpenWrt.git
+cd OpenGFW-for-OpenWrt
+
+# 一鍵交叉編譯全部 6 種架構的壓縮封存檔（.tar.gz）與 .ipk 套件至 dist/release/
+sh openwrt/scripts/build-packages.sh
+
+# 或僅編譯單一目標架構二進位檔（以 ARM64 為例）
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/opengfwd ./cmd/opengfwd
+
+# 離線驗證設定與規則語法
+make build
+./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
+```
+
+### 2. 在路由器上安裝
+
+將本機編譯產生的 `dist/release/` 對應架構封存檔上傳至路由器（同時相容 `apk` / `opkg` 及 `fw4` / `fw3`）：
+
+```sh
+tar -xzf opengfw-for-openwrt-*-linux-arm64.tar.gz -C /tmp
+cd /tmp/opengfw-for-openwrt-*-linux-arm64
 sh openwrt/scripts/install.sh ./opengfwd
 /etc/init.d/opengfw start
 ```
 
-或在 `opkg` 環境直接安裝 `.ipk` 套件：
+或在 `opkg` 環境直接安裝本機建置的 `.ipk` 套件：
 
 ```sh
 opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
@@ -79,19 +100,6 @@ opkg install opengfw_*.ipk luci-app-opengfw_*.ipk
 ```
 
 安裝完成後進入 LuCI **服務 → OpenGFW**。建議先在 **`Audit Only`（僅稽核）** 模式下觀察流量分類結果，確認無誤後再切換至 **`Smart`** 模式。
-
-### 2. 從原始碼建置
-
-```sh
-# 建置本機靜態二進位檔至 dist/opengfwd
-make build
-
-# 交叉編譯全部 6 種架構的發佈壓縮檔與 .ipk 套件
-sh openwrt/scripts/build-packages.sh
-
-# 離線驗證設定與規則語法
-./dist/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
-```
 
 ### 3. 常用 CLI 指令
 
