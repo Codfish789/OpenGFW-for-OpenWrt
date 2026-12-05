@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/ML_DETECTION.md) | [繁體中文](zh-TW/ML_DETECTION.md) | [日本語](ja/ML_DETECTION.md)
 
-OpenGFW-for-OpenWrt includes an optional, decoupled, fail-open **Stage-2.5 Machine Learning Encrypted Traffic Recognition** subsystem (`opengfw-ml`) that complements the deterministic 4-layer DPI pipeline on high-memory ARM64 routers.
+OpenGFW-for-OpenWrt includes an optional, decoupled, fail-open **Stage-2.5 Machine Learning Encrypted Traffic Recognition** subsystem (`opengfw-ml`) that complements the deterministic L3–L7 DPI pipeline on high-memory ARM64 routers.
 
 ---
 

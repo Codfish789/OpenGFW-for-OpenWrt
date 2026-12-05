@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **繁體中文** | [日本語](README.ja.md)
 
-**專為 OpenWrt 及衍生路由器發行版設計的四層深度封包檢測（DPI）、可程式化流量分類與多 WAN / 旁路由策略路由防火牆。**
+**專為 OpenWrt 及衍生路由器發行版設計的 L3–L7 深度封包檢測（DPI）、可程式化流量分類與多 WAN / 旁路由策略路由防火牆，採用四級解耦管線架構。**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](go.mod)

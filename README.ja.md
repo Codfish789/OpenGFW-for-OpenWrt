@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | **日本語**
 
-**OpenWrt および派生ルーターディストリビューション向けの 4 層ディープパケットインスペクション（DPI）、プログラマブルなトラフィック分類、マルチ WAN / サイドルーター・ポリシーベースルーティング（PBR）ファイアウォール。**
+**OpenWrt および派生ルーターディストリビューション向けの L3–L7 ディープパケットインスペクション（DPI）、プログラマブルなトラフィック分類、マルチ WAN / サイドルーター・ポリシーベースルーティング（PBR）ファイアウォール（疎結合な 4 段階パイプライン構成）。**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](go.mod)

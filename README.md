@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
-**A 4-Layer Deep Packet Inspection (DPI), programmable traffic classification, and Multi-WAN / side-router Policy-Based Routing firewall for OpenWrt and OpenWrt-derived router distributions.**
+**An L3–L7 Deep Packet Inspection (DPI), programmable traffic classification, and Multi-WAN / side-router Policy-Based Routing firewall for OpenWrt and OpenWrt-derived router distributions — built on a decoupled 4-stage pipeline.**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](go.mod)

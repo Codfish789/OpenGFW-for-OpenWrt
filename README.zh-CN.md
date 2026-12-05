@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文** | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
-**面向 OpenWrt 及主流路由器发行版的四层深度包检测（DPI）、可编程流量分类与多 WAN / 旁路由策略路由防火墙。**
+**面向 OpenWrt 及主流路由器发行版的 L3–L7 深度包检测（DPI）、可编程流量分类与多 WAN / 旁路由策略路由防火墙，采用四级解耦流水线架构。**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](go.mod)

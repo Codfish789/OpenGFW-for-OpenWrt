@@ -3,7 +3,7 @@
   "name": "OpenGFW-for-OpenWrt",
   "title": "OpenGFW 防火墙",
   "version": "0.8.0",
-  "description": "四层深度包检测（DPI）、可编程流量分类与多 WAN / 旁路由策略路由防火墙",
+  "description": "L3-L7 深度包检测（DPI）、可编程流量分类与多 WAN / 旁路由策略路由防火墙",
   "author": "Codfish789",
   "homepage": "https://github.com/Codfish789/OpenGFW-for-OpenWrt",
   "license": "GPL-3.0-or-later",

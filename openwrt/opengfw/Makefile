@@ -32,8 +32,8 @@ define Package/opengfw
 endef
 
 define Package/opengfw/description
-  OpenGFW-for-OpenWrt is a decoupled 4-layer DPI, programmable traffic
-  classification, and multi-WAN / side-router policy-based routing firewall for
+  OpenGFW-for-OpenWrt is an L3-L7 DPI, programmable traffic classification, and
+  multi-WAN / side-router policy-based routing firewall (4-stage pipeline) for
   OpenWrt, iStoreOS, ImmortalWrt, and LEDE. Supports inline Linux NFQUEUE as well
   as automatic zero-kmod AF_PACKET + nftables fallback.
 endef
