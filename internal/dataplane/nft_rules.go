@@ -21,6 +21,7 @@ func BuildNFTScript(cfg config.IOConfig) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "define OGFW_QUEUE = %d\n", cfg.QueueNum)
 	fmt.Fprintf(&b, "define OGFW_MASK = 0x%x\n", cfg.MarkMask)
+	fmt.Fprintf(&b, "define OGFW_INVMASK = 0x%x\n", ^cfg.MarkMask)
 	fmt.Fprintf(&b, "define OGFW_ACCEPT = 0x%x\n", cfg.AcceptMark)
 	fmt.Fprintf(&b, "define OGFW_DROP = 0x%x\n\n", cfg.DropMark)
 	fmt.Fprintf(&b, "table inet %s {\n", nftTableName)
@@ -54,11 +55,11 @@ func BuildNFTScript(cfg config.IOConfig) string {
 			}
 		}
 		// Protected daemon sockets bypass DPI completely while preserving unrelated mark bits.
-		sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_ACCEPT ct mark set (ct mark & ~$OGFW_MASK) | $OGFW_ACCEPT accept\n")
+		sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_ACCEPT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT accept\n")
 		// Already accepted streams fast-path straight to kernel forwarding / flow offload.
 		sb.WriteString("    ct mark & $OGFW_MASK == $OGFW_ACCEPT counter accept\n")
 		// Restore non-zero policy route marks onto packet skb->mark prior to routing lookup.
-		sb.WriteString("    ct mark & $OGFW_MASK != 0 ct mark & $OGFW_MASK != $OGFW_DROP meta mark set (meta mark & ~$OGFW_MASK) | (ct mark & $OGFW_MASK) counter accept\n")
+		sb.WriteString("    ct mark & $OGFW_MASK != 0 ct mark & $OGFW_MASK != $OGFW_DROP meta mark set (meta mark & $OGFW_INVMASK) | (ct mark & $OGFW_MASK) counter accept\n")
 	}
 
 	switch cfg.HookMode {
@@ -94,7 +95,7 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		// Runs immediately after NFQUEUE verdict and BEFORE Linux routing decision so even
 		// packet #1 of a newly policy-routed UDP flow receives meta mark for alternate WAN.
 		b.WriteString("  chain prerouting_post {\n    type filter hook prerouting priority mangle + 5; policy accept;\n")
-		b.WriteString("    ct mark & $OGFW_MASK != 0 ct mark & $OGFW_MASK != $OGFW_ACCEPT ct mark & $OGFW_MASK != $OGFW_DROP meta mark set (meta mark & ~$OGFW_MASK) | (ct mark & $OGFW_MASK) counter\n  }\n")
+		b.WriteString("    ct mark & $OGFW_MASK != 0 ct mark & $OGFW_MASK != $OGFW_ACCEPT ct mark & $OGFW_MASK != $OGFW_DROP meta mark set (meta mark & $OGFW_INVMASK) | (ct mark & $OGFW_MASK) counter\n  }\n")
 		// Enforces TCP RST (legal in forward hook) and drop symmetry for blocked/rerouted TCP.
 		b.WriteString("  chain forward_enforce {\n    type filter hook forward priority filter - 5; policy accept;\n")
 		if cfg.RST {

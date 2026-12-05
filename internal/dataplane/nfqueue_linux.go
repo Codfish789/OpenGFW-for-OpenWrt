@@ -286,34 +286,42 @@ func (n *NFQueueIO) installFirewallRules() error {
 	return n.installIPTablesRules()
 }
 
+func runNFQCmd(name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Run()
+}
+
 func (n *NFQueueIO) removeFirewallRules() error {
 	if n.useNFT {
-		_ = exec.Command("nft", "delete", "table", "inet", nftTableName).Run()
+		_ = runNFQCmd("nft", "delete", "table", "inet", nftTableName)
 		return nil
 	}
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		for _, hook := range []string{"PREROUTING", "FORWARD", "INPUT"} {
-			_ = exec.Command(bin, "-t", "mangle", "-D", hook, "-j", iptChainMain).Run()
-			_ = exec.Command(bin, "-t", "filter", "-D", hook, "-j", iptChainMain).Run()
+			_ = runNFQCmd(bin, "-t", "mangle", "-D", hook, "-j", iptChainMain)
+			_ = runNFQCmd(bin, "-t", "filter", "-D", hook, "-j", iptChainMain)
 		}
-		_ = exec.Command(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainOut).Run()
-		_ = exec.Command(bin, "-t", "filter", "-D", "FORWARD", "-j", iptChainFwd).Run()
-		_ = exec.Command(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainDNS).Run()
+		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainOut)
+		_ = runNFQCmd(bin, "-t", "filter", "-D", "FORWARD", "-j", iptChainFwd)
+		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainDNS)
 
 		for _, ch := range []string{iptChainMain, iptChainOut, iptChainFwd, iptChainDNS} {
-			_ = exec.Command(bin, "-t", "mangle", "-F", ch).Run()
-			_ = exec.Command(bin, "-t", "mangle", "-X", ch).Run()
-			_ = exec.Command(bin, "-t", "filter", "-F", ch).Run()
-			_ = exec.Command(bin, "-t", "filter", "-X", ch).Run()
+			_ = runNFQCmd(bin, "-t", "mangle", "-F", ch)
+			_ = runNFQCmd(bin, "-t", "mangle", "-X", ch)
+			_ = runNFQCmd(bin, "-t", "filter", "-F", ch)
+			_ = runNFQCmd(bin, "-t", "filter", "-X", ch)
 		}
 	}
 	return nil
 }
 
 func (n *NFQueueIO) installNFTRules() error {
-	_ = exec.Command("nft", "delete", "table", "inet", nftTableName).Run()
+	_ = runNFQCmd("nft", "delete", "table", "inet", nftTableName)
 	script := BuildNFTScript(n.cfg)
-	cmd := exec.Command("nft", "-f", "-")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -333,7 +341,9 @@ func (n *NFQueueIO) installIPTablesRules() error {
 	maskHex := fmt.Sprintf("0x%x", n.cfg.MarkMask)
 
 	runIPT := func(bin string, args ...string) error {
-		out, err := exec.Command(bin, args...).CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%s %s: %w (%s)", bin, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}

@@ -76,4 +76,20 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	if strings.Contains(extractChainBody(t, localScript, "output"), "iifname") {
 		t.Fatalf("illegal iifname in output chain")
 	}
+
+	// nftables has no unary '~' bitwise-NOT operator; verify precomputed OGFW_INVMASK is emitted
+	// and '~' never appears in any hook mode.
+	for _, mode := range []string{"prerouting", "forward", "local"} {
+		c := config.Default().IO
+		c.HookMode = mode
+		c.RST = true
+		c.EnableDNSSnoop = true
+		s := BuildNFTScript(c)
+		if strings.Contains(s, "~") {
+			t.Fatalf("hook_mode=%s emitted unsupported nft '~' operator:\n%s", mode, s)
+		}
+		if !strings.Contains(s, "define OGFW_INVMASK = 0xff00ffff") {
+			t.Fatalf("hook_mode=%s missing precomputed OGFW_INVMASK:\n%s", mode, s)
+		}
+	}
 }
