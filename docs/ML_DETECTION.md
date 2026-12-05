@@ -112,7 +112,7 @@ The repository includes the offline feature extractor and training scripts for b
 
 1. **Extract Features (`cmd/ogml-extract`)**:
    ```sh
-   go run ./cmd/ogml-extract -in capture.pcap -out features.jsonl -label benign_web
+   go run ./cmd/ogml-extract -pcap capture.pcap -out features.jsonl -label benign_web_tls
    ```
 2. **Train Models (`ml/trainer/`)**:
    Install dependencies from `ml/trainer/requirements.txt` and train LightGBM + neural sequence models via `ml/trainer/train_ablation.py`.

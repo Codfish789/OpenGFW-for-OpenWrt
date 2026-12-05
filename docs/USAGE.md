@@ -41,7 +41,7 @@ This guide covers router compatibility, installation, LuCI WebUI configuration, 
 
 ## 2. Building & Installation
 
-Build locally from source (Go 1.25+, no C cross-compiler required) before deploying to your router:
+Build locally from source (Go 1.26+, no C cross-compiler required) before deploying to your router:
 
 ```sh
 sh openwrt/scripts/build-packages.sh

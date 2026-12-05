@@ -107,9 +107,10 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `%s
 
 %s
-  opengfwd run      -c <config.yaml> [-r <rules.yaml>]
-  opengfwd validate -c <config.yaml> [-r <rules.yaml>]
-  opengfwd ctl      [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|geo-update|geo-lookup <ip>|classifier|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|autolist [kind]|autolist-del <kind> <scope> <ip>|mode <smart|audit|strict>|ml-status|ml-config <mode> <shadow> [tier]|ml-proto-add <src_ip> <dst_ip> [note]|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
+  opengfwd run         -c <config.yaml> [-r <rules.yaml>]
+  opengfwd validate    -c <config.yaml> [-r <rules.yaml>]
+  opengfwd ml-activate --bundle <model.ogml2> [--pubkey <pub.pem>] [--active-dir <dir>] [--allow-unsigned]
+  opengfwd ctl         [-s /var/run/opengfw.sock] <status|metrics|timeseries|geo|geo-update|geo-lookup <ip>|classifier|doctor|clients|audit|clear-audit|reload|sync-wan|routes|targets|blocklist|autolist [kind]|autolist-del <kind> <scope> <ip>|mode <smart|audit|strict>|ml-status|ml-config <mode> <shadow> [tier]|ml-proto-add <src_ip> <dst_ip> [note]|route-add <target> <dst_ip>|route-del <target> <key>|block-add <ip> [reason]|block-del <ip>|test>
   opengfwd version
 
 %s
@@ -475,11 +476,15 @@ func cmdRun(args []string) error {
 	ml.SetDefaultBridge(mlBridge)
 	defer mlBridge.Close()
 
-	defer func() {
-		if err := pktIO.Close(); err != nil {
-			logger.Warn("error closing dataplane", slog.Any("err", err))
-		}
-	}()
+	var closePktOnce sync.Once
+	closePktIO := func() {
+		closePktOnce.Do(func() {
+			if err := pktIO.Close(); err != nil {
+				logger.Warn("error closing dataplane", slog.Any("err", err))
+			}
+		})
+	}
+	defer closePktIO()
 
 	curClassifier, err := classifier.NewEngine(cfg.Classifier)
 	if err != nil {
@@ -624,7 +629,35 @@ func cmdRun(args []string) error {
 		slog.String("mode", string(curPolicy.Mode())),
 		slog.Int("wan_targets", len(cfg.Routing.Targets)))
 
-	return eng.Run(ctx)
+	runErr := eng.Run(ctx)
+	// Detach kernel NFQUEUE/AF_PACKET hooks immediately when workers exit so active router
+	// flows are never blackholed while the control API drains during graceful shutdown.
+	closePktIO()
+	return runErr
+}
+
+// reorderCtlArgs allows ctl flags to appear either before or after the subcommand
+// (e.g., both `opengfwd ctl -limit 50 audit` and `opengfwd ctl audit -limit 50`).
+func reorderCtlArgs(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			// All ctl flags take a value unless specified in -flag=val form.
+			if !strings.Contains(a, "=") && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
 }
 
 func cmdCtl(args []string) error {
@@ -633,7 +666,7 @@ func cmdCtl(args []string) error {
 	token := fs.String("t", "", "optional bearer token")
 	limit := fs.Int("limit", 100, "audit query limit")
 	protoF := fs.String("protocol", "", "audit protocol filter or test protocol hint")
-	catF := fs.String("category", "", "audit Layer-2 category filter (accelerator|circumvention|other)")
+	catF := fs.String("category", "", "audit Layer-2 category filter (accelerator|circumvention|vpn|other)")
 	actionF := fs.String("action", "", "audit action filter")
 	queryF := fs.String("q", "", "audit search query")
 	srcF := fs.String("src", "", "test source IP")
@@ -641,7 +674,7 @@ func cmdCtl(args []string) error {
 	portF := fs.Int("port", 443, "test destination port")
 	trF := fs.String("proto", "tcp", "test transport (tcp|udp)")
 	domF := fs.String("domain", "", "test domain/SNI")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reorderCtlArgs(args))
 
 	rem := fs.Args()
 	if len(rem) == 0 {

@@ -35,11 +35,24 @@ jobs:
           go mod tidy
           git diff --exit-code go.mod go.sum
 
-      - name: Run go vet
-        run: go vet ./...
+      - name: Run go vet (native + Linux ARM64)
+        run: |
+          go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
 
-      - name: Run unit and race tests
-        run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - name: Run unit and race tests (with cross-package coverage summary)
+        run: |
+          go test -race -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+          echo "### Go Cross-Package Coverage" >> "$GITHUB_STEP_SUMMARY"
+          go tool cover -func=coverage.out | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate example config and ruleset
+        run: go run ./cmd/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
+
+      - name: Verify LuCI i18n .lmo artifacts match .po sources
+        run: |
+          go run ./cmd/po2lmo -po-dir openwrt/luci-app-opengfw/po -out-dir openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
+          git diff --exit-code openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
 
       - name: Enforce Corpus Precision & FPR Gate (<0.1% FPR, >=95% TPR)
         run: go test -v -count=1 -run=^TestCorpusPrecisionAndFPR$ ./internal/analyzers
@@ -47,6 +60,7 @@ jobs:
       - name: Run quick fuzz smoke checks
         run: |
           go test -run=^$ -fuzz=^FuzzTLSClientHello$ -fuzztime=2s ./internal/analyzers
+          go test -run=^$ -fuzz=^FuzzTLSServerHello$ -fuzztime=2s ./internal/analyzers
           go test -run=^$ -fuzz=^FuzzQUICDecryptInitial$ -fuzztime=2s ./internal/analyzers
           go test -run=^$ -fuzz=^FuzzFETAnalyze$ -fuzztime=2s ./internal/analyzers
           go test -run=^$ -fuzz=^FuzzDNSAndVPNAnalyzers$ -fuzztime=2s ./internal/analyzers
@@ -71,11 +85,18 @@ jobs:
           done
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -S error -s sh \
+              openwrt/opengfw/files/opengfw.init \
               openwrt/opengfw/files/opengfw.hotplug \
               openwrt/opengfw/files/opengfw.fw-hotplug \
               openwrt/opengfw/files/opengfw-fw.sh \
+              openwrt/opengfw-ml/files/opengfw-ml.init \
+              openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw \
+              openwrt/scripts/install.sh \
               openwrt/scripts/build-ipk.sh \
               openwrt/scripts/build-packages.sh
+          else
+            echo "shellcheck not installed" >&2
+            exit 1
           fi
 
       - name: Check LuCI JS syntax and XSS safety (no bare dynamic scalar E() children)
@@ -93,7 +114,7 @@ jobs:
               text = open(path, encoding="utf-8").read()
               for m in pat.finditer(text):
                   expr = m.group(1).strip()
-                  if re.search(r"\b(ev|r|item|info|st|t|ent|row|res|d|c|rule)\.", expr) or "String(" in expr:
+                  if re.search(r"\b(ev|r|item|info|st|t|ent|row|res|d|c|rule|geo|ml)\.", expr) or "String(" in expr:
                       line = text.count("\n", 0, m.start()) + 1
                       bad.append(f"{path}:{line}: unsafe bare dynamic E() child: {expr}")
           if bad:
@@ -133,7 +154,7 @@ jobs:
           python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/luci/menu.d/luci-app-opengfw.json > /dev/null
           python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/rpcd/acl.d/luci-app-opengfw.json > /dev/null
           python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json > /dev/null
-          python3 -m py_compile ml/trainer/dataset.py ml/trainer/models.py ml/trainer/train_ablation.py ml/trainer/eval_cascade.py ml/trainer/export_ogml2.py ml/trainer/eval_fpr.py
+          python3 -m py_compile ml/trainer/*.py ml/datasets/*.py ml/capture/*.py
           python3 - <<'PY'
           import os, re, sys
           link_re = re.compile(r'\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)')

@@ -58,24 +58,26 @@ detect_fw() {
 install_deps() {
 	local mgr="$1"
 	local fw="$2"
-	local pkgs="kmod-nfnetlink-queue kmod-nf-conntrack-netlink ip-full"
+	local kmods="kmod-nfnetlink-queue kmod-nf-conntrack-netlink"
 	if [ "$fw" = "fw4 (nftables)" ]; then
-		pkgs="$pkgs kmod-nft-queue"
+		kmods="$kmods kmod-nft-queue"
 	else
-		pkgs="$pkgs iptables-mod-nfqueue ipset"
+		kmods="$kmods iptables-mod-nfqueue ipset"
 	fi
 
-	log "Ensuring kernel & networking dependencies via ${mgr}: ${pkgs}"
+	log "Ensuring userspace & optional kernel dependencies via ${mgr}: ip-full ${kmods}"
 	case "$mgr" in
 		apk)
 			apk update >/dev/null 2>&1 || true
+			apk add ip-full || warn "Could not install ip-full automatically."
 			# shellcheck disable=SC2086
-			apk add $pkgs || warn "Some kmod packages could not be installed from remote feed (if using a custom-built kernel, compile kmod-nft-queue / kmod-nfnetlink-queue into your image)."
+			apk add $kmods || warn "Some kmod packages could not be installed from remote feed (AF_PACKET + nftables fallback will be used automatically)."
 			;;
 		opkg)
 			opkg update >/dev/null 2>&1 || true
+			opkg install ip-full || warn "Could not install ip-full automatically."
 			# shellcheck disable=SC2086
-			opkg install $pkgs || warn "Some kmod packages could not be installed from remote feed (verify kernel vermagic match)."
+			opkg install $kmods || warn "Some kmod packages could not be installed from remote feed (AF_PACKET + nftables fallback will be used automatically)."
 			;;
 		*)
 			warn "No apk/opkg detected; skipping automatic dependency installation."
@@ -129,7 +131,9 @@ if [ -d /www/luci-static/resources/view ] || [ -d /usr/share/luci/menu.d ]; then
 		/usr/share/rpcd/acl.d \
 		/usr/libexec/rpcd
 	for js in "${REPO_ROOT}/openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/"*.js; do
-		[ -f "$js" ] && install_file 0644 "$js" "/www/luci-static/resources/view/opengfw/$(basename "$js")"
+		if [ -f "$js" ]; then
+			install_file 0644 "$js" "/www/luci-static/resources/view/opengfw/$(basename "$js")"
+		fi
 	done
 	install_file 0644 "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/share/luci/menu.d/luci-app-opengfw.json" \
 		/usr/share/luci/menu.d/luci-app-opengfw.json
@@ -142,7 +146,9 @@ if [ -d /www/luci-static/resources/view ] || [ -d /usr/share/luci/menu.d ]; then
 			/usr/share/istore/apps/opengfw.json
 	fi
 	for lmo in "${REPO_ROOT}/openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n/"*.lmo; do
-		[ -f "$lmo" ] && install_file 0644 "$lmo" "/usr/lib/lua/luci/i18n/$(basename "$lmo")"
+		if [ -f "$lmo" ]; then
+			install_file 0644 "$lmo" "/usr/lib/lua/luci/i18n/$(basename "$lmo")"
+		fi
 	done
 	# Bump package DB mtime so OpenWrt 25.12 LuCI ?v= browser cache-buster invalidates stale JS immediately.
 	touch /lib/apk/db/installed 2>/dev/null || touch /usr/lib/opkg/status 2>/dev/null || true

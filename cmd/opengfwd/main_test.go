@@ -160,3 +160,16 @@ ml:
 		t.Fatalf("failed reload mutated live policy mode: %s", rc.Policy().Mode())
 	}
 }
+
+func TestReorderCtlArgs(t *testing.T) {
+	got := reorderCtlArgs([]string{"audit", "-limit", "50", "-protocol=reality", "-s", "/tmp/og.sock"})
+	want := []string{"-limit", "50", "-protocol=reality", "-s", "/tmp/og.sock", "audit"}
+	if len(got) != len(want) {
+		t.Fatalf("len mismatch: got %v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("arg[%d]: got %q want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}

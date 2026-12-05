@@ -64,7 +64,7 @@ flowchart LR
 
 ### 1. Build from Source
 
-Requires Go 1.25+ (`CGO_ENABLED=0`, no cross-C toolchain needed):
+Requires Go 1.26+ (`CGO_ENABLED=0`, no cross-C toolchain needed):
 
 ```sh
 git clone https://github.com/Codfish789/OpenGFW-for-OpenWrt.git

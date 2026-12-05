@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 BINARY      := opengfwd
 MODULE      := github.com/Codfish789/OpenGFW-for-OpenWrt
 VERSION     ?= 0.8.0

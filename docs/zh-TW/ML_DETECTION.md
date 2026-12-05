@@ -2,7 +2,7 @@
 
 [English](../ML_DETECTION.md) | [简体中文](../zh-CN/ML_DETECTION.md) | **繁體中文** | [日本語](../ja/ML_DETECTION.md)
 
-OpenGFW-for-OpenWrt 提供選用的、解耦且 Fail-Open 的 **Stage-2.5 機器學習加密流量識別** 子系統（`opengfw-ml`），於大記憶體 ARM64 路由器上補強四層確定性 DPI 管線。
+OpenGFW-for-OpenWrt 提供選用的、解耦且 Fail-Open 的 **Stage-2.5 機器學習加密流量識別** 子系統（`opengfw-ml`），於大記憶體 ARM64 路由器上補強確定性 L3–L7 DPI 管線。
 
 ---
 
@@ -112,7 +112,7 @@ opengfwd ctl ml-proto-add 192.168.1.50 203.0.113.10 corp-video-app
 
 1. **擷取特徵（`cmd/ogml-extract`）**：
    ```sh
-   go run ./cmd/ogml-extract -in capture.pcap -out features.jsonl -label benign_web
+   go run ./cmd/ogml-extract -pcap capture.pcap -out features.jsonl -label benign_web_tls
    ```
 2. **訓練模型（`ml/trainer/`）**：
    依 `ml/trainer/requirements.txt` 安裝相依套件，透過 `ml/trainer/train_ablation.py` 訓練 LightGBM 與序列神經網路模型。

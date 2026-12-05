@@ -64,7 +64,7 @@ flowchart LR
 
 ### 1. 从源码编译
 
-需要 Go 1.25+（纯静态 `CGO_ENABLED=0`，无需 C 交叉编译工具链）：
+需要 Go 1.26+（纯静态 `CGO_ENABLED=0`，无需 C 交叉编译工具链）：
 
 ```sh
 git clone https://github.com/Codfish789/OpenGFW-for-OpenWrt.git

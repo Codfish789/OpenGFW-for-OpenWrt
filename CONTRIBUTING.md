@@ -11,6 +11,6 @@ Thank you for your interest in contributing to **OpenGFW-for-OpenWrt**.
    - Preserve fail-open Netfilter bypass behavior and zero-flash-wear runtime logging.
 3. **Testing & Verification**:
    - Include unit tests (and edge-case/fuzz tests where appropriate) for new analyzers, classifiers, or routing features.
-   - If you add or change user-visible strings in LuCI JS views or menu definitions, update all `.po` catalogs under `openwrt/luci-app-opengfw/po/` and recompile `.lmo` files with `go run ./cmd/po2lmo`.
-   - Run `go vet ./...`, `GOOS=linux GOARCH=arm64 go vet ./...`, and `go test -count=1 ./...` before opening a pull request.
+   - If you add or change user-visible strings in LuCI JS views or menu definitions, update all `.po` catalogs under `openwrt/luci-app-opengfw/po/` and recompile `.lmo` files with `make i18n`.
+   - Run `go vet ./...`, `GOOS=linux GOARCH=arm64 go vet ./...`, `go test -count=1 ./...`, and `go run ./cmd/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml` before opening a pull request.
 4. **License**: All contributions are licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.

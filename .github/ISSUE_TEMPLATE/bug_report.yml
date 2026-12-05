@@ -16,6 +16,13 @@ body:
     validations:
       required: true
   - type: input
+    id: version
+    attributes:
+      label: OpenGFW Version & Dataplane Backend (opengfwd version / opengfwd ctl status)
+      placeholder: e.g. 0.8.0 (commit d07ed7c), afpacket(br-lan)+nftables(fw4) or nfqueue
+    validations:
+      required: true
+  - type: input
     id: arch
     attributes:
       label: CPU Architecture (uname -m)
@@ -31,5 +38,5 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Relevant Logs (logread -e opengfw)
+      label: Relevant Logs (logread -e opengfw & opengfwd ctl doctor)
       render: shell

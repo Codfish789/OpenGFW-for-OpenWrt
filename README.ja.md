@@ -64,7 +64,7 @@ flowchart LR
 
 ### 1. ソースからビルド
 
-Go 1.25+ が必要です（`CGO_ENABLED=0` の純静的ビルドのため C クロスコンパイラ不要）：
+Go 1.26+ が必要です（`CGO_ENABLED=0` の純静的ビルドのため C クロスコンパイラ不要）：
 
 ```sh
 git clone https://github.com/Codfish789/OpenGFW-for-OpenWrt.git

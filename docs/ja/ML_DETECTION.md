@@ -112,7 +112,7 @@ LuCI では **サービス → OpenGFW → 概要** の ML パネルからモー
 
 1. **特徴抽出（`cmd/ogml-extract`）**：
    ```sh
-   go run ./cmd/ogml-extract -in capture.pcap -out features.jsonl -label benign_web
+   go run ./cmd/ogml-extract -pcap capture.pcap -out features.jsonl -label benign_web_tls
    ```
 2. **モデル学習（`ml/trainer/`）**：
    `ml/trainer/requirements.txt` の依存パッケージを導入し、`ml/trainer/train_ablation.py` で LightGBM およびシーケンスモデルを学習します。

@@ -7,14 +7,14 @@ set -eu
 
 VERSION="${VERSION:-0.8.0}"
 VERSION="${VERSION#v}"
-OUT_DIR="${OUT_DIR:-dist/release-${VERSION}}"
+OUT_DIR="${OUT_DIR:-dist/release}"
 GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 LDFLAGS="-s -w -X main.Version=${VERSION} -X main.GitCommit=${GIT_COMMIT} -X main.BuildDate=${BUILD_DATE}"
 
 mkdir -p "$OUT_DIR"
 
-if command -v go >/dev/null 2>&1 && [ -f "cmd/po2lmo/main.go" ]; then
+if [ "${REBUILD_I18N:-0}" = "1" ] && command -v go >/dev/null 2>&1 && [ -f "cmd/po2lmo/main.go" ]; then
 	go run ./cmd/po2lmo -po-dir openwrt/luci-app-opengfw/po -out-dir openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
 fi
 
