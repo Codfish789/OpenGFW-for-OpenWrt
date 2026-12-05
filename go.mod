@@ -3,7 +3,7 @@ module github.com/Codfish789/OpenGFW-for-OpenWrt
 go 1.24
 
 require (
-	github.com/expr-lang/expr v1.17.2
+	github.com/expr-lang/expr v1.17.7
 	github.com/florianl/go-nfqueue v1.3.2
 	github.com/google/gopacket v1.1.19
 	github.com/google/nftables v0.3.0
