@@ -232,7 +232,7 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 		corpus = append(corpus, corpusFlow{
 			name: "benign_raknet_game", isProxy: false, proto: protocol.ProtoUDP,
 			srcIP: clientIP, dstIP: net.ParseIP("203.0.113.11"), dstPort: 19132,
-			packets: []corpusPacket{{pkganalyzer.DirClientToServer, rak}, {pkganalyzer.DirClientToServer, rak}, {pkganalyzer.DirClientToServer, rak}},
+			packets: []corpusPacket{{pkganalyzer.DirClientToServer, rak}, {pkganalyzer.DirServerToClient, rak}, {pkganalyzer.DirClientToServer, rak}},
 		})
 
 		smallGame := make([]byte, 110)

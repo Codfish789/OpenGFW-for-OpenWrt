@@ -5,6 +5,7 @@ package tuic
 import (
 	"time"
 
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/quic"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
@@ -55,8 +56,13 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 	if s.ctx.Intel != nil && s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) {
 		return nil, true
 	}
-	switch s.ctx.Flow.DstPort {
-	case 53, 67, 68, 123, 161, 500, 4500, 5353:
+	if s.ctx.Intel != nil && s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP) {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "public_dns_resolver"},
+		}, true
+	}
+	if fet.IsLikelyInfraUDP(s.ctx.Flow.DstPort, payload) {
 		return nil, true
 	}
 	// Never misclassify raw game protocols or verified commercial game accelerators.

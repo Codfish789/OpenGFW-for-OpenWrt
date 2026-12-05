@@ -256,6 +256,60 @@ type tcpStream struct {
 	buf []byte
 }
 
+// IsBGPHeader reports whether data starts with an RFC 4271 16-byte 0xFF BGP marker.
+func IsBGPHeader(data []byte) bool {
+	if len(data) < 19 {
+		return false
+	}
+	for i := 0; i < 16; i++ {
+		if data[i] != 0xFF {
+			return false
+		}
+	}
+	msgLen := int(data[16])<<8 | int(data[17])
+	return msgLen >= 19 && msgLen <= 4096 && data[18] >= 1 && data[18] <= 5
+}
+
+// IsLikelyInfraUDP validates minimal wire framing for well-known infrastructure UDP ports
+// so arbitrary proxy tunnels listening on UDP 123/500/4500/5353 cannot trivially bypass DPI.
+func IsLikelyInfraUDP(port uint16, payload []byte) bool {
+	switch port {
+	case 53, 67, 68, 161:
+		return true
+	case 123: // RFC 5905 NTPv1..v4 (48B standard or 68B with MAC, mode 1..6)
+		if len(payload) < 48 || len(payload) > 96 {
+			return false
+		}
+		vn := (payload[0] >> 3) & 0x07
+		mode := payload[0] & 0x07
+		return vn >= 1 && vn <= 4 && mode >= 1 && mode <= 6
+	case 500: // RFC 7296 IKEv1/IKEv2 header (>=28B, major version 1 or 2)
+		if len(payload) < 28 {
+			return false
+		}
+		maj := payload[17] >> 4
+		return maj == 1 || maj == 2
+	case 4500: // RFC 3948 NAT-T keepalive (1B 0xFF), IKE non-ESP marker (4x0x00 + IKE), or ESP
+		if len(payload) == 1 && payload[0] == 0xFF {
+			return true
+		}
+		if len(payload) >= 32 && payload[0] == 0 && payload[1] == 0 && payload[2] == 0 && payload[3] == 0 {
+			maj := payload[21] >> 4
+			return maj == 1 || maj == 2
+		}
+		return false
+	case 5353: // RFC 6762 mDNS (12-byte DNS header, reserved Z bits 0, non-zero counts)
+		if len(payload) < 12 {
+			return false
+		}
+		qd := int(payload[4])<<8 | int(payload[5])
+		an := int(payload[6])<<8 | int(payload[7])
+		return (qd > 0 || an > 0) && qd <= 64 && an <= 128
+	default:
+		return false
+	}
+}
+
 func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
 	if skip != 0 {
 		return nil, true
@@ -263,7 +317,7 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	if dir != pkganalyzer.DirClientToServer || len(data) == 0 {
 		return nil, false
 	}
-	if s.ctx.Flow.DstPort == 179 || s.ctx.Flow.SrcPort == 179 {
+	if (s.ctx.Flow.DstPort == 179 || s.ctx.Flow.SrcPort == 179) && IsBGPHeader(data) {
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"yes": false, "known": true, "reason": "infra_port_bgp"},
@@ -592,9 +646,9 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			}, true
 		}
 	}
-	// Exempt standard well-known infrastructure ports (DNS/NTP/DHCP/QUIC443/IKE/SNMP).
-	switch s.ctx.Flow.DstPort {
-	case 53, 67, 68, 123, 161, 500, 4500, 5353:
+	// Exempt verified infrastructure UDP protocols (validates wire framing on 123/500/4500/5353
+	// so proxy tunnels on those ports cannot bypass DPI).
+	if IsLikelyInfraUDP(s.ctx.Flow.DstPort, payload) {
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"yes": false, "reason": "infra_port"},

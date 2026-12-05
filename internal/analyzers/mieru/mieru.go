@@ -56,7 +56,7 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	if len(data) == 0 {
 		return nil, false
 	}
-	if s.ctx.Flow.DstPort == 179 || s.ctx.Flow.SrcPort == 179 {
+	if (s.ctx.Flow.DstPort == 179 || s.ctx.Flow.SrcPort == 179) && fet.IsBGPHeader(data) {
 		return nil, true
 	}
 	if s.ctx.Intel != nil {
@@ -179,8 +179,7 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			}, true
 		}
 	}
-	switch s.ctx.Flow.DstPort {
-	case 53, 67, 68, 123, 161, 443, 500, 4500, 5353:
+	if s.ctx.Flow.DstPort == 443 || fet.IsLikelyInfraUDP(s.ctx.Flow.DstPort, payload) {
 		return nil, true
 	}
 	if gameaccel.IsRawKCP(payload) || gameaccel.IsRakNet(payload) || gameaccel.IsSteamOrSourceUDP(payload) || gameaccel.IsDiscordVoiceDiscovery(payload) {

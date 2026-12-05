@@ -82,9 +82,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 			}, true
 		}
 	}
-	// Exempt core infrastructure UDP ports.
-	switch s.ctx.Flow.DstPort {
-	case 53, 67, 68, 123, 161, 500, 4500, 5353:
+	if s.ctx.Intel != nil && s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP) {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "public_dns_resolver"},
+		}, true
+	}
+	// Exempt verified infrastructure UDP protocols (validates wire framing on 123/500/4500/5353).
+	if fet.IsLikelyInfraUDP(s.ctx.Flow.DstPort, payload) {
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "infra_port"},
@@ -122,7 +127,9 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		} else {
 			s.nonQuicFixedHits++
 		}
-		bidirQuic := s.quicFixedDirC && s.quicFixedDirS && s.pkts >= 3
+		// Require >=6 consecutive Fixed-Bit=1 packets even when bidirectional (0.5^6 = 1.56%)
+		// and >=7 when unidirectional (0.78%) so Salamander cannot bypass UDP 443 on a 12.5% roll.
+		bidirQuic := s.quicFixedDirC && s.quicFixedDirS && s.pkts >= 6
 		if !s.quicDecryptedAny && s.quicFixedBitHits == s.pkts && (bidirQuic || s.pkts >= 7) {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,

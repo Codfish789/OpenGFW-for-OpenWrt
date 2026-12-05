@@ -162,6 +162,8 @@ const (
 	dnsTypeA     uint16 = 1
 	dnsTypeCNAME uint16 = 5
 	dnsTypeAAAA  uint16 = 28
+	dnsTypeSVCB  uint16 = 64
+	dnsTypeHTTPS uint16 = 65
 )
 
 type dnsWireQuestion struct {
@@ -170,11 +172,12 @@ type dnsWireQuestion struct {
 }
 
 type dnsWireRR struct {
-	Name  string
-	Type  uint16
-	TTL   uint32
-	IP    net.IP
-	CNAME string
+	Name    string
+	Type    uint16
+	TTL     uint32
+	IP      net.IP
+	HintIPs []net.IP
+	CNAME   string
 }
 
 type dnsWireMessage struct {
@@ -326,6 +329,56 @@ func parseDNSWire(raw []byte) (dnsWireMessage, bool) {
 			if cname, _, okCN := readDNSWireName(raw, rdataStart); okCN {
 				rr.CNAME = cname
 			}
+		case dnsTypeSVCB, dnsTypeHTTPS:
+			// RFC 9460 SVCB/HTTPS RR: SvcPriority(2) + TargetName(uncompressed) + SvcParams(key(2),len(2),val)...
+			// Extract ipv4hint (key=4) and ipv6hint (key=6) so modern browser/iOS HTTPS RRs bind IPs!
+			if rdLen >= 3 {
+				endRD := rdataStart + rdLen
+				p := rdataStart + 2 // skip SvcPriority
+				// Skip uncompressed TargetName labels within rdata bounds.
+				validName := true
+				for p < endRD {
+					l := int(raw[p])
+					p++
+					if l == 0 {
+						break
+					}
+					if (l&0xC0) != 0 || p+l > endRD {
+						validName = false
+						break
+					}
+					p += l
+				}
+				if validName {
+					for p+4 <= endRD && len(rr.HintIPs) < 16 {
+						k := binary.BigEndian.Uint16(raw[p : p+2])
+						vl := int(binary.BigEndian.Uint16(raw[p+2 : p+4]))
+						p += 4
+						if p+vl > endRD {
+							break
+						}
+						switch k {
+						case 4: // ipv4hint: multiples of 4 bytes
+							if vl > 0 && vl%4 == 0 {
+								for off4 := 0; off4 < vl && len(rr.HintIPs) < 16; off4 += 4 {
+									ip := make(net.IP, 4)
+									copy(ip, raw[p+off4:p+off4+4])
+									rr.HintIPs = append(rr.HintIPs, ip)
+								}
+							}
+						case 6: // ipv6hint: multiples of 16 bytes
+							if vl > 0 && vl%16 == 0 {
+								for off6 := 0; off6 < vl && len(rr.HintIPs) < 16; off6 += 16 {
+									ip := make(net.IP, 16)
+									copy(ip, raw[p+off6:p+off6+16])
+									rr.HintIPs = append(rr.HintIPs, ip)
+								}
+							}
+						}
+						p += vl
+					}
+				}
+			}
 		}
 		msg.Answers = append(msg.Answers, rr)
 		off = rdataStart + rdLen
@@ -469,6 +522,30 @@ func decodeDNSAndFeedIntel(raw []byte, dir pkganalyzer.Direction, ctx pkganalyze
 			}
 		case dnsTypeCNAME:
 			ap["cname"] = strings.TrimSuffix(rr.CNAME, ".")
+		case dnsTypeSVCB, dnsTypeHTTPS:
+			if len(rr.HintIPs) > 0 {
+				_, authorized := validOwners[name]
+				ttlVal := rr.TTL
+				if ttlVal == 0 {
+					ttlVal = 300
+				}
+				for _, hip := range rr.HintIPs {
+					ipStr := hip.String()
+					resolvedIPStrs = append(resolvedIPStrs, ipStr)
+					if authorized {
+						ipCopy := append(net.IP(nil), hip...)
+						validatedIPs = append(validatedIPs, ipCopy)
+						validatedIPStrs = append(validatedIPStrs, ipStr)
+						ownerIPs[name] = append(ownerIPs[name], ipCopy)
+						if prev, ok := ownerTTL[name]; !ok || ttlVal < prev {
+							ownerTTL[name] = ttlVal
+						}
+						if ttlVal < minTTL {
+							minTTL = ttlVal
+						}
+					}
+				}
+			}
 		}
 		answers = append(answers, ap)
 	}

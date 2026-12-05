@@ -2,6 +2,7 @@
 #
 # Supported actions:
 #   allow  - Accept flow and offload to kernel fast-path
+#   audit  - Log / observe without blocking or routing
 #   block  - Drop / TCP RST flow permanently
 #   drop   - Drop single UDP packet
 #   modify - Rewrite UDP payload (e.g., dns_rewrite)
@@ -237,7 +238,7 @@
   log: true
   expr: ssh.detected == true
 
-# Example: DNS sinkhole rewrite for blocked domains
+# Example: DNS sinkhole rewrite for blocked domains (match inbound QR=1 responses in-place)
 - name: sinkhole-example-domain
   enabled: false
   protocol: dns
@@ -249,7 +250,7 @@
       a: "0.0.0.0"
       aaaa: "::"
       ttl: 60
-  expr: domain_match(dns.qname, "*.blocked.example")
+  expr: dns.qr == true && domain_match(dns.qname, "*.blocked.example")
 
 # Example: Zero-reconnect Pre-Route DNS-to-PBR using V2Ray geosite.dat / geoip.dat
 # When enabled, resolved IPs are pre-inserted into wan2's kernel set on DNS reply

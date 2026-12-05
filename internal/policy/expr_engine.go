@@ -397,7 +397,7 @@ func CompileWithOptions(
 			}
 		}
 
-		if cr.hasAction && (cr.action == protocol.ActionRoute || cr.action == protocol.ActionAllow) {
+		if cr.hasAction && (cr.action == protocol.ActionRoute || cr.action == protocol.ActionAllow || cr.action == protocol.ActionBlock || cr.action == protocol.ActionDrop) {
 			if isPreRouteEligible(visitor.ids, visitor.members) {
 				cr.preRouteEligible = true
 				if cr.action == protocol.ActionRoute {

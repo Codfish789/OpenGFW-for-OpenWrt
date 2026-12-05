@@ -91,13 +91,16 @@ func (a *Analyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStream {
 }
 
 type udpStream struct {
-	ctx               pkganalyzer.Context
-	pkts              int
-	totalBytes        int
-	maxBytes          int
-	sawC2S            bool
-	sawS2C            bool
-	steamCandidateC2S bool
+	ctx                 pkganalyzer.Context
+	pkts                int
+	totalBytes          int
+	maxBytes            int
+	sawC2S              bool
+	sawS2C              bool
+	kcpCandidateC2S     bool
+	raknetCandidateC2S  bool
+	steamCandidateC2S   bool
+	discordCandidateC2S bool
 }
 
 func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
@@ -132,7 +135,9 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 		}
 	}
 
-	// 2. Wire-level game protocol signatures.
+	// 2. Wire-level game protocol signatures — ALL require bidirectional C2S+S2C confirmation
+	//    so a single forged client packet prepended to a UDP proxy can NEVER trigger
+	//    allow-game-accelerators and permanently offload the flow!
 	// Guard against VLESS/VMess mKCP (header=none) masquerading as game KCP:
 	// genuine gaming KCP uses compact tick frames (<= 650B) or moderate entropy, whereas
 	// overseas proxy mKCP tunnels blast >= 850B high-entropy (>= 6.6) bulk frames.
@@ -140,27 +145,35 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 		isProxyMKCP := len(payload) >= 850 && tlsanalyzer.ShannonEntropy(payload[24:]) >= 6.6 &&
 			(s.ctx.Intel == nil || !s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP))
 		if !isProxyMKCP {
+			if dir == pkganalyzer.DirClientToServer {
+				s.kcpCandidateC2S = true
+			} else if s.kcpCandidateC2S {
+				return &protocol.PropUpdate{
+					Op: protocol.UpdateReplace,
+					Props: protocol.Props{
+						"detected": true,
+						"vendor":   "kcp_game",
+						"category": "game_protocol",
+						"reason":   "kcp_wire_bidir_header",
+					},
+				}, true
+			}
+		}
+	}
+	if IsRakNet(payload) {
+		if dir == pkganalyzer.DirClientToServer {
+			s.raknetCandidateC2S = true
+		} else if s.raknetCandidateC2S {
 			return &protocol.PropUpdate{
 				Op: protocol.UpdateReplace,
 				Props: protocol.Props{
 					"detected": true,
-					"vendor":   "kcp_game",
+					"vendor":   "raknet",
 					"category": "game_protocol",
-					"reason":   "kcp_wire_header",
+					"reason":   "raknet_bidir_magic",
 				},
 			}, true
 		}
-	}
-	if IsRakNet(payload) {
-		return &protocol.PropUpdate{
-			Op: protocol.UpdateReplace,
-			Props: protocol.Props{
-				"detected": true,
-				"vendor":   "raknet",
-				"category": "game_protocol",
-				"reason":   "raknet_magic",
-			},
-		}, true
 	}
 	if IsSteamOrSourceUDP(payload) {
 		// Require bidirectional confirmation (client query + server 0xFFFFFFFF response) before
@@ -181,15 +194,19 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 		}
 	}
 	if IsDiscordVoiceDiscovery(payload) {
-		return &protocol.PropUpdate{
-			Op: protocol.UpdateReplace,
-			Props: protocol.Props{
-				"detected": true,
-				"vendor":   "discord_voice",
-				"category": "game_voice",
-				"reason":   "discord_ip_discovery",
-			},
-		}, true
+		if dir == pkganalyzer.DirClientToServer {
+			s.discordCandidateC2S = true
+		} else if s.discordCandidateC2S {
+			return &protocol.PropUpdate{
+				Op: protocol.UpdateReplace,
+				Props: protocol.Props{
+					"detected": true,
+					"vendor":   "discord_voice",
+					"category": "game_voice",
+					"reason":   "discord_bidir_ip_discovery",
+				},
+			}, true
+		}
 	}
 
 	// Track low-MTU symmetric bidirectional gaming flow shape (observable for rules).

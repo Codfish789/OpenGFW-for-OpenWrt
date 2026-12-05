@@ -64,13 +64,22 @@ type ClientHelloInfo struct {
 
 // ServerHelloInfo holds parsed fields and JA4S fingerprint from a TLS ServerHello.
 type ServerHelloInfo struct {
-	LegacyVersion   uint16
-	SelectedVersion uint16
-	SessionID       []byte
-	CipherSuite     uint16
-	Extensions      []uint16
-	ALPN            string
-	JA4S            string
+	LegacyVersion       uint16
+	SelectedVersion     uint16
+	SessionID           []byte
+	CipherSuite         uint16
+	Extensions          []uint16
+	ALPN                string
+	JA4S                string
+	IsHelloRetryRequest bool
+}
+
+// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") magic Server Random.
+var tlsHelloRetryRequestRandom = [32]byte{
+	0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+	0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+	0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+	0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 }
 
 // SupportsTLS13 reports whether the ClientHello advertises TLS 1.3 (0x0304).
@@ -260,6 +269,9 @@ func ParseServerHello(b []byte) (ServerHelloInfo, bool) {
 		return info, false
 	}
 	pos += 2
+	if bytes.Equal(b[pos:pos+32], tlsHelloRetryRequestRandom[:]) {
+		info.IsHelloRetryRequest = true
+	}
 	pos += 32 // Server Random
 
 	sidLen := int(b[pos])
@@ -861,37 +873,43 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			s.sAsm.hsBuf = nil
 		} else if ready {
 			sh, ok := ParseServerHello(body)
-			s.sDone = true
-			s.sAsm.hsBuf = nil
-			if ok {
-				sidEcho := len(s.clientSID) > 0 && bytes.Equal(s.clientSID, sh.SessionID)
-				if s.ctx.Shared != nil {
-					st := &s.ctx.Shared.TLS
-					st.ServerHelloParsed = true
-					st.ServerTLS13 = sh.SelectedVersion == 0x0304
-					st.ServerSessionEcho = sidEcho
-					st.ServerCipher = sh.CipherSuite
-					st.JA4S = sh.JA4S
-					st.ServerHelloTime = now
-					if !st.ClientHelloTime.IsZero() {
-						st.HandshakeRTT = now.Sub(st.ClientHelloTime)
+			if ok && sh.IsHelloRetryRequest {
+				// RFC 8446 §4.1.3 HelloRetryRequest is NOT the final ServerHello; reset the
+				// handshake assembler to parse the genuine ServerHello that follows.
+				s.sAsm = handshakeRecordAssembler{}
+			} else {
+				s.sDone = true
+				s.sAsm.hsBuf = nil
+				if ok {
+					sidEcho := len(s.clientSID) > 0 && bytes.Equal(s.clientSID, sh.SessionID)
+					if s.ctx.Shared != nil {
+						st := &s.ctx.Shared.TLS
+						st.ServerHelloParsed = true
+						st.ServerTLS13 = sh.SelectedVersion == 0x0304
+						st.ServerSessionEcho = sidEcho
+						st.ServerCipher = sh.CipherSuite
+						st.JA4S = sh.JA4S
+						st.ServerHelloTime = now
+						if !st.ClientHelloTime.IsZero() {
+							st.HandshakeRTT = now.Sub(st.ClientHelloTime)
+						}
 					}
-				}
-				upd = &protocol.PropUpdate{
-					Op: protocol.UpdateMerge,
-					Props: protocol.Props{
-						"server_version":      fmt.Sprintf("0x%04x", sh.SelectedVersion),
-						"server_tls13":        sh.SelectedVersion == 0x0304,
-						"server_cipher":       fmt.Sprintf("0x%04x", sh.CipherSuite),
-						"server_session_echo": sidEcho,
-						"ja4s":                sh.JA4S,
-						"resp": protocol.Props{
-							"ja4s":     sh.JA4S,
-							"tls13":    sh.SelectedVersion == 0x0304,
-							"cipher":   fmt.Sprintf("0x%04x", sh.CipherSuite),
-							"sid_echo": sidEcho,
+					upd = &protocol.PropUpdate{
+						Op: protocol.UpdateMerge,
+						Props: protocol.Props{
+							"server_version":      fmt.Sprintf("0x%04x", sh.SelectedVersion),
+							"server_tls13":        sh.SelectedVersion == 0x0304,
+							"server_cipher":       fmt.Sprintf("0x%04x", sh.CipherSuite),
+							"server_session_echo": sidEcho,
+							"ja4s":                sh.JA4S,
+							"resp": protocol.Props{
+								"ja4s":     sh.JA4S,
+								"tls13":    sh.SelectedVersion == 0x0304,
+								"cipher":   fmt.Sprintf("0x%04x", sh.CipherSuite),
+								"sid_echo": sidEcho,
+							},
 						},
-					},
+					}
 				}
 			}
 		}

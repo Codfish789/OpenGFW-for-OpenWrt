@@ -518,8 +518,12 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 		t.Fatalf("Raw KCP packet must be exempted from UDP FET")
 	}
 	gaKCP := ga.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 22101}, Intel: hub})
-	if u, _ := gaKCP.Feed(pkganalyzer.DirClientToServer, kcpPkt); u == nil || u.Props.String("vendor") != "kcp_game" {
-		t.Fatalf("expected kcp_game detection, got %+v", u)
+	// Single C2S packet alone must NOT immediately exempt (anti-1-packet-spoof hardening).
+	if u, _ := gaKCP.Feed(pkganalyzer.DirClientToServer, kcpPkt); u != nil && u.Props.Bool("detected") {
+		t.Fatalf("single C2S KCP packet must require bidirectional confirmation, got %+v", u)
+	}
+	if u, _ := gaKCP.Feed(pkganalyzer.DirServerToClient, kcpPkt); u == nil || u.Props.String("vendor") != "kcp_game" {
+		t.Fatalf("expected kcp_game detection on bidirectional KCP exchange, got %+v", u)
 	}
 
 	rakPkt := append([]byte{0x05}, []byte{0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78}...)
@@ -758,12 +762,29 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 	_, _ = rand.Read(q1rttA)
 	_, _ = rand.Read(q1rttB)
 	qHs[0] = 0xE0 | (qHs[0] & 0x0F)    // QUIC Long Header Handshake (Fixed Bit 0x40 set)
+	binary.BigEndian.PutUint32(qHs[1:5], 0x00000001)
 	q1rttA[0] = 0x40 | (q1rttA[0] & 0x3F) // QUIC 1-RTT Short Header (Fixed Bit 0x40 set)
 	q1rttB[0] = 0x40 | (q1rttB[0] & 0x3F)
-	_, _ = hyQuic443.Feed(pkganalyzer.DirServerToClient, qHs)
-	_, _ = hyQuic443.Feed(pkganalyzer.DirClientToServer, q1rttA)
-	if u, d := hyQuic443.Feed(pkganalyzer.DirServerToClient, q1rttB); !d || u == nil || u.Props.Bool("detected") {
-		t.Fatalf("RFC 9000 QUIC Handshake+1RTT on UDP:443 falsely triggered Hysteria2 Salamander: done=%v upd=%+v", d, u)
+	var hyUpd *protocol.PropUpdate
+	var hyDone bool
+	for _, p := range []struct {
+		dir pkganalyzer.Direction
+		b   []byte
+	}{
+		{pkganalyzer.DirServerToClient, qHs},
+		{pkganalyzer.DirClientToServer, q1rttA},
+		{pkganalyzer.DirServerToClient, q1rttB},
+		{pkganalyzer.DirClientToServer, q1rttA},
+		{pkganalyzer.DirServerToClient, q1rttB},
+		{pkganalyzer.DirClientToServer, q1rttA},
+	} {
+		hyUpd, hyDone = hyQuic443.Feed(p.dir, p.b)
+		if hyDone {
+			break
+		}
+	}
+	if !hyDone || hyUpd == nil || hyUpd.Props.Bool("detected") {
+		t.Fatalf("RFC 9000 QUIC Handshake+1RTT on UDP:443 falsely triggered Hysteria2 Salamander: done=%v upd=%+v", hyDone, hyUpd)
 	}
 
 	// 15. Anti-FP: Public DoH resolver (223.5.5.5:443) must NOT trigger Trojan TLS-in-TLS.

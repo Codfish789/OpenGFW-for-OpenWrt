@@ -309,3 +309,31 @@ func TestCompileWithClassifierPrunesUnusedAnalyzers(t *testing.T) {
 		}
 	}
 }
+
+func TestPreRouteBlockedDomainStoppedByHigherPriorityBlockRule(t *testing.T) {
+	specs := []RuleSpec{
+		{
+			Name:   "block-bad-sub",
+			Action: "block",
+			Expr:   `tls != nil && domain_match(tls.sni, "blocked.openai.com")`,
+		},
+		{
+			Name:        "route-openai",
+			Action:      "route",
+			RouteTarget: "wan2",
+			Expr:        `tls != nil && domain_match(tls.sni, "*.openai.com")`,
+		},
+	}
+	eng, err := Compile(specs, analyzers.DefaultRegistry(), nil, nil, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	meta := protocol.FlowMeta{SrcIP: net.ParseIP("192.168.1.50"), DstPort: 443, Proto: protocol.ProtoTCP}
+	dstIP := net.ParseIP("198.51.100.10")
+	if dec := eng.EvaluatePreRouteDomain(meta, "blocked.openai.com", dstIP); dec.Action != protocol.ActionBlock || dec.RouteTarget != "" {
+		t.Fatalf("higher-priority block rule must prevent DNS pre-routing, got %+v", dec)
+	}
+	if dec := eng.EvaluatePreRouteDomain(meta, "api.openai.com", dstIP); dec.Action != protocol.ActionRoute || dec.RouteTarget != "wan2" {
+		t.Fatalf("allowed subdomain should still pre-route to wan2, got %+v", dec)
+	}
+}

@@ -35,8 +35,23 @@ func (m *DNSRewriteModifier) Compile(args map[string]any) (pkgmod.UDPModifier, e
 			return nil, fmt.Errorf("dns_rewrite: invalid IPv6 address %q", v)
 		}
 	}
-	if v, ok := args["ttl"].(int); ok && v > 0 {
-		ttl = uint32(v)
+	switch v := args["ttl"].(type) {
+	case int:
+		if v > 0 {
+			ttl = uint32(v)
+		}
+	case int64:
+		if v > 0 {
+			ttl = uint32(v)
+		}
+	case uint32:
+		if v > 0 {
+			ttl = v
+		}
+	case float64:
+		if v > 0 {
+			ttl = uint32(v)
+		}
 	}
 	if ip4 == nil && ip6 == nil {
 		ip4 = net.IPv4zero.To4()
