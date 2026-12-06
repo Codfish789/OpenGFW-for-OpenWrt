@@ -109,8 +109,8 @@ func isKnownTCPProtocol(b []byte) bool {
 	if len(b) < 3 {
 		return true
 	}
-	// TLS record header: ContentType 0x14..0x17, Major 0x03, Minor 0x00..0x04
-	if b[0] >= 0x14 && b[0] <= 0x17 && b[1] == 0x03 && b[2] <= 0x04 {
+	// TLS record header: RFC 8446 §5.1 accepts any 0x03xx legacy_record_version.
+	if b[0] >= 0x14 && b[0] <= 0x17 && b[1] == 0x03 {
 		return true
 	}
 	// HTTP/1.x & HTTP/2 preface
@@ -176,8 +176,12 @@ func isKnownUDPProtocol(b []byte) bool {
 	if len(b) >= 16 && bytes.Equal(b[:8], []byte{0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80}) {
 		return true
 	}
-	// BitTorrent Mainline DHT KRPC bencoded dictionary (d1:ad2:id... / d1:rd2:id...)
-	if len(b) >= 12 && (bytes.HasPrefix(b, []byte("d1:")) || bytes.HasPrefix(b, []byte("d2:"))) {
+	// BitTorrent Mainline DHT KRPC bencoded dictionary (must end in 'e' and carry KRPC keys)
+	if len(b) >= 24 && b[len(b)-1] == 'e' &&
+		(bytes.HasPrefix(b, []byte("d1:ad2:id20:")) ||
+			bytes.HasPrefix(b, []byte("d1:rd2:id20:")) ||
+			bytes.HasPrefix(b, []byte("d1:el")) ||
+			(bytes.HasPrefix(b, []byte("d1:")) && bytes.Contains(b[:minInt(len(b), 32)], []byte("1:y1:")))) {
 		return true
 	}
 	// BitTorrent uTP (BEP-29) SYN/STATE header
@@ -188,10 +192,13 @@ func isKnownUDPProtocol(b []byte) bool {
 	if len(b) >= 38 && bytes.HasPrefix(b, []byte{0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac}) {
 		return true
 	}
-	// QUIC v1 / v2 / draft-29+ Long Header (bit7=1, bit6=1)
-	if (b[0]&0xC0) == 0xC0 && len(b) >= 5 {
+	// QUIC v1 / v2 / draft-29+ Long Header (support RFC 9287 Fixed-Bit Greasing on v1/v2)
+	if (b[0]&0x80) == 0x80 && len(b) >= 5 {
 		v := uint32(b[1])<<24 | uint32(b[2])<<16 | uint32(b[3])<<8 | uint32(b[4])
-		if v == 0x00000001 || v == 0x6b3343cf || (v&0xffffff00) == 0xff000000 || (v&0x0f0f0f0f) == 0x0a0a0a0a {
+		if v == 0x00000001 || v == 0x6b3343cf {
+			return true
+		}
+		if (b[0]&0x40) == 0x40 && ((v&0xffffff00) == 0xff000000 || (v&0x0f0f0f0f) == 0x0a0a0a0a) {
 			return true
 		}
 	}
@@ -203,16 +210,14 @@ func isKnownUDPProtocol(b []byte) bool {
 	if len(b) >= 20 && b[4] == 0x21 && b[5] == 0x12 && b[6] == 0xa4 && b[7] == 0x42 {
 		return true
 	}
-	// WireGuard & Cloudflare WARP handshake / data (handled by dedicated WireGuard analyzer)
+	// Standard WireGuard handshake / data (reserved bytes [1:4] == 0; Cloudflare WARP handled by vpn analyzer)
 	if b[0] >= 1 && b[0] <= 4 && b[1] == 0 && b[2] == 0 && b[3] == 0 {
 		return true
 	}
-	if (b[0] == 1 && len(b) == 148) || (b[0] == 2 && len(b) == 92) {
-		return true
-	}
-	// OpenVPN classic/tls-auth/tls-crypt HARD_RESET handshakes (compact 14..128B, key_id=0;
+	// OpenVPN classic/tls-auth/tls-crypt HARD_RESET handshakes (compact 14..128B, key_id=0, non-zero session ID;
 	// handled by dedicated OpenVPN analyzer; tls-crypt-v2 is additionally protected in classifier).
-	if len(b) >= 14 && len(b) <= 128 && (b[0]&0x07) == 0 {
+	if len(b) >= 14 && len(b) <= 128 && (b[0]&0x07) == 0 &&
+		(b[1]|b[2]|b[3]|b[4]|b[5]|b[6]|b[7]|b[8]) != 0 {
 		op := b[0] >> 3
 		if op == 1 || op == 2 || op == 7 || op == 8 {
 			return true
@@ -616,6 +621,8 @@ type udpStream struct {
 	ctx              pkganalyzer.Context
 	pkts             int
 	highEntHits      int
+	knownHits        int
+	infraHits        int
 	quicShortHdrHits int
 	totalBytes       int
 	maxPktLen        int
@@ -646,14 +653,6 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			}, true
 		}
 	}
-	// Exempt verified infrastructure UDP protocols (validates wire framing on 123/500/4500/5353
-	// so proxy tunnels on those ports cannot bypass DPI).
-	if IsLikelyInfraUDP(s.ctx.Flow.DstPort, payload) {
-		return &protocol.PropUpdate{
-			Op:    protocol.UpdateReplace,
-			Props: protocol.Props{"yes": false, "reason": "infra_port"},
-		}, true
-	}
 	if dir == pkganalyzer.DirClientToServer {
 		s.sawClient = true
 	} else {
@@ -661,6 +660,35 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	}
 	if s.sawClient && s.sawServer {
 		s.bidirectional = true
+	}
+	// Exempt verified infrastructure UDP protocols. For DNS/DHCP/SNMP (53/67/68/161) exit
+	// immediately; for NTP/IKE/mDNS (123/500/4500/5353) require bidirectional or multi-packet
+	// confirmation so a single spoofed client decoy cannot blind UDP-FET on those ports.
+	if IsLikelyInfraUDP(s.ctx.Flow.DstPort, payload) {
+		switch s.ctx.Flow.DstPort {
+		case 53, 67, 68, 161:
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "reason": "infra_port"},
+			}, true
+		default:
+			s.infraHits++
+			if (s.infraHits >= 2 && s.bidirectional) || s.infraHits >= 3 {
+				return &protocol.PropUpdate{
+					Op:    protocol.UpdateReplace,
+					Props: protocol.Props{"yes": false, "reason": "infra_port"},
+				}, true
+			}
+			return nil, false
+		}
+	}
+	// Once Stage-1 QUIC analyzer decrypted a valid QUIC Initial on this flow, let QUIC/Hysteria2/TUIC
+	// decide instead of UDP-FET flagging subsequent 1-RTT frames (including RFC 9287 bit-greased frames).
+	if s.ctx.Shared != nil && s.ctx.Shared.QUIC.InitialDecrypted {
+		return &protocol.PropUpdate{
+			Op:    protocol.UpdateReplace,
+			Props: protocol.Props{"yes": false, "suspect": false, "known": true, "reason": "quic_initial_decrypted"},
+		}, true
 	}
 
 	s.pkts++
@@ -675,9 +703,12 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			Props: protocol.Props{"yes": false, "suspect": false, "known": true, "reason": reason},
 		}, true
 	}
-	// RFC 9000 QUIC 1-RTT Short Header invariant on UDP 443: bit7=0, bit6=1 (0x40..0x7F).
-	// Require 6 consecutive packets (vs 3) so random Salamander ciphertext cannot bypass by chance!
-	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 && (payload[0]&0xC0) == 0x40 {
+	// RFC 9000 / RFC 9287 QUIC 1-RTT Short Header invariant on UDP 443:
+	// Standard QUIC sets bit7=0, bit6=1 (0x40..0x7F); RFC 9287 Fixed-Bit Greasing on major CDNs
+	// randomizes bit6 while preserving bit7=0 (Form=0). Require 6 consecutive packets.
+	isCDN := s.ctx.Intel != nil && s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)
+	if s.ctx.Flow.DstPort == 443 && len(payload) >= 16 &&
+		((payload[0]&0xC0) == 0x40 || (isCDN && (payload[0]&0x80) == 0)) {
 		s.quicShortHdrHits++
 		if s.pkts >= 6 && s.quicShortHdrHits == s.pkts {
 			return &protocol.PropUpdate{
@@ -690,10 +721,16 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	if m.IsFullyEncrypted {
 		s.highEntHits++
 	} else if m.KnownProtocol {
-		return &protocol.PropUpdate{
-			Op:    protocol.UpdateReplace,
-			Props: protocol.Props{"yes": false, "known": true},
-		}, true
+		// Require bidirectional confirmation (2 packets) or >=3 known-protocol packets before
+		// closing UDP-FET so a single forged client decoy (STUN/DTLS/DHT/OpenVPN/etc.) cannot
+		// disable detection for subsequent obfuscated proxy packets.
+		s.knownHits++
+		if (s.knownHits >= 2 && s.bidirectional) || s.knownHits >= 3 {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "known": true},
+			}, true
+		}
 	}
 
 	// Confirm UDP FET once at least 3 packets show full encryption.

@@ -105,21 +105,22 @@ func TestDNSCacheAndSNIConsistency(t *testing.T) {
 		t.Fatalf("expected DNS-verified hoyoverse IP to be exempted, got matched=%v vendor=%q", matched, vendor)
 	}
 
-	// 9. Same-provider Cloud/CDN GeoDNS correlation (Microsoft Azure vs non-CloudFront VPS).
+	// 9. Same-provider Cloud/CDN GeoDNS correlation (dedicated first-party Microsoft edge vs Azure VM / VPS).
 	msEntry := &verifyEntry{
-		ips:       map[string]struct{}{"20.184.175.6": {}},
-		prefixes:  map[string]struct{}{"20.184.0.0/16": {}},
+		ips:       map[string]struct{}{"13.107.42.14": {}},
+		prefixes:  map[string]struct{}{"13.107.42.0/24": {}},
 		providers: map[string]struct{}{"microsoft": {}},
 	}
 	if !matchVerifyEntry(msEntry, net.ParseIP("52.123.128.14")) {
-		t.Fatalf("expected same-provider Microsoft Azure IP 52.123.128.14 to match ecs.office.com")
+		t.Fatalf("expected dedicated Microsoft FrontDoor edge IP 52.123.128.14 to match microsoft entry")
 	}
-	if !matchVerifyEntry(msEntry, net.ParseIP("172.215.188.225")) {
-		t.Fatalf("expected same-provider Microsoft Azure IP 172.215.188.225 to match")
+	// Public Azure customer VM pool (20.0.0.0/8, 172.208.0.0/13) must NOT match first-party Microsoft SNIs.
+	if matchVerifyEntry(msEntry, net.ParseIP("172.215.188.225")) || matchVerifyEntry(msEntry, net.ParseIP("20.184.175.6")) {
+		t.Fatalf("public Azure customer VM IP must NOT match first-party Microsoft provider equivalence")
 	}
 	cfEntry := &verifyEntry{
 		ips:       map[string]struct{}{"13.35.58.97": {}},
-		prefixes:  map[string]struct{}{"13.35.0.0/16": {}},
+		prefixes:  map[string]struct{}{"13.35.58.0/24": {}},
 		providers: map[string]struct{}{"cloudfront": {}},
 	}
 	if !matchVerifyEntry(cfEntry, net.ParseIP("18.154.10.20")) {

@@ -193,11 +193,13 @@ func (s *obfsStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 	sawSH := false
 	sawCert := false
 	sawCCS := false
+	sawPostCCSHS := false
 	sawApp := false
 	pos := 0
 	for pos+5 <= len(s.sBuf) {
 		ct := s.sBuf[pos]
-		if s.sBuf[pos+1] != 0x03 || s.sBuf[pos+2] > 0x04 {
+		// RFC 8446 §5.1: accept any 0x03xx legacy_record_version.
+		if s.sBuf[pos+1] != 0x03 {
 			s.done = true
 			return nil, true
 		}
@@ -208,12 +210,27 @@ func (s *obfsStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 		payload := s.sBuf[pos+5 : pos+5+recLen]
 		switch ct {
 		case 0x16:
-			if len(payload) > 0 {
-				switch payload[0] {
-				case 0x02:
-					sawSH = true
-				case 0x0b:
-					sawCert = true
+			if sawCCS {
+				// Legitimate RFC 5077 TLS 1.2 session-ticket resumption sends an encrypted
+				// Finished handshake record (0x16) after ChangeCipherSpec; simple-obfs does not.
+				sawPostCCSHS = true
+			} else {
+				// Walk ALL coalesced handshake messages inside this TLS 0x16 record so a
+				// Certificate (0x0b) packed behind ServerHello (0x02) is never missed.
+				hp := 0
+				for hp+4 <= len(payload) {
+					hsType := payload[hp]
+					hsLen := int(payload[hp+1])<<16 | int(payload[hp+2])<<8 | int(payload[hp+3])
+					switch hsType {
+					case 0x02:
+						sawSH = true
+					case 0x0b:
+						sawCert = true
+					}
+					if hp+4+hsLen > len(payload) {
+						break
+					}
+					hp += 4 + hsLen
 				}
 			}
 		case 0x14:
@@ -223,7 +240,7 @@ func (s *obfsStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 		}
 		pos += 5 + recLen
 	}
-	if sawCert {
+	if sawCert || sawPostCCSHS {
 		s.done = true
 		return nil, true
 	}
@@ -313,7 +330,7 @@ func (s *torStream) feedLocal(dir pkganalyzer.Direction, data []byte) {
 			return
 		}
 		ct := (*buf)[0]
-		if (ct != 0x14 && ct != 0x15 && ct != 0x16 && ct != 0x17) || (*buf)[1] != 0x03 || (*buf)[2] > 0x04 {
+		if (ct != 0x14 && ct != 0x15 && ct != 0x16 && ct != 0x17) || (*buf)[1] != 0x03 {
 			s.notTLS = true
 			return
 		}
@@ -553,7 +570,7 @@ func (s *mtprotoStream) scanServerRecords(data []byte) (*protocol.PropUpdate, bo
 			return nil, false
 		}
 		ct := s.sBuf[0]
-		if (ct != 0x14 && ct != 0x15 && ct != 0x16 && ct != 0x17) || s.sBuf[1] != 0x03 || s.sBuf[2] > 0x04 {
+		if (ct != 0x14 && ct != 0x15 && ct != 0x16 && ct != 0x17) || s.sBuf[1] != 0x03 {
 			s.done = true
 			return nil, true
 		}
@@ -590,7 +607,7 @@ func (s *mtprotoStream) scanServerRecords(data []byte) (*protocol.PropUpdate, bo
 }
 
 func (s *mtprotoStream) scanClientRecords(data []byte) (*protocol.PropUpdate, bool) {
-	if len(s.cBuf)+len(data) > 4096 {
+	if len(s.cBuf)+len(data) > 8192 {
 		s.done = true
 		return nil, true
 	}
@@ -610,7 +627,7 @@ func (s *mtprotoStream) scanClientRecords(data []byte) (*protocol.PropUpdate, bo
 			return nil, false
 		}
 		ct := s.cBuf[0]
-		if (ct != 0x14 && ct != 0x15 && ct != 0x16 && ct != 0x17) || s.cBuf[1] != 0x03 || s.cBuf[2] > 0x04 {
+		if (ct != 0x14 && ct != 0x15 && ct != 0x16 && ct != 0x17) || s.cBuf[1] != 0x03 {
 			s.done = true
 			return nil, true
 		}

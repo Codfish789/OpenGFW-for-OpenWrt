@@ -37,7 +37,41 @@ func newEmptyAccessList() *accessList {
 	}
 }
 
-func compileAccessList(inline []string, filePath string) (*accessList, error) {
+func (h *Hub) blacklistIPGuard(raw string) error {
+	if h == nil {
+		return nil
+	}
+	if strings.Contains(raw, "/") {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return err
+		}
+		p = p.Masked()
+		if p.Bits() == 0 {
+			return fmt.Errorf("refusing catch-all CIDR %q in global blacklist", raw)
+		}
+		for _, lo := range []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1")} {
+			if p.Contains(lo) {
+				return fmt.Errorf("refusing blacklist CIDR %q covering loopback %s", raw, lo)
+			}
+		}
+		h.ifaceMu.RLock()
+		defer h.ifaceMu.RUnlock()
+		for ipStr := range h.localIfaceIPs {
+			if a, err := netip.ParseAddr(ipStr); err == nil && p.Contains(a.Unmap()) {
+				return fmt.Errorf("refusing blacklist CIDR %q covering router interface IP %s", raw, ipStr)
+			}
+		}
+		return nil
+	}
+	ip := net.ParseIP(raw)
+	if ip != nil && h.isRouterLocalIP(ip) {
+		return fmt.Errorf("refusing router/local IP %q in global blacklist", raw)
+	}
+	return nil
+}
+
+func compileAccessList(inline []string, filePath string, ipGuard func(string) error) (*accessList, error) {
 	al := newEmptyAccessList()
 
 	addOne := func(raw string) error {
@@ -79,6 +113,11 @@ func compileAccessList(inline []string, filePath string) (*accessList, error) {
 		}
 
 		if isIP {
+			if ipGuard != nil {
+				if err := ipGuard(entry); err != nil {
+					return err
+				}
+			}
 			if err := al.allIPs.Add(entry); err != nil {
 				return err
 			}
@@ -160,11 +199,11 @@ func (al *accessList) matchesDomain(dom string) bool {
 // ReloadAccessLists atomically reloads global whitelist and blacklist entries from
 // inline configuration and optional mixed IP/CIDR/domain files.
 func (h *Hub) ReloadAccessLists(whitelistEntries, blacklistEntries []string, whitelistFile, blacklistFile string) error {
-	wl, err := compileAccessList(whitelistEntries, whitelistFile)
+	wl, err := compileAccessList(whitelistEntries, whitelistFile, nil)
 	if err != nil {
 		return fmt.Errorf("compile whitelist: %w", err)
 	}
-	bl, err := compileAccessList(blacklistEntries, blacklistFile)
+	bl, err := compileAccessList(blacklistEntries, blacklistFile, h.blacklistIPGuard)
 	if err != nil {
 		return fmt.Errorf("compile blacklist: %w", err)
 	}
@@ -250,7 +289,10 @@ func (l *autoAccessLRU) put(key string, entry pkgintel.AutoListEntry, now time.T
 		l.ll.MoveToFront(elem)
 		return
 	}
-	// Evict expired tail items first, then oldest tail item in O(1) amortized.
+	if l.ll.Len() >= maxAutoListEntries {
+		// Sweep all expired entries before evicting live LRU entries.
+		l.sweepExpired(now)
+	}
 	for l.ll.Len() >= maxAutoListEntries {
 		back := l.ll.Back()
 		if back == nil {
@@ -350,22 +392,6 @@ func (h *Hub) AddAutoAccessIP(kind, scope string, ip net.IP, reason string, ttl 
 		if scope == "dst" && (h.IsPrivateOrLocal(ip) || h.IsKnownCDN(ip) || h.IsPublicDNSResolver(ip)) {
 			return false
 		}
-		if scope == "src" && h.IsWhitelistedIP(ip, nil) {
-			return false
-		}
-		if scope == "dst" && h.IsWhitelistedIP(nil, ip) {
-			return false
-		}
-	} else {
-		// Auto-whitelist must never override an admin's explicit static persistent blacklist!
-		h.listMu.RLock()
-		staticBL := h.blacklist
-		h.listMu.RUnlock()
-		if staticBL != nil {
-			if (scope == "src" && staticBL.matchesIP(ip, nil)) || (scope == "dst" && staticBL.matchesIP(nil, ip)) {
-				return false
-			}
-		}
 	}
 
 	now := time.Now()
@@ -376,8 +402,29 @@ func (h *Hub) AddAutoAccessIP(kind, scope string, ip net.IP, reason string, ttl 
 	ipStr := ip.String()
 	key := scope + ":" + ipStr
 
+	// Canonical lock ordering: listMu.RLock -> autoListMu.Lock prevents TOCTOU races
+	// between static/auto whitelist/blacklist checks and insertion.
+	h.listMu.RLock()
+	defer h.listMu.RUnlock()
 	h.autoListMu.Lock()
 	defer h.autoListMu.Unlock()
+
+	if kind == "blacklist" {
+		if h.whitelist != nil && ((scope == "src" && h.whitelist.matchesIP(ip, nil)) || (scope == "dst" && h.whitelist.matchesIP(nil, ip))) {
+			return false
+		}
+		if h.autoWhitelist != nil {
+			if e, ok := h.autoWhitelist.get(key); ok && !autoEntryExpired(e, now) {
+				return false
+			}
+		}
+	} else {
+		// Auto-whitelist must never override an admin's explicit static persistent blacklist!
+		if h.blacklist != nil && ((scope == "src" && h.blacklist.matchesIP(ip, nil)) || (scope == "dst" && h.blacklist.matchesIP(nil, ip))) {
+			return false
+		}
+	}
+
 	m := h.autoWhitelist
 	if kind == "blacklist" {
 		m = h.autoBlacklist

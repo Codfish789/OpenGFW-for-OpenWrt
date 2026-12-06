@@ -129,7 +129,9 @@ func (s *dnsTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data
 		return nil, true
 	}
 	*bufPtr = append(*bufPtr, data...)
-	var lastProps protocol.Props
+	var bestProps protocol.Props
+	var mergedQuestions []protocol.Props
+	bestPrio := -1
 	for msgs := 0; msgs < 8 && len(*bufPtr) >= 2; msgs++ {
 		msgLen := int(binary.BigEndian.Uint16((*bufPtr)[0:2]))
 		if msgLen < 12 || msgLen > 16384 {
@@ -144,12 +146,27 @@ func (s *dnsTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data
 		if props == nil {
 			return nil, true
 		}
-		lastProps = props
+		if qs, ok := props["questions"].([]protocol.Props); ok && len(qs) > 0 {
+			mergedQuestions = append(mergedQuestions, qs...)
+		}
+		prio := 0
+		if props.Bool("tunnel_detected") {
+			prio = 2
+		} else if props.Bool("tunnel_suspect") {
+			prio = 1
+		}
+		if prio >= bestPrio {
+			bestPrio = prio
+			bestProps = props
+		}
 	}
-	if lastProps == nil {
+	if bestProps == nil {
 		return nil, false
 	}
-	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: lastProps}, false
+	if len(mergedQuestions) > 0 {
+		bestProps["questions"] = mergedQuestions
+	}
+	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: bestProps}, false
 }
 
 func (s *dnsTCPStream) Close(_ bool) *protocol.PropUpdate {
@@ -554,18 +571,27 @@ func decodeDNSAndFeedIntel(raw []byte, dir pkganalyzer.Direction, ctx pkganalyze
 	//   1) Response flag QR=1 on port 53 in valid server->client direction
 	//   2) Trusted local/configured resolver OR matched prior outbound query (txid + qname)
 	//   3) CNAME-chain-validated owner/answer records ONLY
+	// When running inside the worker engine (ctx.Shared != nil), queue observations until
+	// Layer-3 policy allows the DNS packet so blocked/sinkholed DNS never poisons DNS-SNI intel.
 	if msg.QR && validRespDir && (trustedResolver || queryMatched) && ctx.Intel != nil && qname != "" && len(validatedIPs) > 0 {
 		recordOne := func(dom string, ips []net.IP, ttlSec uint32) {
+			obs := pkgintel.DNSObservation{
+				Domain:       dom,
+				IPs:          ips,
+				TTL:          time.Duration(ttlSec) * time.Second,
+				ClientIP:     clientIP,
+				ResolverIP:   resolverIP,
+				Trusted:      trustedResolver,
+				QueryMatched: queryMatched,
+			}
+			if ctx.Shared != nil {
+				if len(ctx.Shared.PendingDNSObservations) < 32 {
+					ctx.Shared.PendingDNSObservations = append(ctx.Shared.PendingDNSObservations, obs)
+				}
+				return
+			}
 			if scoped, ok := ctx.Intel.(pkgintel.ScopedDNSRecorder); ok {
-				scoped.RecordDNSObservation(pkgintel.DNSObservation{
-					Domain:       dom,
-					IPs:          ips,
-					TTL:          time.Duration(ttlSec) * time.Second,
-					ClientIP:     clientIP,
-					ResolverIP:   resolverIP,
-					Trusted:      trustedResolver,
-					QueryMatched: queryMatched,
-				})
+				scoped.RecordDNSObservation(obs)
 				return
 			}
 			ctx.Intel.RecordDNS(dom, ips, time.Duration(ttlSec)*time.Second)
@@ -635,11 +661,8 @@ func inspectDNSTunnelQuery(qname string) (baseZone string, maxLabel int, entropy
 	if len(q) < 42 {
 		return "", 0, 0, false
 	}
-	// Exempt reverse DNS, DKIM/DMARC/ACME, and well-known CDN/cloud token domains using anchored checks
+	// Exempt reverse DNS and well-known CDN/cloud token domains using anchored suffix checks
 	// so attackers cannot bypass detection by embedding a CDN string inside a subdomain label.
-	if strings.HasPrefix(q, "_dmarc.") || strings.HasPrefix(q, "_acme-challenge.") || strings.Contains(q, "._domainkey.") {
-		return "", 0, 0, false
-	}
 	for _, suf := range []string{
 		// Reverse DNS & local LAN service discovery
 		".in-addr.arpa", ".ip6.arpa", ".local", ".lan", ".home.arpa",
@@ -677,9 +700,23 @@ func inspectDNSTunnelQuery(qname string) (baseZone string, maxLabel int, entropy
 		}
 	}
 	baseZone = strings.Join(parts[len(parts)-baseLabels:], ".")
+	subLabels := parts[:len(parts)-baseLabels]
+	// Narrowly exempt genuine DMARC / ACME / DKIM service records without allowing attackers
+	// to prepend "_dmarc." / "_acme-challenge." / "._domainkey." to tunnel payloads.
+	if (subLabels[0] == "_dmarc" || subLabels[0] == "_acme-challenge") && len(subLabels) <= 2 {
+		if len(subLabels) == 1 || len(subLabels[1]) <= 24 {
+			return "", 0, 0, false
+		}
+	}
+	if len(subLabels) == 2 && subLabels[1] == "_domainkey" && len(subLabels[0]) <= 24 {
+		return "", 0, 0, false
+	}
+	if len(subLabels) == 3 && subLabels[1] == "_domainkey" && len(subLabels[0]) <= 24 && len(subLabels[2]) <= 24 {
+		return "", 0, 0, false
+	}
 	// Inspect subdomain labels (everything before baseZone).
 	var encodedBuf strings.Builder
-	for _, lbl := range parts[:len(parts)-baseLabels] {
+	for _, lbl := range subLabels {
 		if len(lbl) > maxLabel {
 			maxLabel = len(lbl)
 		}
@@ -690,7 +727,9 @@ func inspectDNSTunnelQuery(qname string) (baseZone string, maxLabel int, entropy
 		return baseZone, maxLabel, 0, false
 	}
 	entropy = tlsanalyzer.ShannonEntropy([]byte(sub))
-	if (maxLabel >= 32 && entropy >= 3.6) || (len(sub) >= 52 && maxLabel >= 24 && entropy >= 3.8) {
+	if (maxLabel >= 32 && entropy >= 3.6) ||
+		(len(sub) >= 52 && maxLabel >= 24 && entropy >= 3.8) ||
+		(len(sub) >= 48 && len(subLabels) >= 3 && maxLabel >= 12 && entropy >= 3.9) {
 		return baseZone, maxLabel, entropy, true
 	}
 	return baseZone, maxLabel, entropy, false
@@ -737,7 +776,7 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 		if s.reqDone {
 			return nil, s.resDone
 		}
-		if len(s.cBuf)+len(data) > 8192 {
+		if len(s.cBuf)+len(data) > 16384 {
 			return nil, true
 		}
 		s.cBuf = append(s.cBuf, data...)
@@ -782,9 +821,14 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 			version = parts[2]
 		}
 		headers := parseHTTPHeaders(lines[1:])
-		host := sanitizeHTTPHost(headers["host"])
-		if host == "" && method == "CONNECT" {
+		var host string
+		if method == "CONNECT" {
+			// RFC 9110 §9.3.6: CONNECT authority-form request-target defines the real target host;
+			// prefer it over Host: so forged Host headers cannot mask the proxied destination.
 			host = sanitizeHTTPHost(path)
+		}
+		if host == "" {
+			host = sanitizeHTTPHost(headers["host"])
 		}
 		upgrade := strings.ToLower(headers["upgrade"])
 		isWS := upgrade == "websocket"
@@ -852,7 +896,7 @@ func (s *httpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data [
 			return nil, s.reqDone
 		}
 	}
-	if len(s.sBuf)+len(data) > 8192 {
+	if len(s.sBuf)+len(data) > 16384 {
 		s.resDone = true
 		s.sBuf = nil
 		return nil, s.reqDone
@@ -944,6 +988,12 @@ func parseHTTPHeaders(lines []string) map[string]string {
 				continue
 			}
 			_, critical := securityCriticalHTTPHeaders[lk]
+			if lk == "host" {
+				// First Host header wins so trailing duplicate Host headers cannot smuggle a benign domain.
+				if _, exists := headers[lk]; exists {
+					continue
+				}
+			}
 			if len(headers) < 64 || critical {
 				headers[lk] = strings.TrimSpace(v)
 			}
@@ -1266,7 +1316,7 @@ func (s *socksStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data 
 				return nil, false
 			}
 			nMethods := int(s.cBuf[1])
-			if nMethods == 0 || nMethods > 8 {
+			if nMethods == 0 || nMethods > 255 {
 				return nil, true
 			}
 			if len(s.cBuf) < 2+nMethods {

@@ -328,7 +328,8 @@ func TestFETTrojanVPNAndClassicAnalyzers(t *testing.T) {
 		t.Fatalf("OpenVPN UDP not detected: %+v", ovUpd)
 	}
 
-	// IPsec IKEv2 over NAT-T 4500.
+	// IPsec IKEv2 over NAT-T 4500: unilateral client init must NOT confirm on its own;
+	// bidirectional server response echoing Initiator SPI + non-zero Responder SPI confirms.
 	ipsecAn := &vpn.IPsecAnalyzer{}
 	is := ipsecAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: pubIP, DstPort: 4500}})
 	ike := make([]byte, 4+28)
@@ -336,9 +337,18 @@ func TestFETTrojanVPNAndClassicAnalyzers(t *testing.T) {
 	ike[4+17] = 0x20 // IKEv2.0
 	ike[4+18] = 34   // IKE_SA_INIT
 	binary.BigEndian.PutUint32(ike[4+24:4+28], 28)
-	ipUpd, _ := is.Feed(pkganalyzer.DirClientToServer, ike)
-	if ipUpd == nil || !ipUpd.Props.Bool("detected") || !ipUpd.Props.Bool("nat_t") {
-		t.Fatalf("IPsec IKEv2 NAT-T not detected: %+v", ipUpd)
+	if uUni, dUni := is.Feed(pkganalyzer.DirClientToServer, ike); dUni || (uUni != nil && uUni.Props.Bool("detected")) {
+		t.Fatalf("unilateral client IKEv2 packet must not emit detected=true: done=%v upd=%+v", dUni, uUni)
+	}
+	ikeResp := make([]byte, 4+28)
+	binary.BigEndian.PutUint64(ikeResp[4:12], 0xDEADBEEFCAFEBABE)
+	binary.BigEndian.PutUint64(ikeResp[12:20], 0x0102030405060708)
+	ikeResp[4+17] = 0x20
+	ikeResp[4+18] = 34
+	binary.BigEndian.PutUint32(ikeResp[4+24:4+28], 28)
+	ipUpd, doneIKE := is.Feed(pkganalyzer.DirServerToClient, ikeResp)
+	if !doneIKE || ipUpd == nil || !ipUpd.Props.Bool("detected") || !ipUpd.Props.Bool("nat_t") {
+		t.Fatalf("bidirectional IPsec IKEv2 NAT-T not detected: done=%v upd=%+v", doneIKE, ipUpd)
 	}
 
 	// DNS analyzer live-populates intel.Hub on matched port-53 query + response
@@ -631,7 +641,7 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 		t.Fatalf("Segmented Trojan TLS-in-TLS not detected on second S2 record: done=%v upd=%+v", doneSecond, uSecond)
 	}
 
-	// 8. PPTP Control Connection after empty TCP SYN packet.
+	// 8. PPTP Control Connection after empty TCP SYN packet (bidirectional confirmation).
 	pptpSt := (&vpn.IPsecAnalyzer{}).NewTCPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{DstIP: vpsIP, DstPort: 1723}})
 	if _, d := pptpSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, nil); d {
 		t.Fatalf("PPTP analyzer terminated prematurely on empty TCP SYN")
@@ -639,9 +649,15 @@ func TestGameAcceleratorVsProxyZeroFalsePositives(t *testing.T) {
 	pptpPkt := make([]byte, 24)
 	binary.BigEndian.PutUint16(pptpPkt[0:2], 24)
 	binary.BigEndian.PutUint32(pptpPkt[4:8], 0x1a2b3c4d)
-	pptpUpd, donePPTP := pptpSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, pptpPkt)
+	if uUni, dUni := pptpSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, pptpPkt); dUni || (uUni != nil && uUni.Props.Bool("detected")) {
+		t.Fatalf("unilateral client PPTP packet must not emit detected=true: done=%v upd=%+v", dUni, uUni)
+	}
+	pptpResp := make([]byte, 24)
+	binary.BigEndian.PutUint16(pptpResp[0:2], 24)
+	binary.BigEndian.PutUint32(pptpResp[4:8], 0x1a2b3c4d)
+	pptpUpd, donePPTP := pptpSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, pptpResp)
 	if !donePPTP || pptpUpd == nil || !pptpUpd.Props.Bool("detected") || pptpUpd.Props.String("subtype") != "pptp" {
-		t.Fatalf("PPTP not detected after SYN: done=%v upd=%+v", donePPTP, pptpUpd)
+		t.Fatalf("bidirectional PPTP not detected after SYN: done=%v upd=%+v", donePPTP, pptpUpd)
 	}
 
 	// 9. Trojan TLS-in-TLS dual-record C2 (browser with large Cookie: 81B Finished + 480B HTTP GET).

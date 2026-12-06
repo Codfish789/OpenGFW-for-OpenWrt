@@ -77,21 +77,25 @@ type ipRecord struct {
 
 type verifyEntry struct {
 	ips       map[string]struct{}
-	prefixes  map[string]struct{} // /16 for IPv4 GeoDNS clusters, /48 for IPv6
-	providers map[string]struct{} // major cloud/CDN providers of the real upstream IPs
+	prefixes  map[string]struct{} // /24 for IPv4, /56 for IPv6
+	providers map[string]struct{} // verified multi-tenant edge/CDN providers only (no public IaaS VM pools)
 	hasV4     bool                // upstream returned at least one IPv4 A record
 	hasV6     bool                // upstream returned at least one IPv6 AAAA record
 	failed    bool                // negative cache entry to prevent repeat DoS queries
 	expiresAt time.Time
 }
 
+type verifyMatchTier uint8
+
+const (
+	verifyMatchNone verifyMatchTier = iota
+	verifyMatchProvider
+	verifyMatchPrefix
+	verifyMatchExact
+)
+
 type ptrEntry struct {
 	provider  string
-	expiresAt time.Time
-}
-
-type akamaiPoPEntry struct {
-	zones     map[string]struct{}
 	expiresAt time.Time
 }
 
@@ -151,7 +155,8 @@ type Hub struct {
 	cdnNets       []*net.IPNet
 	ifaceMu       sync.RWMutex
 	localIfaceIPs map[string]struct{} // router's own interface IPs (protected from blacklist_src lockout)
-	verifySem     chan struct{}       // caps concurrent upstream lookups to prevent worker-starvation DoS
+	verifySem     chan struct{}       // caps concurrent upstream SNI/PTR lookups
+	lookupSem     chan struct{}       // isolated concurrency cap for policy lookup() calls
 
 	dnsMu        sync.RWMutex
 	ipIndex      map[string]*ipRecord
@@ -165,15 +170,12 @@ type Hub struct {
 	ptrCache    map[string]*ptrEntry
 	ptrInflight map[string]struct{}
 
-	akamaiPoPMu    sync.RWMutex
-	akamaiPoPZones map[string]*akamaiPoPEntry
-
 	accelSessMu   sync.RWMutex
 	accelSessions map[string]accelSession
 
 	lookupMu       sync.RWMutex
 	lookupCache    map[string]*lookupEntry
-	lookupInflight map[string]*lookupWaiter
+	lookupInflight map[string]struct{}
 
 	hopMu       sync.Mutex
 	hopTrackers map[string]*hopTracker
@@ -187,9 +189,10 @@ type Hub struct {
 	endpointMu       sync.Mutex
 	endpointTrackers map[string]*endpointRiskEntry
 
-	epStatMu    sync.RWMutex
-	epStats     map[string]*epAggregateEntry
-	epSubnets24 map[string]*epSubnetEntry
+	epStatMu     sync.RWMutex
+	epStats      map[string]*epAggregateEntry
+	epSubnets24  map[string]*epSubnetEntry
+	srcSubnets24 map[string]*epSubnetEntry
 
 	dnsTunMu       sync.Mutex
 	dnsTunTrackers map[string]*dnsTunnelEntry
@@ -231,9 +234,35 @@ type lookupEntry struct {
 	expiresAt time.Time
 }
 
-type lookupWaiter struct {
-	done chan struct{}
-	ips  []string
+func buildIntelResolver(cfg config.IntelConfig, protectedDial DialFunc) *net.Resolver {
+	if !cfg.EnableUpstreamVerify {
+		return nil
+	}
+	upstream := strings.TrimSpace(cfg.UpstreamDNS)
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			target := address
+			if upstream != "" {
+				target = upstream
+			}
+			if protectedDial != nil {
+				return protectedDial(ctx, network, target)
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, target)
+		},
+	}
+}
+
+func buildCDNNets(extra []string) []*net.IPNet {
+	cdnNets := make([]*net.IPNet, 0, len(defaultSharedCDNCIDRs)+len(extra))
+	for _, c := range append(append([]string{}, defaultSharedCDNCIDRs...), extra...) {
+		if _, ipNet, err := net.ParseCIDR(c); err == nil {
+			cdnNets = append(cdnNets, ipNet)
+		}
+	}
+	return cdnNets
 }
 
 // NewHub constructs a bounded cross-layer intelligence hub.
@@ -248,7 +277,7 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		cfg.DNSMaxTTL = time.Hour
 	}
 	if cfg.VerifyTimeout <= 0 {
-		cfg.VerifyTimeout = 1200 * time.Millisecond
+		cfg.VerifyTimeout = 500 * time.Millisecond
 	}
 	if cfg.PortHopWindow <= 0 {
 		cfg.PortHopWindow = 60 * time.Second
@@ -260,68 +289,46 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		cfg.PortHopMaxTracked = 4096
 	}
 
-	cdnNets := make([]*net.IPNet, 0, len(defaultSharedCDNCIDRs)+len(cfg.SharedCDNCIDRs))
-	for _, c := range append(append([]string{}, defaultSharedCDNCIDRs...), cfg.SharedCDNCIDRs...) {
-		if _, ipNet, err := net.ParseCIDR(c); err == nil {
-			cdnNets = append(cdnNets, ipNet)
-		}
-	}
-
-	var res *net.Resolver
-	if cfg.EnableUpstreamVerify {
-		upstream := strings.TrimSpace(cfg.UpstreamDNS)
-		res = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-				target := address
-				if upstream != "" {
-					target = upstream
-				}
-				if protectedDial != nil {
-					return protectedDial(ctx, network, target)
-				}
-				var d net.Dialer
-				return d.DialContext(ctx, network, target)
-			},
-		}
-	}
+	cdnNets := buildCDNNets(cfg.SharedCDNCIDRs)
+	res := buildIntelResolver(cfg, protectedDial)
 
 	h := &Hub{
-		cfg:           cfg,
-		startedAt:     time.Now(),
-		protectedDial: protectedDial,
-		resolver:      res,
-		cdnNets:       cdnNets,
-		localIfaceIPs: discoverLocalInterfaceIPs(),
+		cfg:              cfg,
+		startedAt:        time.Now(),
+		protectedDial:    protectedDial,
+		resolver:         res,
+		cdnNets:          cdnNets,
+		localIfaceIPs:    discoverLocalInterfaceIPs(),
 		verifySem:        make(chan struct{}, 8),
+		lookupSem:        make(chan struct{}, 4),
 		ipIndex:          make(map[string]*ipRecord, 256),
 		dynCDNPrefix:     make(map[string]time.Time, 64),
 		verifyCache:      make(map[string]*verifyEntry, 128),
 		verifyInflight:   make(map[string]struct{}, 16),
 		ptrCache:         make(map[string]*ptrEntry, 128),
 		ptrInflight:      make(map[string]struct{}, 16),
-		akamaiPoPZones:   make(map[string]*akamaiPoPEntry, 64),
 		accelSessions:    make(map[string]accelSession, 32),
 		lookupCache:      make(map[string]*lookupEntry, 64),
-		lookupInflight:   make(map[string]*lookupWaiter, 16),
+		lookupInflight:   make(map[string]struct{}, 16),
 		hopTrackers:      make(map[string]*hopTracker, 128),
 		splitPairs:       make(map[string]splitPairObs, 64),
 		tlsSplitPairs:    make(map[string]tlsSplitObs, 64),
 		endpointTrackers: make(map[string]*endpointRiskEntry, 128),
 		epStats:          make(map[string]*epAggregateEntry, 256),
 		epSubnets24:      make(map[string]*epSubnetEntry, 128),
+		srcSubnets24:     make(map[string]*epSubnetEntry, 64),
+		ipLists:          make(map[string]*IPSet),
+		domainLists:      make(map[string]*DomainTrie),
+		geoLookupCache:   make(map[string]pkgintel.IPGeoInfo, 256),
+		whitelist:        newEmptyAccessList(),
+		blacklist:        newEmptyAccessList(),
+		accel:            newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
+		blocked:          make(map[string]pkgintel.BlockedEntry),
+		autoWhitelist:    newAutoAccessLRU(),
+		autoBlacklist:    newAutoAccessLRU(),
 		dnsTunTrackers:   make(map[string]*dnsTunnelEntry, 64),
 		fanoutTrackers:   make(map[string]*fanoutTracker, 64),
 		udpSockTrackers:  make(map[string]*fanoutTracker, 64),
-		ipLists:        make(map[string]*IPSet),
-		domainLists:    make(map[string]*DomainTrie),
-		geoLookupCache: make(map[string]pkgintel.IPGeoInfo, 256),
-		whitelist:      newEmptyAccessList(),
-		blacklist:     newEmptyAccessList(),
-		accel:         newGameAccelClassifier(cfg.AcceleratorDomains, cfg.AcceleratorCIDRs),
-		blocked:       make(map[string]pkgintel.BlockedEntry),
-		autoWhitelist: newAutoAccessLRU(),
-		autoBlacklist: newAutoAccessLRU(),
 	}
 	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)
 	_ = h.ReloadAccessLists(cfg.WhitelistEntries, cfg.BlacklistEntries, cfg.WhitelistFile, cfg.BlacklistFile)
@@ -490,11 +497,11 @@ func (h *Hub) PrepareConfigReload(cfg config.IntelConfig) (*ReloadSnapshot, erro
 		}
 		nextDom[name] = trie
 	}
-	wl, err := compileAccessList(cfg.WhitelistEntries, cfg.WhitelistFile)
+	wl, err := compileAccessList(cfg.WhitelistEntries, cfg.WhitelistFile, nil)
 	if err != nil {
 		return nil, err
 	}
-	bl, err := compileAccessList(cfg.BlacklistEntries, cfg.BlacklistFile)
+	bl, err := compileAccessList(cfg.BlacklistEntries, cfg.BlacklistFile, h.blacklistIPGuard)
 	if err != nil {
 		return nil, err
 	}
@@ -579,6 +586,35 @@ func (h *Hub) CommitConfigReload(snap *ReloadSnapshot) {
 	h.cfg.GeoSiteURL = strings.TrimSpace(snap.cfg.GeoSiteURL)
 	h.cfg.AcceleratorDomains = append([]string(nil), snap.cfg.AcceleratorDomains...)
 	h.cfg.AcceleratorCIDRs = append([]string(nil), snap.cfg.AcceleratorCIDRs...)
+	if snap.cfg.DNSCacheMaxEntries > 0 {
+		h.cfg.DNSCacheMaxEntries = snap.cfg.DNSCacheMaxEntries
+	}
+	if snap.cfg.DNSMinTTL > 0 {
+		h.cfg.DNSMinTTL = snap.cfg.DNSMinTTL
+	}
+	if snap.cfg.DNSMaxTTL > 0 {
+		h.cfg.DNSMaxTTL = snap.cfg.DNSMaxTTL
+	}
+	if snap.cfg.WarmupGrace >= 0 {
+		h.cfg.WarmupGrace = snap.cfg.WarmupGrace
+	}
+	if snap.cfg.VerifyTimeout > 0 {
+		h.cfg.VerifyTimeout = snap.cfg.VerifyTimeout
+	}
+	if snap.cfg.PortHopWindow > 0 {
+		h.cfg.PortHopWindow = snap.cfg.PortHopWindow
+	}
+	if snap.cfg.PortHopThreshold > 1 {
+		h.cfg.PortHopThreshold = snap.cfg.PortHopThreshold
+	}
+	if snap.cfg.PortHopMaxTracked > 0 {
+		h.cfg.PortHopMaxTracked = snap.cfg.PortHopMaxTracked
+	}
+	h.cfg.EnableUpstreamVerify = snap.cfg.EnableUpstreamVerify
+	h.cfg.UpstreamDNS = strings.TrimSpace(snap.cfg.UpstreamDNS)
+	h.cfg.SharedCDNCIDRs = append([]string(nil), snap.cfg.SharedCDNCIDRs...)
+	h.cdnNets = buildCDNNets(h.cfg.SharedCDNCIDRs)
+	h.resolver = buildIntelResolver(h.cfg, h.protectedDial)
 	h.listMu.Unlock()
 
 	h.geoLookupMu.Lock()
@@ -683,11 +719,20 @@ func (h *Hub) LookupGeoIP(ip net.IP) pkgintel.IPGeoInfo {
 	}
 	key := ip.String()
 	h.geoLookupMu.RLock()
-	if cached, ok := h.geoLookupCache[key]; ok {
-		h.geoLookupMu.RUnlock()
+	cached, ok := h.geoLookupCache[key]
+	h.geoLookupMu.RUnlock()
+	if ok {
+		// Compute dynamic game accelerator session status live so expired/newly learned
+		// accelerator sessions never return stale cached values.
+		if !cached.Private {
+			if matched, vendor := h.ClassifyGameAccelerator(ip, ""); matched {
+				cached.Accelerator = vendor
+			} else {
+				cached.Accelerator = ""
+			}
+		}
 		return cached
 	}
-	h.geoLookupMu.RUnlock()
 
 	info := pkgintel.IPGeoInfo{
 		IP:      key,
@@ -738,9 +783,6 @@ func (h *Hub) LookupGeoIP(ip net.IP) pkgintel.IPGeoInfo {
 		if h.IsPublicDNSResolver(ip) {
 			info.Categories = append(info.Categories, "PUBLIC_DNS")
 		}
-		if matched, vendor := h.ClassifyGameAccelerator(ip, ""); matched {
-			info.Accelerator = vendor
-		}
 	}
 
 	h.geoLookupMu.Lock()
@@ -756,6 +798,11 @@ func (h *Hub) LookupGeoIP(ip net.IP) pkgintel.IPGeoInfo {
 	}
 	h.geoLookupCache[key] = info
 	h.geoLookupMu.Unlock()
+	if !info.Private {
+		if matched, vendor := h.ClassifyGameAccelerator(ip, ""); matched {
+			info.Accelerator = vendor
+		}
+	}
 	return info
 }
 
@@ -766,18 +813,42 @@ func (h *Hub) MatchGeoSite(domain, tag string) bool {
 	return db.Match(domain, tag)
 }
 
-// LookupDNS performs a concurrency-bounded, singleflight-deduplicated, NFQUEUE-bypassed DNS lookup for policy rules.
+func (h *Hub) validateLookupDNSServer(raw string) (string, bool) {
+	srv := strings.TrimSpace(raw)
+	if srv == "" {
+		return "", true
+	}
+	host, portStr, err := net.SplitHostPort(srv)
+	if err != nil {
+		host = strings.Trim(srv, "[]")
+		portStr = "53"
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port != 53 {
+		return "", false
+	}
+	// Reject internal/link-local/multicast SSRF targets unless it is a trusted local DNS resolver.
+	if (ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsLoopback()) &&
+		!h.IsTrustedDNSResolver(ip) {
+		return "", false
+	}
+	return net.JoinHostPort(ip.String(), "53"), true
+}
+
+// LookupDNS performs a non-blocking cache lookup for policy rules and triggers an isolated
+// asynchronous singleflight refresh on cache miss so DPI workers NEVER stall on network I/O.
 func (h *Hub) LookupDNS(domain, dnsServer string) []string {
 	dom := normalizeDomain(domain)
 	if dom == "" {
 		return nil
 	}
-	srv := strings.TrimSpace(dnsServer)
-	if srv != "" {
-		if _, _, err := net.SplitHostPort(srv); err != nil {
-			// Handle bare IPv4, IPv6 literal (e.g. "2001:4860:4860::8888"), or hostname without port.
-			srv = net.JoinHostPort(strings.Trim(srv, "[]"), "53")
-		}
+	srv, okSrv := h.validateLookupDNSServer(dnsServer)
+	if !okSrv {
+		return nil
 	}
 	cacheKey := dom + "|" + srv
 
@@ -794,7 +865,6 @@ func (h *Hub) LookupDNS(domain, dnsServer string) []string {
 		return cp
 	}
 
-	// Singleflight deduplication so concurrent bursts for the same domain share one upstream query.
 	h.lookupMu.Lock()
 	if ent, ok = h.lookupCache[cacheKey]; ok && now.Before(ent.expiresAt) {
 		h.lookupMu.Unlock()
@@ -805,79 +875,78 @@ func (h *Hub) LookupDNS(domain, dnsServer string) []string {
 		copy(cp, ent.ips)
 		return cp
 	}
-	if waiter, busy := h.lookupInflight[cacheKey]; busy {
+	if _, busy := h.lookupInflight[cacheKey]; busy {
 		h.lookupMu.Unlock()
-		<-waiter.done
-		if len(waiter.ips) == 0 {
-			return nil
-		}
-		cp := make([]string, len(waiter.ips))
-		copy(cp, waiter.ips)
-		return cp
+		return nil
 	}
 	select {
-	case h.verifySem <- struct{}{}:
+	case h.lookupSem <- struct{}{}:
+		h.lookupInflight[cacheKey] = struct{}{}
 	default:
 		h.lookupMu.Unlock()
 		return nil
 	}
-	waiter := &lookupWaiter{done: make(chan struct{})}
-	h.lookupInflight[cacheKey] = waiter
 	h.lookupMu.Unlock()
 
-	defer func() {
-		h.lookupMu.Lock()
-		delete(h.lookupInflight, cacheKey)
-		h.lookupMu.Unlock()
-		close(waiter.done)
-		<-h.verifySem
-	}()
-
+	h.listMu.RLock()
 	timeout := h.cfg.VerifyTimeout
-	if timeout <= 0 || timeout > 500*time.Millisecond {
-		timeout = 500 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	baseRes := h.resolver
+	upstreamDNS := strings.TrimSpace(h.cfg.UpstreamDNS)
+	h.listMu.RUnlock()
 
-	res := h.resolver
-	if srv != "" || res == nil {
-		targetSrv := srv
-		if targetSrv == "" {
-			targetSrv = strings.TrimSpace(h.cfg.UpstreamDNS)
+	go func(targetDom, targetSrv, key string) {
+		defer func() {
+			h.lookupMu.Lock()
+			delete(h.lookupInflight, key)
+			h.lookupMu.Unlock()
+			<-h.lookupSem
+		}()
+		if timeout <= 0 {
+			timeout = 500 * time.Millisecond
 		}
-		res = &net.Resolver{
-			PreferGo: true,
-			Dial: func(dctx context.Context, network, address string) (net.Conn, error) {
-				dst := address
-				if targetSrv != "" {
-					dst = targetSrv
-				}
-				if h.protectedDial != nil {
-					return h.protectedDial(dctx, network, dst)
-				}
-				var d net.Dialer
-				return d.DialContext(dctx, network, dst)
-			},
+		if timeout > 2*time.Second {
+			timeout = 2 * time.Second
 		}
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
 
-	addrs, err := res.LookupIPAddr(ctx, dom)
-	if err != nil || len(addrs) == 0 {
-		h.storeLookupEntry(cacheKey, &lookupEntry{failed: true, expiresAt: now.Add(30 * time.Second)}, now)
-		return nil
-	}
-	ips := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		if a.IP != nil {
-			ips = append(ips, a.IP.String())
+		res := baseRes
+		if targetSrv != "" || res == nil {
+			dstSrv := targetSrv
+			if dstSrv == "" {
+				dstSrv = upstreamDNS
+			}
+			res = &net.Resolver{
+				PreferGo: true,
+				Dial: func(dctx context.Context, network, address string) (net.Conn, error) {
+					dst := address
+					if dstSrv != "" {
+						dst = dstSrv
+					}
+					if h.protectedDial != nil {
+						return h.protectedDial(dctx, network, dst)
+					}
+					var d net.Dialer
+					return d.DialContext(dctx, network, dst)
+				},
+			}
 		}
-	}
-	waiter.ips = ips
-	h.storeLookupEntry(cacheKey, &lookupEntry{ips: ips, expiresAt: now.Add(5 * time.Minute)}, now)
-	cp := make([]string, len(ips))
-	copy(cp, ips)
-	return cp
+		ts := time.Now()
+		addrs, err := res.LookupIPAddr(ctx, targetDom)
+		if err != nil || len(addrs) == 0 {
+			h.storeLookupEntry(key, &lookupEntry{failed: true, expiresAt: ts.Add(30 * time.Second)}, ts)
+			return
+		}
+		ips := make([]string, 0, len(addrs))
+		for _, a := range addrs {
+			if a.IP != nil {
+				ips = append(ips, a.IP.String())
+			}
+		}
+		h.storeLookupEntry(key, &lookupEntry{ips: ips, expiresAt: ts.Add(5 * time.Minute)}, ts)
+	}(dom, srv, cacheKey)
+
+	return nil
 }
 
 func (h *Hub) storeLookupEntry(key string, entry *lookupEntry, now time.Time) {
@@ -1440,11 +1509,14 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 	// Fast path 2: shared CDN pool (static Cloudflare/Fastly anycast OR dynamically learned
 	// multi-tenant CDN dstIP/prefix from local DNS). Trigger async upstream resolution on
 	// cache miss so spoofed non-CDN SNIs on CDN IPs are caught on subsequent checks.
+	h.listMu.RLock()
+	upstreamEnabled := h.cfg.EnableUpstreamVerify && h.resolver != nil
+	h.listMu.RUnlock()
 	if h.IsKnownCDN(dstIP) {
-		if h.cfg.EnableUpstreamVerify && h.resolver != nil {
+		if upstreamEnabled {
 			ent, ok := h.resolveVerifyEntry(dom, time.Now())
 			if ok && ent != nil && !ent.failed {
-				if !h.matchVerifyEntry(ent, dstIP) {
+				if h.matchVerifyEntryTier(ent, dstIP) == verifyMatchNone {
 					dstProv := h.cloudProviderForIP(dstIP)
 					if dstProv != "" {
 						if _, same := ent.providers[dstProv]; !same && len(ent.ips) > 0 {
@@ -1462,11 +1534,11 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 	// answer to mask a REALITY/SNI mismatch when upstream verify already proved mismatch!
 	for _, obs := range clientObs {
 		if domainsShareRegistrableOrMatch(dom, obs) {
-			if h.cfg.EnableUpstreamVerify && h.resolver != nil {
-				matched, verified := h.lookupUpstreamVerified(dom, dstIP)
+			if upstreamEnabled {
+				tier, verified := h.lookupUpstreamVerifiedTier(dom, dstIP)
 				if verified {
-					if matched {
-						return pkgintel.SNIConsistent, "upstream_verified"
+					if tier != verifyMatchNone {
+						return pkgintel.SNIConsistent, verifyTierReason(tier)
 					}
 					return pkgintel.SNIMismatch, "sni_ip_mismatch_upstream"
 				}
@@ -1483,18 +1555,20 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 	}
 	if len(observed) > 0 {
 		// Double-check upstream resolution of SNI in case it is a legitimate virtual-hosted alias.
-		if h.verifyAgainstUpstream(dom, dstIP) {
-			return pkgintel.SNIConsistent, "upstream_verified_alias"
+		if upstreamEnabled {
+			if tier, verified := h.lookupUpstreamVerifiedTier(dom, dstIP); verified && tier != verifyMatchNone {
+				return pkgintel.SNIConsistent, verifyTierReason(tier)
+			}
 		}
 		return pkgintel.SNIMismatch, "resolved_as_" + observed[0]
 	}
 
 	// No local DNS record for dstIP at all (bare-IP connection or bypassed DNS/DoH/HTTPDNS).
-	if h.cfg.EnableUpstreamVerify && h.resolver != nil {
-		matched, verified := h.lookupUpstreamVerified(dom, dstIP)
+	if upstreamEnabled {
+		tier, verified := h.lookupUpstreamVerifiedTier(dom, dstIP)
 		if verified {
-			if matched {
-				return pkgintel.SNIConsistent, "upstream_verified"
+			if tier != verifyMatchNone {
+				return pkgintel.SNIConsistent, verifyTierReason(tier)
 			}
 			// Upstream returned legitimate IPs for SNI, and dstIP is nowhere near them.
 			return pkgintel.SNIMismatch, "sni_ip_mismatch_upstream"
@@ -1504,22 +1578,27 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 	return pkgintel.SNIBareIP, "no_dns_record"
 }
 
-func (h *Hub) verifyAgainstUpstream(dom string, dstIP net.IP) bool {
-	if !h.cfg.EnableUpstreamVerify || h.resolver == nil {
-		return false
+func verifyTierReason(tier verifyMatchTier) string {
+	switch tier {
+	case verifyMatchExact:
+		return "upstream_exact"
+	case verifyMatchPrefix:
+		return "upstream_prefix"
+	case verifyMatchProvider:
+		return "upstream_provider"
+	default:
+		return "upstream_verified"
 	}
-	matched, verified := h.lookupUpstreamVerified(dom, dstIP)
-	return verified && matched
 }
 
-func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, verified bool) {
+func (h *Hub) lookupUpstreamVerifiedTier(dom string, dstIP net.IP) (tier verifyMatchTier, verified bool) {
 	now := time.Now()
 	entry, ok := h.resolveVerifyEntry(dom, now)
 	if !ok || entry == nil || entry.failed {
-		return false, false
+		return verifyMatchNone, false
 	}
-	if h.matchVerifyEntry(entry, dstIP) {
-		return true, true
+	if t := h.matchVerifyEntryTier(entry, dstIP); t != verifyMatchNone {
+		return t, true
 	}
 
 	// IP-family guard: if the client connected over IPv4 but upstream DNS returned ONLY
@@ -1527,28 +1606,28 @@ func (h *Hub) lookupUpstreamVerified(dom string, dstIP net.IP) (matched bool, ve
 	// different address family — leave unverified (SNIBareIP) instead.
 	isV4 := dstIP.To4() != nil
 	if (isV4 && !entry.hasV4) || (!isV4 && !entry.hasV6) {
-		return false, false
+		return verifyMatchNone, false
 	}
 
 	// Unforgeable destination PTR fallback: if upstream proved the SNI is hosted on a
 	// PTR-verifiable CDN (CloudFront/Akamai/Microsoft/Fastly/Cloudflare/Google) and the
 	// destination IP's reverse PTR belongs to that exact same CDN provider, treat it as
-	// consistent even if the CDN recently allocated a new edge prefix.
-	// On a cold PTR cache miss, return unverified (false, false) while the async PTR lookup
+	// provider-equivalent even if the CDN recently allocated a new edge prefix.
+	// On a cold PTR cache miss, return unverified (false) while the async PTR lookup
 	// completes instead of firing a premature SNIMismatch false positive!
 	if hasPTRVerifiableProvider(entry.providers) {
 		ptrProv, ptrReady := h.lookupPTRProviderReady(dstIP, now)
 		if !ptrReady {
-			return false, false
+			return verifyMatchNone, false
 		}
 		if ptrProv != "" {
 			if _, same := entry.providers[ptrProv]; same {
-				return true, true
+				return verifyMatchProvider, true
 			}
 		}
 	}
 
-	return false, true
+	return verifyMatchNone, true
 }
 
 func hasPTRVerifiableProvider(providers map[string]struct{}) bool {
@@ -1592,21 +1671,31 @@ func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool)
 	}
 	h.verifyMu.Unlock()
 
-	go func(targetDom string) {
+	h.listMu.RLock()
+	res := h.resolver
+	timeout := h.cfg.VerifyTimeout
+	h.listMu.RUnlock()
+	if res == nil {
+		return nil, false
+	}
+
+	go func(targetDom string, r *net.Resolver, to time.Duration) {
 		defer func() {
 			h.verifyMu.Lock()
 			delete(h.verifyInflight, targetDom)
 			h.verifyMu.Unlock()
 			<-h.verifySem
 		}()
-		timeout := h.cfg.VerifyTimeout
-		if timeout <= 0 || timeout > 500*time.Millisecond {
-			timeout = 500 * time.Millisecond
+		if to <= 0 {
+			to = 500 * time.Millisecond
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		if to > 2*time.Second {
+			to = 2 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), to)
 		defer cancel()
 		ts := time.Now()
-		addrs, err := h.resolver.LookupIPAddr(ctx, targetDom)
+		addrs, err := r.LookupIPAddr(ctx, targetDom)
 		if err != nil || len(addrs) == 0 {
 			h.storeVerifyEntry(targetDom, &verifyEntry{failed: true, expiresAt: ts.Add(30 * time.Second)}, ts)
 			return
@@ -1635,72 +1724,17 @@ func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool)
 			}
 		}
 		h.storeVerifyEntry(targetDom, built, ts)
-	}(dom)
+	}(dom, res, timeout)
 
 	return nil, false
 }
 
-func (h *Hub) recordAkamaiPoPZone(dstIP net.IP, dom string, now time.Time) bool {
-	zone := baseZone(dom)
-	if dstIP == nil || zone == "" {
-		return false
-	}
-	key := dstIP.String()
-	exp := now.Add(6 * time.Hour)
-
-	h.akamaiPoPMu.Lock()
-	defer h.akamaiPoPMu.Unlock()
-	if len(h.akamaiPoPZones) >= 2048 {
-		for k, v := range h.akamaiPoPZones {
-			if now.After(v.expiresAt) {
-				delete(h.akamaiPoPZones, k)
-			}
-		}
-		if len(h.akamaiPoPZones) >= 2048 {
-			dropped := 0
-			for k := range h.akamaiPoPZones {
-				delete(h.akamaiPoPZones, k)
-				dropped++
-				if dropped >= 256 {
-					break
-				}
-			}
-		}
-	}
-	ent, ok := h.akamaiPoPZones[key]
-	if !ok || now.After(ent.expiresAt) {
-		ent = &akamaiPoPEntry{zones: make(map[string]struct{}, 4)}
-		h.akamaiPoPZones[key] = ent
-	}
-	ent.zones[zone] = struct{}{}
-	ent.expiresAt = exp
-	if len(ent.zones) >= 2 {
-		return true
-	}
-	// Also detect ISP-embedded Akamai /24 edge clusters (e.g. 211.239.236.11 & .25 serving
-	// catalog.gamepass.com under a Korea game accelerator route): if >= 2 sibling IPs in the
-	// exact same /24 have served Akamai-backed domains, recognize the /24 edge cluster.
-	if p24 := peerPrefix24(dstIP); p24 != "" {
-		cKey := "cluster:" + p24
-		cent, cok := h.akamaiPoPZones[cKey]
-		if !cok || now.After(cent.expiresAt) {
-			cent = &akamaiPoPEntry{zones: make(map[string]struct{}, 4)}
-			h.akamaiPoPZones[cKey] = cent
-		}
-		cent.zones[key] = struct{}{}
-		cent.expiresAt = exp
-		return len(cent.zones) >= 2
-	}
-	return false
-}
-
-func (h *Hub) lookupPTRProvider(dstIP net.IP, now time.Time) string {
-	prov, _ := h.lookupPTRProviderReady(dstIP, now)
-	return prov
-}
-
 func (h *Hub) lookupPTRProviderReady(dstIP net.IP, now time.Time) (string, bool) {
-	if dstIP == nil || h.resolver == nil {
+	h.listMu.RLock()
+	res := h.resolver
+	timeout := h.cfg.VerifyTimeout
+	h.listMu.RUnlock()
+	if dstIP == nil || res == nil {
 		return "", true
 	}
 	key := dstIP.String()
@@ -1730,21 +1764,23 @@ func (h *Hub) lookupPTRProviderReady(dstIP net.IP, now time.Time) (string, bool)
 	}
 	h.ptrMu.Unlock()
 
-	go func(targetIP string) {
+	go func(targetIP string, r *net.Resolver, to time.Duration) {
 		defer func() {
 			h.ptrMu.Lock()
 			delete(h.ptrInflight, targetIP)
 			h.ptrMu.Unlock()
 			<-h.verifySem
 		}()
-		timeout := h.cfg.VerifyTimeout
-		if timeout <= 0 || timeout > 250*time.Millisecond {
-			timeout = 250 * time.Millisecond
+		if to <= 0 {
+			to = 250 * time.Millisecond
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		if to > time.Second {
+			to = time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), to)
 		defer cancel()
 
-		names, err := h.resolver.LookupAddr(ctx, targetIP)
+		names, err := r.LookupAddr(ctx, targetIP)
 		prov := ""
 		if err == nil {
 			for _, raw := range names {
@@ -1779,7 +1815,7 @@ func (h *Hub) lookupPTRProviderReady(dstIP net.IP, now time.Time) (string, bool)
 		}
 		h.ptrCache[targetIP] = &ptrEntry{provider: prov, expiresAt: ts.Add(ttl)}
 		h.ptrMu.Unlock()
-	}(key)
+	}(key, res, timeout)
 
 	return "", false
 }
@@ -1838,38 +1874,38 @@ func (h *Hub) storeVerifyEntry(dom string, entry *verifyEntry, now time.Time) {
 }
 
 func matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
-	return (*Hub)(nil).matchVerifyEntry(entry, dstIP)
+	return (*Hub)(nil).matchVerifyEntryTier(entry, dstIP) != verifyMatchNone
 }
 
-func (h *Hub) matchVerifyEntry(entry *verifyEntry, dstIP net.IP) bool {
+func (h *Hub) matchVerifyEntryTier(entry *verifyEntry, dstIP net.IP) verifyMatchTier {
 	if _, ok := entry.ips[dstIP.String()]; ok {
-		return true
+		return verifyMatchExact
 	}
 	if p := coarsePrefix(dstIP); p != "" {
 		if _, ok := entry.prefixes[p]; ok {
-			return true
+			return verifyMatchPrefix
 		}
 	}
-	// Same-provider GeoDNS rotation (e.g. ecs.office.com resolving 20.x while client hits 52.123.x
-	// or 172.215.x — BOTH belong to Microsoft Azure). A VPS IP (provider=="") borrowing
-	// fastcdn.hoyoverse.com (CloudFront) or www.microsoft.com (Akamai/Microsoft) will NEVER match!
+	// Same-provider dedicated CDN/edge GeoDNS rotation (excluding generic IaaS VM pools
+	// and regional ISP aggregates so a rented VPS IP can never spoof a first-party SNI).
 	if dstProv := h.cloudProviderForIP(dstIP); dstProv != "" {
 		if _, ok := entry.providers[dstProv]; ok {
-			return true
+			return verifyMatchProvider
 		}
 	}
-	return false
+	return verifyMatchNone
 }
 
 func coarsePrefix(ip net.IP) string {
 	if v4 := ip.To4(); v4 != nil {
-		// /16 absorbs ISP/CDN GeoDNS PoP rotation across sibling edge nodes.
-		masked := v4.Mask(net.CIDRMask(16, 32))
-		return masked.String() + "/16"
+		// /24 limits GeoDNS sibling matching to a single PoP edge cluster without exempting
+		// unrelated VPS tenants across a /16 hosting allocation.
+		masked := v4.Mask(net.CIDRMask(24, 32))
+		return masked.String() + "/24"
 	}
 	if v6 := ip.To16(); v6 != nil {
-		masked := v6.Mask(net.CIDRMask(48, 128))
-		return masked.String() + "/48"
+		masked := v6.Mask(net.CIDRMask(56, 128))
+		return masked.String() + "/56"
 	}
 	return ""
 }
@@ -2193,16 +2229,12 @@ func init() {
 			"2600:1400::/24", "2a02:26f0::/32",
 		}},
 		{"microsoft", []string{
-			"4.144.0.0/12", "4.192.0.0/10",
-			"13.64.0.0/11", "13.96.0.0/13", "13.104.0.0/14", "20.0.0.0/8",
-			"40.64.0.0/10", "48.192.0.0/10",
-			"51.104.0.0/13", "51.120.0.0/13", "51.136.0.0/13", "51.144.0.0/14",
-			"52.96.0.0/11", "52.120.0.0/14", "52.160.0.0/11",
-			"68.216.0.0/13", "74.224.0.0/11",
-			"131.253.0.0/16", "135.224.0.0/12", "150.171.0.0/16",
-			"172.160.0.0/11", "172.192.0.0/12", "172.208.0.0/13",
-			"204.79.197.0/24", "216.220.208.0/20",
-			"2603:1000::/24", "2620:1ec::/32",
+			// Dedicated Microsoft first-party edge / FrontDoor / M365 / Xbox Live prefixes ONLY.
+			// Public Azure customer VM allocations (20.0.0.0/8, 4.144.0.0/12, 4.192.0.0/10,
+			// 40.64.0.0/10, 48.192.0.0/10, 52.96.0.0/11, 172.160.0.0/11) are excluded so rented
+			// Azure proxy VMs can NEVER spoof microsoft.com / office.com SNIs.
+			"13.104.0.0/14", "52.120.0.0/14", "131.253.0.0/16", "150.171.0.0/16",
+			"204.79.197.0/24", "216.220.208.0/20", "2620:1ec::/32",
 		}},
 		{"google", []string{
 			"74.125.0.0/16", "142.250.0.0/15", "172.217.0.0/16", "173.194.0.0/16",
@@ -2231,40 +2263,27 @@ func (h *Hub) cloudProviderForIP(ip net.IP) string {
 			return entry.provider
 		}
 	}
-	// Use authoritative GeoIP ("cn") when loaded so coarse APNIC /10 fallback blocks
-	// never misclassify overseas JP/KR/HK/TW/SG/AU VPS IPs as china_domestic!
-	if h != nil {
-		if h.IsDomesticCN(ip) {
-			return "china_domestic"
-		}
-		return ""
-	}
-	if isDomesticChinaRelayIP(ip) {
+	// Domestic Mainland China multi-CDN GSLB rotation (e.g. Baidu/Tencent/Alibaba/ISP CN):
+	// returns provider-tier "china_domestic" (which Layer-0 domain whitelist strictly rejects
+	// since only exact DNS/upstream IP matches are trusted for whitelisting).
+	if h != nil && h.IsDomesticCN(ip) {
 		return "china_domestic"
 	}
 	return ""
 }
 
 func ipCloudProvider(ip net.IP) string {
-	if ip == nil {
-		return ""
-	}
-	for _, entry := range majorCloudProviders {
-		if entry.net.Contains(ip) {
-			return entry.provider
-		}
-	}
-	if isDomesticChinaRelayIP(ip) {
-		return "china_domestic"
-	}
-	return ""
+	return (*Hub)(nil).cloudProviderForIP(ip)
 }
 
 func (h *Hub) IsKnownCDN(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	for _, n := range h.cdnNets {
+	h.listMu.RLock()
+	cdnNets := h.cdnNets
+	h.listMu.RUnlock()
+	for _, n := range cdnNets {
 		if n.Contains(ip) {
 			return true
 		}
@@ -2487,14 +2506,6 @@ func (h *Hub) SweepExpired(now time.Time) {
 		}
 	}
 	h.ptrMu.Unlock()
-
-	h.akamaiPoPMu.Lock()
-	for k, e := range h.akamaiPoPZones {
-		if now.After(e.expiresAt) {
-			delete(h.akamaiPoPZones, k)
-		}
-	}
-	h.akamaiPoPMu.Unlock()
 
 	h.lookupMu.Lock()
 	for k, e := range h.lookupCache {

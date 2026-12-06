@@ -111,6 +111,11 @@ type SharedFlowState struct {
 	QUIC   SharedQUICState
 	Timing SharedTimingState
 
+	// PendingDNSObservations queues validated DNS answers from DNSAnalyzer until
+	// Layer-3 policy allows the DNS packet (preventing blocked/sinkholed DNS from
+	// poisoning the DNS-SNI cache).
+	PendingDNSObservations []intel.DNSObservation
+
 	lastPktUnixNano atomic.Int64
 	tlsSNISnap      atomic.Value // string
 	quicSNISnap     atomic.Value // string

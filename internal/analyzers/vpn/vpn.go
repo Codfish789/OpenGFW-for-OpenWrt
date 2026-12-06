@@ -4,12 +4,41 @@ package vpn
 
 import (
 	"encoding/binary"
+	"net"
+	"net/netip"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 )
+
+// Official Cloudflare WARP / MASQUE endpoint prefixes (IPv4 & IPv6).
+var cloudflareWARPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("162.159.192.0/24"),
+	netip.MustParsePrefix("162.159.193.0/24"),
+	netip.MustParsePrefix("162.159.195.0/24"),
+	netip.MustParsePrefix("188.114.96.0/22"),
+	netip.MustParsePrefix("2606:4700:d0::/48"),
+	netip.MustParsePrefix("2606:4700:d1::/48"),
+}
+
+func isCloudflareWARPIP(ip net.IP) bool {
+	if len(ip) == 0 {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range cloudflareWARPPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
 
 // ============================================================================
 // WireGuard Analyzer (UDP)
@@ -60,6 +89,10 @@ type wgStream struct {
 	// Per-direction mid-stream WireGuard / Cloudflare WARP transport data validation:
 	// independent C2S/S2C receiver_index and monotonic 8-byte LE counter tracking.
 	dataTrack [2]wgDataTrack
+	// Bidirectional handshake & Tailscale Disco confirmation tracking.
+	initSeen        bool
+	discoClientSeen bool
+	discoClientKey  [32]byte
 	// Cloudflare WARP initiation tracking (non-zero 3-byte client routing ID in p[1:4]).
 	warpInitSeen   bool
 	warpInitSender uint32
@@ -97,8 +130,12 @@ func isTailscaleDisco(p []byte) bool {
 
 // tryCloudflareWARP detects Cloudflare WARP WireGuard handshakes and mid-stream
 // transport data carrying a non-zero 3-byte client routing ID in header bytes [1:4].
-// WARP frequently runs on UDP 2408, 500, 1701, or 4500, so it runs before port skips.
+// Restricted to official Cloudflare WARP CIDRs so arbitrary proxy VPS endpoints cannot
+// spoof WARP to obtain category-vpn allow exemptions.
 func (s *wgStream) tryCloudflareWARP(dir pkganalyzer.Direction, p []byte) (upd *protocol.PropUpdate, done bool, handled bool) {
+	if !isCloudflareWARPIP(s.ctx.Flow.DstIP) {
+		return nil, false, false
+	}
 	if len(p) < 32 {
 		return nil, false, false
 	}
@@ -125,6 +162,7 @@ func (s *wgStream) tryCloudflareWARP(dir pkganalyzer.Direction, p []byte) (upd *
 					Op: protocol.UpdateReplace,
 					Props: protocol.Props{
 						"detected":      true,
+						"confirmed":     true,
 						"variant":       "cloudflare_warp",
 						"message_type":  wgTypeResp,
 						"stage":         "handshake_response",
@@ -161,6 +199,7 @@ func (s *wgStream) tryCloudflareWARP(dir pkganalyzer.Direction, p []byte) (upd *
 							Op: protocol.UpdateReplace,
 							Props: protocol.Props{
 								"detected":     true,
+								"confirmed":    true,
 								"variant":      "cloudflare_warp",
 								"message_type": wgTypeData,
 								"stage":        "transport_data",
@@ -186,7 +225,7 @@ func (s *wgStream) tryAmneziaWG(dir pkganalyzer.Direction, p []byte) (*protocol.
 		return nil, true
 	}
 	s.awgPkts++
-	if s.awgPkts > 24 {
+	if s.awgPkts > 32 {
 		return nil, true
 	}
 	// Skip confirmed RTP/SRTP/RTCP media streams & BitTorrent uTP so high-entropy video/P2P packets
@@ -199,28 +238,29 @@ func (s *wgStream) tryAmneziaWG(dir pkganalyzer.Direction, p []byte) (*protocol.
 	if fet.IsBitTorrentUTP(p) {
 		return nil, false
 	}
-	// AmneziaWG handshake padding S1/S2 is bounded to <= 150B per spec (init <= 298B, resp <= 242B),
-	// and real Noise_IKpsk2 + random prefix payloads exhibit high empirical Shannon entropy
-	// (>= 5.2 bits/byte even on 92B responses where theoretical max is log2(92) = 6.52 bits).
-	if len(p) < 92 || len(p) > 298 {
+	// AmneziaWG 1.0/1.5/2.0 handshake padding S1/S2 can exceed 150B (up to 512B covered here:
+	// init <= 660B, resp <= 604B), and real Noise_IKpsk2 + random prefix payloads exhibit high
+	// empirical Shannon entropy (>= 5.2 bits/byte even on 92B responses).
+	if len(p) < 92 || len(p) > 148+512 {
 		return nil, false
 	}
 	if tlsanalyzer.ShannonEntropy(p) < 5.2 {
 		return nil, false
 	}
-	// Skip QUIC Long Header (RFC 9000 v1 / v2), DTLS, STUN/TURN.
+	// Ignore QUIC Long Header (RFC 9000 v1 / v2), DTLS, STUN/TURN packets without permanently
+	// closing the stream on a single client decoy datagram.
 	if (p[0]&0x80) != 0 && len(p) >= 6 &&
 		((p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x01) ||
 			(p[1] == 0x6b && p[2] == 0x33 && p[3] == 0x43 && p[4] == 0xcf)) {
-		return nil, true
+		return nil, dir == pkganalyzer.DirServerToClient
 	}
 	if p[0] >= 0x14 && p[0] <= 0x17 && p[1] == 0xfe && (p[2] == 0xff || p[2] == 0xfd) {
-		return nil, true // DTLS
+		return nil, dir == pkganalyzer.DirServerToClient // DTLS
 	}
 	if len(p) >= 20 && p[4] == 0x21 && p[5] == 0x12 && p[6] == 0xa4 && p[7] == 0x42 {
-		return nil, true // STUN / TURN
+		return nil, dir == pkganalyzer.DirServerToClient // STUN / TURN
 	}
-	if dir == pkganalyzer.DirClientToServer && len(p) >= 148 && len(p) <= 148+150 {
+	if dir == pkganalyzer.DirClientToServer && len(p) >= 148 && len(p) <= 148+512 {
 		s1 := len(p) - 148
 		// Record exact AmneziaWG S1-prefixed sender_index (offset S1+4).
 		s.recordIndex(binary.LittleEndian.Uint32(p[s1+4:s1+8]), dir)
@@ -230,7 +270,7 @@ func (s *wgStream) tryAmneziaWG(dir pkganalyzer.Direction, p []byte) (*protocol.
 		}
 		return nil, false
 	}
-	if dir == pkganalyzer.DirServerToClient && len(p) >= 92 && len(p) <= 92+150 {
+	if dir == pkganalyzer.DirServerToClient && len(p) >= 92 && len(p) <= 92+512 {
 		s2 := len(p) - 92
 		isRTPLike := fet.IsLikelyRTPOrRTCP(p)
 		receiverAtS2 := binary.LittleEndian.Uint32(p[s2+8 : s2+12])
@@ -265,14 +305,31 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		}
 	}
 	if isTailscaleDisco(p) {
-		return &protocol.PropUpdate{
-			Op: protocol.UpdateReplace,
-			Props: protocol.Props{
-				"detected": true,
-				"variant":  "tailscale_disco",
-				"stage":    "disco_control",
-			},
-		}, true
+		// Require bidirectional Tailscale Disco exchange (client + server with distinct
+		// 32-byte node public keys) so a single forged client decoy packet cannot hijack
+		// category-vpn allow exemptions.
+		if dir == pkganalyzer.DirClientToServer {
+			s.discoClientSeen = true
+			copy(s.discoClientKey[:], p[6:38])
+			return nil, false
+		}
+		if dir == pkganalyzer.DirServerToClient && s.discoClientSeen {
+			var srvKey [32]byte
+			copy(srvKey[:], p[6:38])
+			if srvKey != s.discoClientKey {
+				return &protocol.PropUpdate{
+					Op: protocol.UpdateReplace,
+					Props: protocol.Props{
+						"detected":      true,
+						"confirmed":     true,
+						"bidirectional": true,
+						"variant":       "tailscale_disco",
+						"stage":         "disco_control",
+					},
+				}, true
+			}
+		}
+		return nil, false
 	}
 	if len(p) < 16 {
 		return s.tryAmneziaWG(dir, p)
@@ -294,9 +351,11 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 			return s.tryAmneziaWG(dir, p)
 		}
 		sender := binary.LittleEndian.Uint32(p[4:8])
+		s.initSeen = true
 		s.recordIndex(sender, dir)
 		props["stage"] = "handshake_initiation"
 		props["sender_index"] = sender
+		props["confirmed"] = false
 	case wgTypeResp:
 		if len(p) != 92 {
 			return s.tryAmneziaWG(dir, p)
@@ -305,17 +364,24 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		receiver := binary.LittleEndian.Uint32(p[8:12])
 		s.recordIndex(sender, dir)
 		props["stage"] = "handshake_response"
-		if s.warpInitSeen && receiver == s.warpInitSender {
+		if s.warpInitSeen && receiver == s.warpInitSender && isCloudflareWARPIP(s.ctx.Flow.DstIP) {
 			props["variant"] = "cloudflare_warp"
 			props["index_matched"] = true
+			props["confirmed"] = true
 		} else {
-			props["index_matched"] = s.matchesOppositeIndex(receiver, dir)
+			idxMatched := s.matchesOppositeIndex(receiver, dir)
+			if !idxMatched && dir == pkganalyzer.DirClientToServer {
+				return s.tryAmneziaWG(dir, p)
+			}
+			props["index_matched"] = idxMatched
+			props["confirmed"] = idxMatched
 		}
 	case wgTypeCookie:
-		if len(p) != 64 {
+		if len(p) != 64 || dir != pkganalyzer.DirServerToClient || !s.initSeen {
 			return s.tryAmneziaWG(dir, p)
 		}
 		props["stage"] = "cookie_reply"
+		props["confirmed"] = true
 	case wgTypeData:
 		if len(p) < 32 || len(p)%16 != 0 {
 			return s.tryAmneziaWG(dir, p)
@@ -323,10 +389,11 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 		receiver := binary.LittleEndian.Uint32(p[4:8])
 		ctr := binary.LittleEndian.Uint64(p[8:16])
 		matched := s.matchesOppositeIndex(receiver, dir)
+		confirmed := matched
 		if !matched {
 			// Per-direction mid-stream WireGuard transport data without prior handshake:
-			// require >=2 packets in the same direction with identical receiver_index
-			// and strictly monotonic 8-byte LE counter to prevent single-packet FPs.
+			// require >=2 packets per direction with identical receiver_index and strictly
+			// monotonic 8-byte LE counter; require BOTH directions for confirmed=true.
 			dIdx := 0
 			if dir == pkganalyzer.DirServerToClient {
 				dIdx = 1
@@ -349,17 +416,19 @@ func (s *wgStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.PropUpda
 			if dt.count < 2 {
 				return nil, false
 			}
+			confirmed = s.dataTrack[0].count >= 2 && s.dataTrack[1].count >= 2
 		}
 		props["stage"] = "transport_data"
 		props["index_matched"] = matched
+		props["confirmed"] = confirmed
 	default:
 		return s.tryAmneziaWG(dir, p)
 	}
 
 	s.invalid = 0
-	// Keep listening briefly after handshake_initiation so handshake_response can confirm
-	// index_matched (bounded by ByteLimit=16384); stop immediately on response/cookie/data.
-	done := msgType != wgTypeInit
+	// Keep listening after unilateral handshake_initiation or unidirectional mid-stream data
+	// so bidirectional server confirmation can set confirmed=true.
+	done := msgType != wgTypeInit && !(msgType == wgTypeData && !props.Bool("confirmed"))
 	return &protocol.PropUpdate{Op: protocol.UpdateReplace, Props: props}, done
 }
 
@@ -609,12 +678,15 @@ func (a *IPsecAnalyzer) NewTCPStream(ctx pkganalyzer.Context) pkganalyzer.TCPStr
 }
 
 type ipsecUDPStream struct {
-	ctx        pkganalyzer.Context
-	keepalives int
-	ztPkts     int
-	ztSeen     bool
-	ztCDst     [5]byte
-	ztCSrc     [5]byte
+	ctx            pkganalyzer.Context
+	keepalives     int
+	l2tpClientSeen bool
+	ikeClientSeen  bool
+	ikeInitSPI     uint64
+	ztPkts         int
+	ztSeen         bool
+	ztCDst         [5]byte
+	ztCSrc         [5]byte
 }
 
 func isZero5(b [5]byte) bool {
@@ -628,7 +700,8 @@ func (s *ipsecUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pr
 		return nil, s.keepalives > 4
 	}
 
-	// L2TPv2/v3 over UDP 1701: control bit + version 2 or 3 (+ length check when L-bit set).
+	// L2TPv2/v3 over UDP 1701: require bidirectional client+server control messages
+	// so a single forged client packet cannot trigger category-vpn allow exemptions.
 	if s.ctx.Flow.DstPort == 1701 && len(p) >= 12 {
 		ver := p[1] & 0x0F
 		if (p[0]&0x80) != 0 && (ver == 2 || ver == 3) {
@@ -637,15 +710,28 @@ func (s *ipsecUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pr
 				lengthOK = int(binary.BigEndian.Uint16(p[2:4])) == len(p)
 			}
 			if lengthOK {
-				return &protocol.PropUpdate{
-					Op:    protocol.UpdateReplace,
-					Props: protocol.Props{"detected": true, "subtype": "l2tp", "version": int(ver)},
-				}, true
+				if dir == pkganalyzer.DirClientToServer {
+					s.l2tpClientSeen = true
+					return nil, false
+				}
+				if dir == pkganalyzer.DirServerToClient && s.l2tpClientSeen {
+					return &protocol.PropUpdate{
+						Op: protocol.UpdateReplace,
+						Props: protocol.Props{
+							"detected":      true,
+							"confirmed":     true,
+							"bidirectional": true,
+							"subtype":       "l2tp",
+							"version":       int(ver),
+						},
+					}, true
+				}
 			}
 		}
 	}
 
 	// IKEv1 / IKEv2 (direct UDP 500 or NAT-T UDP 4500 with 4-byte zero Non-ESP marker).
+	// Require bidirectional Initiator SPI echo from server with non-zero Responder SPI.
 	buf := p
 	natT := false
 	if len(buf) >= 32 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0 {
@@ -658,17 +744,30 @@ func (s *ipsecUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pr
 		minVer := buf[17] & 0x0F
 		exch := buf[18]
 		ikeLen := binary.BigEndian.Uint32(buf[24:28])
-		nonZeroSPI := binary.BigEndian.Uint64(buf[0:8]) != 0
-		if nonZeroSPI && int(ikeLen) == len(buf) && ((majVer == 1 && minVer == 0 && (exch == 2 || exch == 4)) || (majVer == 2 && minVer == 0 && (exch == 34 || exch == 35))) {
-			return &protocol.PropUpdate{
-				Op: protocol.UpdateReplace,
-				Props: protocol.Props{
-					"detected": true,
-					"subtype":  "ike",
-					"version":  int(majVer),
-					"nat_t":    natT,
-				},
-			}, true
+		initSPI := binary.BigEndian.Uint64(buf[0:8])
+		respSPI := binary.BigEndian.Uint64(buf[8:16])
+		validIKE := initSPI != 0 && int(ikeLen) == len(buf) &&
+			((majVer == 1 && minVer == 0 && (exch == 2 || exch == 4)) ||
+				(majVer == 2 && minVer == 0 && (exch == 34 || exch == 35)))
+		if validIKE {
+			if dir == pkganalyzer.DirClientToServer {
+				s.ikeClientSeen = true
+				s.ikeInitSPI = initSPI
+				return nil, false
+			}
+			if dir == pkganalyzer.DirServerToClient && s.ikeClientSeen && initSPI == s.ikeInitSPI && respSPI != 0 {
+				return &protocol.PropUpdate{
+					Op: protocol.UpdateReplace,
+					Props: protocol.Props{
+						"detected":      true,
+						"confirmed":     true,
+						"bidirectional": true,
+						"subtype":       "ike",
+						"version":       int(majVer),
+						"nat_t":         natT,
+					},
+				}, true
+			}
 		}
 	}
 
@@ -709,40 +808,77 @@ func (s *ipsecUDPStream) Feed(dir pkganalyzer.Direction, p []byte) (*protocol.Pr
 func (s *ipsecUDPStream) Close(_ bool) *protocol.PropUpdate { return nil }
 
 type pptpTCPStream struct {
-	ctx pkganalyzer.Context
-	buf []byte
+	ctx        pkganalyzer.Context
+	buf        []byte
+	sBuf       []byte
+	clientSeen bool
 }
 
 func (s *pptpTCPStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byte) (*protocol.PropUpdate, bool) {
 	if skip != 0 {
 		return nil, true
 	}
-	if dir != pkganalyzer.DirClientToServer || len(data) == 0 {
+	if len(data) == 0 {
 		return nil, false
 	}
-	s.buf = append(s.buf, data...)
-	if len(s.buf) < 12 {
+	if !s.clientSeen {
+		if dir != pkganalyzer.DirClientToServer {
+			return nil, false
+		}
+		if len(s.buf)+len(data) > 1024 {
+			s.buf = nil
+			return nil, true
+		}
+		s.buf = append(s.buf, data...)
+		if len(s.buf) < 12 {
+			return nil, false
+		}
+		// PPTP Control Connection (RFC 2637): valid length (12..1024), Magic Cookie 0x1A2B3C4D
+		// at bytes 4..8, and either standard PPTP port 1723 or strict Control Message Type == 1 & CtrlType 1..15.
+		msgLen := binary.BigEndian.Uint16(s.buf[0:2])
+		msgType := binary.BigEndian.Uint16(s.buf[2:4])
+		ctrlType := binary.BigEndian.Uint16(s.buf[8:10])
+		if binary.BigEndian.Uint32(s.buf[4:8]) == 0x1a2b3c4d &&
+			msgLen >= 12 && msgLen <= 1024 &&
+			(s.ctx.Flow.DstPort == 1723 || (msgType == 1 && ctrlType >= 1 && ctrlType <= 15)) {
+			s.clientSeen = true
+			s.buf = nil
+			return nil, false
+		}
+		s.buf = nil
+		return nil, true
+	}
+
+	// Wait for bidirectional server PPTP Start-Control-Connection-Reply carrying magic 0x1A2B3C4D.
+	if dir != pkganalyzer.DirServerToClient {
 		return nil, false
 	}
-	// PPTP Control Connection (RFC 2637): valid length (12..1024), Magic Cookie 0x1A2B3C4D
-	// at bytes 4..8, and either standard PPTP port 1723 or strict Control Message Type == 1 & CtrlType 1..15.
-	msgLen := binary.BigEndian.Uint16(s.buf[0:2])
-	msgType := binary.BigEndian.Uint16(s.buf[2:4])
-	ctrlType := binary.BigEndian.Uint16(s.buf[8:10])
-	if binary.BigEndian.Uint32(s.buf[4:8]) == 0x1a2b3c4d &&
+	if len(s.sBuf)+len(data) > 1024 {
+		s.sBuf = nil
+		return nil, true
+	}
+	s.sBuf = append(s.sBuf, data...)
+	if len(s.sBuf) < 12 {
+		return nil, false
+	}
+	msgLen := binary.BigEndian.Uint16(s.sBuf[0:2])
+	msgType := binary.BigEndian.Uint16(s.sBuf[2:4])
+	ctrlType := binary.BigEndian.Uint16(s.sBuf[8:10])
+	if binary.BigEndian.Uint32(s.sBuf[4:8]) == 0x1a2b3c4d &&
 		msgLen >= 12 && msgLen <= 1024 &&
 		(s.ctx.Flow.DstPort == 1723 || (msgType == 1 && ctrlType >= 1 && ctrlType <= 15)) {
-		s.buf = nil
+		s.sBuf = nil
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
-			Props: protocol.Props{"detected": true, "subtype": "pptp"},
+			Props: protocol.Props{"detected": true, "confirmed": true, "bidirectional": true, "subtype": "pptp"},
 		}, true
 	}
-	s.buf = nil
+	s.sBuf = nil
 	return nil, true
 }
 
 func (s *pptpTCPStream) Close(_ bool) *protocol.PropUpdate {
 	s.buf = nil
+	s.sBuf = nil
 	return nil
 }

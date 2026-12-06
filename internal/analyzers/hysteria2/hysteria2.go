@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	maxObservePackets = 12
+	maxObservePackets = 16
 	detectedThreshold = 70
 	suspectThreshold  = 45
 )
@@ -58,6 +58,7 @@ type stream struct {
 	maxDatagramSize  uint64
 	sniConsistency   pkgintel.SNIConsistency
 	sniDetail        string
+	pendingVerify    bool
 	exemptTracker    fet.UDPExemptTracker
 }
 
@@ -138,6 +139,16 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		}
 	}
 
+	// Deferred 1-RTT async DNS re-verification for QUIC flows that saw SNIBareIP on packet #1.
+	if s.pendingVerify && s.quicParsed {
+		upd, done := s.finalizeQUIC()
+		if done || s.pkts >= maxObservePackets {
+			s.pendingVerify = false
+			return upd, true
+		}
+		return upd, false
+	}
+
 	// Path A: Consume Stage-1 SharedFlowState.QUIC (zero redundant decryption) or decrypt inline.
 	if dir == pkganalyzer.DirClientToServer && !s.quicParsed {
 		if s.ctx.Shared != nil && s.ctx.Shared.QUIC.InitialDecrypted {
@@ -155,7 +166,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 						break
 					}
 				}
-				return s.finalizeQUIC(), true
+				return s.finalizeQUIC()
 			}
 			// Fragmented Post-Quantum QUIC Initial (e.g. X25519MLKEM768) still waiting for packet #2:
 			// NEVER fall through to fet.AnalyzeUDP() where KnownProtocol would prematurely kill detection!
@@ -181,7 +192,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 						break
 					}
 				}
-				return s.finalizeQUIC(), true
+				return s.finalizeQUIC()
 			}
 			// Wait cleanly for subsequent QUIC Initial fragments (fixes 2-packet PQ Hysteria 2 bug!).
 			return nil, s.pkts >= maxObservePackets
@@ -214,16 +225,18 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		return s.emit(), true
 	}
 	if s.ctx.Flow.DstPort == 443 {
-		// On UDP:443, require >= 2 packets clearing RFC 9000 QUIC Fixed Bit (0x40) before
-		// firing Salamander so normal HTTP/3 QUIC handshakes/0-RTT/1-RTT never false-positive.
-		if s.salamanderHits >= 4 && s.nonQuicFixedHits >= 2 {
+		// On UDP:443, require >= 2 packets clearing RFC 9000 QUIC Fixed Bit (0x40) AND
+		// exclude verified shared CDNs (which legally use RFC 9287 Fixed-Bit greasing)
+		// before firing Salamander so HTTP/3 QUIC handshakes/greasing never false-positive.
+		if s.salamanderHits >= 4 && s.nonQuicFixedHits >= 2 && (s.ctx.Intel == nil || !s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)) {
 			return s.emit(), true
 		}
 	} else if s.salamanderHits >= 3 {
 		return s.emit(), true
 	}
 	if s.pkts >= maxObservePackets {
-		if s.ctx.Flow.DstPort == 443 && !s.quicParsed && !s.portHopping && s.nonQuicFixedHits < 2 {
+		if s.ctx.Flow.DstPort == 443 && !s.quicParsed && !s.portHopping &&
+			(s.nonQuicFixedHits < 2 || (s.ctx.Intel != nil && s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP))) {
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
 				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "quic_443_probabilistic_exempt"},
@@ -234,7 +247,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 	return nil, false
 }
 
-func (s *stream) finalizeQUIC() *protocol.PropUpdate {
+func (s *stream) finalizeQUIC() (*protocol.PropUpdate, bool) {
 	if s.ctx.Intel != nil && s.sni != "" {
 		s.sniConsistency, s.sniDetail = pkgintel.VerifySNIForClient(s.ctx.Intel, s.sni, s.ctx.Flow.DstIP, s.ctx.Flow.SrcIP)
 		// Verified shared CDN serving ECH HTTP/3: exempt outer ECH SNI cleanly.
@@ -243,13 +256,20 @@ func (s *stream) finalizeQUIC() *protocol.PropUpdate {
 			s.sniDetail = "ech_cdn_exempt"
 		}
 	}
+	// If packet #1 saw SNIBareIP while async upstream DNS verification is in flight, emit
+	// provisional properties and wait up to 1 RTT (next packet) before finalizing!
+	if s.sniConsistency == pkgintel.SNIBareIP && s.ctx.Intel != nil && !s.pendingVerify && s.pkts < maxObservePackets-1 {
+		s.pendingVerify = true
+		return s.emit(), false
+	}
+	s.pendingVerify = false
 	if !s.hopRecorded && s.ctx.Intel != nil && (s.ctx.Flow.DstPort != 443 || s.sniConsistency != pkgintel.SNIConsistent) {
 		s.hopRecorded = true
 		s.distinctPorts, s.portHopping = s.ctx.Intel.RecordUDPPort(
 			s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now(),
 		)
 	}
-	return s.emit()
+	return s.emit(), true
 }
 
 func (s *stream) emit() *protocol.PropUpdate {
@@ -271,10 +291,18 @@ func (s *stream) emit() *protocol.PropUpdate {
 			mode = "quic_proxy"
 			reason = "quic_" + s.sniDetail
 		case pkgintel.SNIBareIP:
-			score += 40
-			if mode == "none" {
-				mode = "quic_proxy"
-				reason = "quic_bare_ip"
+			if s.ctx.Intel != nil && s.ctx.Intel.InWarmup() {
+				score += 15
+				if mode == "none" {
+					mode = "quic_proxy"
+					reason = "quic_bare_ip_warmup"
+				}
+			} else {
+				score += 40
+				if mode == "none" {
+					mode = "quic_proxy"
+					reason = "quic_bare_ip"
+				}
 			}
 		}
 		if s.hasH3ALPN && nonStdPort {
@@ -285,11 +313,17 @@ func (s *stream) emit() *protocol.PropUpdate {
 			}
 		}
 		// Hysteria 2 & MASQUE advertise RFC 9221 max_datagram_frame_size >= 1200 in QUIC Transport Parameters.
-		if s.hasDatagram && s.maxDatagramSize >= 1200 && (nonStdPort || s.sniConsistency != pkgintel.SNIConsistent) {
-			score += 20
-			if reason == "normal" {
-				mode = "quic_datagram_proxy"
-				reason = "quic_datagram_tp_anomaly"
+		// Keep weight conservative on standard port 443 (WebTransport / iCloud Private Relay) and boost only
+		// when combined with non-standard port and non-consistent DNS.
+		if s.hasDatagram && s.maxDatagramSize >= 1200 {
+			if nonStdPort && s.sniConsistency != pkgintel.SNIConsistent {
+				score += 20
+				if reason == "normal" {
+					mode = "quic_datagram_proxy"
+					reason = "quic_datagram_tp_anomaly"
+				}
+			} else if nonStdPort || s.sniConsistency == pkgintel.SNIMismatch {
+				score += 10
 			}
 		}
 	} else if s.salamanderHits >= 3 {

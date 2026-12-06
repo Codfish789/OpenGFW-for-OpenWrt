@@ -89,17 +89,54 @@ func normalizeNotifyConfig(cfg config.NotifyConfig) (config.NotifyConfig, map[st
 	return cfg, actSet
 }
 
+func isLocalInterfaceIP(ip net.IP) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil && ipNet.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func isBlockedNotifyIP(ip net.IP, allowLoopback bool) bool {
 	if ip == nil {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 0 {
+			return true // 0.0.0.0/8 "this network"
+		}
 		ip = ip4
+	} else if ip16 := ip.To16(); len(ip16) == 16 {
+		// Block NAT64 64:ff9b::/96, 6to4 2002::/16, Teredo 2001::/32, and IPv4-compatible ::/96.
+		if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b {
+			return true
+		}
+		if ip16[0] == 0x20 && ip16[1] == 0x02 {
+			return true
+		}
+		if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x00 {
+			return true
+		}
+		allZero96 := true
+		for i := 0; i < 12; i++ {
+			if ip16[i] != 0 {
+				allZero96 = false
+				break
+			}
+		}
+		if allZero96 && !allowLoopback {
+			return true
+		}
 	}
 	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 		return true
 	}
-	if !allowLoopback && ip.IsLoopback() {
+	if !allowLoopback && (ip.IsLoopback() || isLocalInterfaceIP(ip)) {
 		return true
 	}
 	return false
@@ -258,7 +295,7 @@ func (d *Dispatcher) Emit(ev pkgaudit.Event) {
 		return
 	}
 	d.mu.RLock()
-	enabled := d.cfg.Enabled && (d.cfg.WebhookURL != "" || d.cfg.SyslogAddr != "")
+	enabled := !d.closed && d.cfg.Enabled && (d.cfg.WebhookURL != "" || d.cfg.SyslogAddr != "")
 	_, ok := d.actions[strings.ToLower(ev.Action)]
 	cooldownDur := d.cfg.Cooldown
 	d.mu.RUnlock()

@@ -320,10 +320,6 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 		s.shared.PublishSNISnapshot(s.shared.TLS.SNI, s.shared.QUIC.SNI)
 	}
 
-	if dnsUpdated {
-		s.worker.preRouteFromDNS(s.meta, s.bag, pol)
-	}
-
 	if (updated || s.virgin) && pol != nil {
 		s.virgin = false
 		if updated {
@@ -334,6 +330,11 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 			}
 		}
 		res := pol.Evaluate(s.meta, s.bag)
+		dnsAllowed := res.Action != protocol.ActionBlock && res.Action != protocol.ActionDrop && res.Action != protocol.ActionModify
+		s.worker.flushDNSObservations(s.shared, dnsAllowed)
+		if dnsUpdated && dnsAllowed {
+			s.worker.preRouteFromDNS(s.meta, s.bag, pol)
+		}
 		evalMode := pol.Mode()
 		// During periodic idle FlushCloseOlderThan, there is no live packet verdict to execute;
 		// force audit-only semantics so idle flushes never record false Enforced=true, never
@@ -347,7 +348,13 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 			}
 			s.worker.recordLogMatches(s.meta, res.LogMatches, s.loggedRule, evalMode)
 		}
-		if res.Action != protocol.ActionMaybe && res.Action != protocol.ActionModify {
+		// UDP-only modifiers (e.g. dns_rewrite sinkhole) cannot rewrite TCP streams in-place;
+		// fail closed to ActionBlock on TCP (e.g. TCP/53 fallback) so sinkhole rules cannot be bypassed.
+		if res.Action == protocol.ActionModify {
+			res.Action = protocol.ActionBlock
+			res.Detail = appendDetailTag(res.Detail, "tcp_modify_fallback=block")
+		}
+		if res.Action != protocol.ActionMaybe {
 			vd, final := s.worker.resolveDisposition(s.meta, res, evalMode)
 			if ctx != nil && !s.worker.inIdleFlush {
 				ctx.decision = vd
@@ -359,6 +366,11 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 				return
 			}
 		}
+	} else if dnsUpdated {
+		s.worker.flushDNSObservations(s.shared, true)
+		s.worker.preRouteFromDNS(s.meta, s.bag, pol)
+	} else {
+		s.worker.flushDNSObservations(s.shared, true)
 	}
 
 	if !s.pendingAnalyzers && len(s.active) == 0 && !s.finalized {

@@ -73,7 +73,8 @@ func (t *appRecordTracker) consume(data []byte) []int {
 		t.hLen = 0
 
 		ct := t.hdr[0]
-		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 || t.hdr[2] > 0x04 {
+		// RFC 8446 §5.1: accept any 0x03xx legacy_record_version.
+		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 {
 			t.bad = true
 			break
 		}
@@ -280,6 +281,12 @@ func (s *stream) evaluate() *protocol.PropUpdate {
 		}
 	}
 
+	// Re-check SNI consistency after >=1 RTT if Stage 1 saw SNIBareIP (async upstream DNS
+	// verification triggered during ClientHello has usually landed by post-handshake bursts).
+	if s.consistency == pkgintel.SNIBareIP && s.sni != "" && s.ctx.Intel != nil {
+		s.consistency, s.consDetail = pkgintel.VerifySNIForClient(s.ctx.Intel, s.sni, s.ctx.Flow.DstIP, s.ctx.Flow.SrcIP)
+	}
+
 	// Signal 2: Cross-layer SNI-IP mismatch or bare-IP destination (very strong discriminator).
 	switch s.consistency {
 	case pkgintel.SNIMismatch:
@@ -331,9 +338,4 @@ func (s *stream) evaluate() *protocol.PropUpdate {
 func (s *stream) Close(_ bool) *protocol.PropUpdate {
 	s.chBuf = nil
 	return nil
-}
-
-func extractAppDataRecordLengths(data []byte) []int {
-	var t appRecordTracker
-	return t.consume(data)
 }

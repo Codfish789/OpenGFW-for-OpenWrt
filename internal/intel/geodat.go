@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -25,12 +26,33 @@ const (
 	pbWireFixed32 = 5
 
 	// V2Ray GeoSite Domain.Type enum values.
-	geoDomainPlain  = 0 // substring match
-	geoDomainRegex  = 1 // regular expression
-	geoDomainRoot   = 2 // domain and subdomains
-	geoDomainFull   = 3 // exact hostname
-	maxGeoCacheKeys = 512
+	geoDomainPlain         = 0 // substring match
+	geoDomainRegex         = 1 // regular expression
+	geoDomainRoot          = 2 // domain and subdomains
+	geoDomainFull          = 3 // exact hostname
+	maxGeoCacheKeys        = 512
+	maxRegexPerGeoSiteTag  = 256
+	maxGeoSiteRegexLen     = 256
 )
+
+func readBoundedGeoFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Size() > maxGeoDownloadBytes {
+		return nil, fmt.Errorf("file size %d exceeds %d byte safety cap", fi.Size(), maxGeoDownloadBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxGeoDownloadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxGeoDownloadBytes {
+		return nil, fmt.Errorf("file exceeds %d byte safety cap", maxGeoDownloadBytes)
+	}
+	return data, nil
+}
 
 var errMalformedProtobuf = errors.New("malformed protobuf wire stream")
 
@@ -105,7 +127,7 @@ type GeoIPDB struct {
 
 // LoadGeoIPFile reads and indexes a V2Ray geoip.dat file from disk.
 func LoadGeoIPFile(path string) (*GeoIPDB, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedGeoFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read geoip file %q: %w", path, err)
 	}
@@ -596,7 +618,7 @@ func (m *geoSiteMatcher) match(host string) bool {
 
 // LoadGeoSiteFile reads and indexes a V2Ray geosite.dat file from disk.
 func LoadGeoSiteFile(path string) (*GeoSiteDB, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedGeoFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read geosite file %q: %w", path, err)
 	}
@@ -754,7 +776,7 @@ func decodeGeoSiteMatcher(entries [][]byte, wantAttr string, negateAttr bool) *g
 				case geoDomainPlain:
 					m.plains = append(m.plains, strings.ToLower(dVal))
 				case geoDomainRegex:
-					if len(dVal) <= 512 {
+					if len(dVal) <= maxGeoSiteRegexLen && len(m.regexps) < maxRegexPerGeoSiteTag {
 						if re, err := regexp.Compile("(?i)" + dVal); err == nil {
 							m.regexps = append(m.regexps, re)
 						}

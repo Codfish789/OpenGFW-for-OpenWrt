@@ -111,7 +111,15 @@ func (u *GeoUpdater) checkAndUpdateIfDue(ctx context.Context) {
 	if interval < time.Hour {
 		interval = 7 * 24 * time.Hour
 	}
-	if !fileNeedsRefresh(cfg.GeoIPPath, interval) && (cfg.GeoSitePath == "" || !fileNeedsRefresh(cfg.GeoSitePath, interval)) {
+	geoIPPath := cfg.GeoIPPath
+	if geoIPPath == "" {
+		geoIPPath = "/etc/opengfw/geoip.dat"
+	}
+	geoSitePath := cfg.GeoSitePath
+	if geoSitePath == "" {
+		geoSitePath = "/etc/opengfw/geosite.dat"
+	}
+	if !fileNeedsRefresh(geoIPPath, interval) && !fileNeedsRefresh(geoSitePath, interval) {
 		return
 	}
 	u.logger.Info("scheduled geoip/geosite auto-update triggered",
@@ -234,7 +242,9 @@ func (u *GeoUpdater) UpdateNow(ctx context.Context) GeoUpdateResult {
 		res.GeoSiteSource = siteSrc
 		siteBytes = nil
 	} else {
-		// Retain any existing geosite.dat if present.
+		// Retain any existing geosite.dat if present, and surface the partial error so
+		// operators know geosite.dat failed rather than reporting silent total success.
+		res.Error = fmt.Sprintf("geosite update failed (geoip updated): %v", siteErr)
 		if _, stErr := os.Stat(geoSitePath); stErr != nil {
 			geoSitePath = ""
 		}
@@ -253,12 +263,13 @@ func (u *GeoUpdater) UpdateNow(ctx context.Context) GeoUpdateResult {
 }
 
 func buildMirrorList(custom string, defaults []string) []string {
-	var urls []string
-	seen := make(map[string]struct{})
 	if c := strings.TrimSpace(custom); c != "" {
-		urls = append(urls, c)
-		seen[c] = struct{}{}
+		// Respect explicit custom/private mirror configuration without silently falling back
+		// to external public CDNs on error.
+		return []string{c}
 	}
+	urls := make([]string, 0, len(defaults))
+	seen := make(map[string]struct{}, len(defaults))
 	for _, d := range defaults {
 		if _, ok := seen[d]; !ok {
 			urls = append(urls, d)
@@ -266,6 +277,18 @@ func buildMirrorList(custom string, defaults []string) []string {
 		}
 	}
 	return urls
+}
+
+func redactGeoURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "<invalid-url>"
+	}
+	base := posixpath.Base(u.Path)
+	if base == "" || base == "." || base == "/" {
+		return u.Scheme + "://" + u.Host + "/<redacted>"
+	}
+	return u.Scheme + "://" + u.Host + "/.../" + base
 }
 
 // ValidateGeoPath ensures GeoIP/GeoSite output paths stay strictly within allowed
@@ -342,7 +365,7 @@ func validateGeoPathInternal(rawPath string, allowTemp bool) error {
 			okResolved := false
 			for _, prefix := range allowedPosix {
 				root := strings.TrimSuffix(prefix, "/")
-				if rr, err := filepath.EvalSymlinks(root); err == nil {
+				if rr, err := resolveDeepestAncestor(root); err == nil {
 					root = filepath.ToSlash(rr)
 				}
 				if strings.HasPrefix(resolved, root+"/") {
@@ -411,7 +434,8 @@ func isBlockedSSRFIP(ip net.IP) bool {
 	}
 	ip16 := ip.To16()
 	if len(ip16) == 16 {
-		// NAT64 64:ff9b::/96 (can encapsulate private IPv4), 6to4 2002::/16, Teredo 2001::/32, doc 2001:db8::/32.
+		// NAT64 64:ff9b::/96 (can encapsulate private IPv4), 6to4 2002::/16, Teredo 2001::/32,
+		// doc 2001:db8::/32, and deprecated IPv4-compatible IPv6 ::/96.
 		if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b {
 			return true
 		}
@@ -422,6 +446,16 @@ func isBlockedSSRFIP(ip net.IP) bool {
 			return true
 		}
 		if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x0d && ip16[3] == 0xb8 {
+			return true
+		}
+		allZero96 := true
+		for i := 0; i < 12; i++ {
+			if ip16[i] != 0 {
+				allZero96 = false
+				break
+			}
+		}
+		if allZero96 {
 			return true
 		}
 	}
@@ -510,6 +544,7 @@ func (u *GeoUpdater) downloadAndValidate(ctx context.Context, urls []string, val
 		ResponseHeaderTimeout: 15 * time.Second,
 		DialContext:           u.safeDialContext,
 	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   60 * time.Second,
@@ -526,47 +561,48 @@ func (u *GeoUpdater) downloadAndValidate(ctx context.Context, urls []string, val
 
 	var lastErr error
 	for _, rawURL := range urls {
+		safeLabel := redactGeoURL(rawURL)
 		if _, err := u.validateDownloadURL(rawURL); err != nil {
-			lastErr = err
+			lastErr = fmt.Errorf("invalid geo URL %s: %v", safeLabel, err)
 			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			lastErr = err
+			lastErr = fmt.Errorf("build request for %s", safeLabel)
 			continue
 		}
 		req.Header.Set("User-Agent", "OpenGFW-for-OpenWrt/GeoUpdater")
 		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = fmt.Errorf("fetch %s: %s", safeLabel, strings.ReplaceAll(err.Error(), rawURL, safeLabel))
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, safeLabel)
 			continue
 		}
 		if resp.ContentLength > maxGeoDownloadBytes {
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("file content-length %d exceeds %d byte cap from %s", resp.ContentLength, maxGeoDownloadBytes, rawURL)
+			lastErr = fmt.Errorf("file content-length %d exceeds %d byte cap from %s", resp.ContentLength, maxGeoDownloadBytes, safeLabel)
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGeoDownloadBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			lastErr = readErr
+			lastErr = fmt.Errorf("read %s: %w", safeLabel, readErr)
 			continue
 		}
 		if len(data) > maxGeoDownloadBytes {
-			lastErr = fmt.Errorf("file exceeds %d byte cap from %s", maxGeoDownloadBytes, rawURL)
+			lastErr = fmt.Errorf("file exceeds %d byte cap from %s", maxGeoDownloadBytes, safeLabel)
 			continue
 		}
 		if _, valErr := validate(data); valErr != nil {
-			lastErr = fmt.Errorf("invalid payload from %s: %w", rawURL, valErr)
+			lastErr = fmt.Errorf("invalid payload from %s: %w", safeLabel, valErr)
 			continue
 		}
-		return data, rawURL, nil
+		return data, safeLabel, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no valid download URLs configured")

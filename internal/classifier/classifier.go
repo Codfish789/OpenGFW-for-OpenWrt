@@ -565,7 +565,10 @@ func collectDetectedProtocols(bag protocol.PropertyBag) map[string]detectedProto
 			out["tailscale"] = detectedProtoInfo{reason: "tailscale_disco", confidence: "high"}
 		} else if v == "amneziawg" {
 			out["amneziawg"] = detectedProtoInfo{reason: "amneziawg", confidence: "high"}
-		} else {
+		} else if p.Bool("confirmed") || p.Bool("index_matched") || p.String("stage") == "" {
+			// Require bidirectional server confirmation (index_matched/confirmed) before
+			// classifying into category-vpn (which grants allow fast-path and suppresses
+			// heuristic circumvention detectors), preventing unilateral client decoy bypasses.
 			if v == "" {
 				v = "wireguard_handshake"
 			}

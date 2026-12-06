@@ -68,22 +68,47 @@
   expr: game_accel.detected == true
 
 # ---------------------------------------------------------------------------
-# 2. VLESS (XUDP / XTLS-Vision / TLS-XHTTP / mKCP) & REALITY Detection
+# 2. Strict-Mode Suspect Rules (Active only when global mode == strict)
+#    Honor !geoip(ip.dst, "cn") to stay consistent with Layer-2 circumvention geoip_exclude.
 # ---------------------------------------------------------------------------
-- name: block-vless-xudp-confirmed
-  protocol: vless
-  action: block
-  log: true
-  expr: vless.detected == true
-
 - name: strict-vless-xudp-suspect
   protocol: vless
   action: block
   strict_only: true
   log: true
-  expr: vless.suspect == true
+  expr: vless.suspect == true && !geoip(ip.dst, "cn")
 
-- name: block-vless-reality-confirmed
+- name: strict-vless-reality-suspect
+  protocol: reality
+  action: block
+  strict_only: true
+  log: true
+  expr: reality.suspect == true && !geoip(ip.dst, "cn")
+
+- name: strict-hysteria2-suspect
+  protocol: hysteria2
+  action: block
+  strict_only: true
+  log: true
+  expr: hysteria2.suspect == true && !geoip(ip.dst, "cn")
+
+# ---------------------------------------------------------------------------
+# 3. Optional Per-Protocol Layer-1 Overrides (Disabled by default)
+#    Layer-2 `category-*` rules above already classify and enforce all 15 circumvention
+#    protocols (with `geoip_exclude: [cn]`), enterprise VPNs, and utility tunnels.
+#    To override a specific protocol independently of Layer-2 (e.g., route Trojan to wan2
+#    or block WireGuard/OpenVPN/SOCKS), set `enabled: true` and place the rule ABOVE
+#    Section 1a (`category-*`) so it is evaluated before category policies.
+# ---------------------------------------------------------------------------
+- name: override-vless-xudp-confirmed
+  enabled: false
+  protocol: vless
+  action: block
+  log: true
+  expr: vless.detected == true
+
+- name: override-vless-reality-confirmed
+  enabled: false
   protocol: reality
   action: block
   # To divert instead of blocking, replace `action: block` with:
@@ -92,138 +117,120 @@
   log: true
   expr: reality.detected == true
 
-- name: strict-vless-reality-suspect
-  protocol: reality
-  action: block
-  strict_only: true
-  log: true
-  expr: reality.suspect == true
-
-# ---------------------------------------------------------------------------
-# 3. Hysteria 2 / TUIC Enhanced Detection (QUIC Initial + Port-Hop + Salamander)
-# ---------------------------------------------------------------------------
-- name: block-hysteria2-confirmed
+- name: override-hysteria2-confirmed
+  enabled: false
   protocol: hysteria2
   action: block
-  # Or route to secondary WAN:
-  # action: route
-  # route_target: wan2
   log: true
   expr: hysteria2.detected == true
 
-- name: strict-hysteria2-suspect
-  protocol: hysteria2
-  action: block
-  strict_only: true
-  log: true
-  expr: hysteria2.suspect == true
-
-# ---------------------------------------------------------------------------
-# 3b. TUIC v4/v5 & AnyTLS / ShadowTLS v3 & XHTTP / NaiveProxy Detection
-# ---------------------------------------------------------------------------
-- name: block-tuic-confirmed
+- name: override-tuic-confirmed
+  enabled: false
   protocol: tuic
   action: block
   log: true
   expr: tuic.detected == true
 
-- name: block-anytls-confirmed
+- name: override-anytls-confirmed
+  enabled: false
   protocol: anytls
   action: block
   log: true
   expr: anytls.detected == true
 
-- name: block-xhttp-naiveproxy
+- name: override-xhttp-naiveproxy
+  enabled: false
   protocol: xhttp
   action: block
   log: true
   expr: http?.is_xhttp == true || http?.is_naive_proxy == true
 
-- name: block-mieru-confirmed
+- name: override-mieru-confirmed
+  enabled: false
   protocol: mieru
   action: block
   log: true
   expr: mieru.detected == true
 
-- name: block-simple-obfs-snell
+- name: override-simple-obfs-snell
+  enabled: false
   protocol: obfs
   action: block
   log: true
   expr: obfs?.detected == true || http?.is_obfs_http == true
 
-- name: block-tor-tls
+- name: override-tor-tls
+  enabled: false
   protocol: tor
   action: block
   log: true
   expr: tor.detected == true
 
-- name: block-mtproto-faketls
+- name: override-mtproto-faketls
+  enabled: false
   protocol: mtproto
   action: block
   log: true
   expr: mtproto.detected == true
 
-- name: block-dns-tunneling
+- name: override-dns-tunneling
+  enabled: false
   protocol: dns_tunnel
   action: block
   log: true
   expr: dns.tunnel_detected == true
 
-# ---------------------------------------------------------------------------
-# 4. Fully Encrypted Proxy Tunnels (Shadowsocks / SS-2022 / VMess / AmneziaWG)
-# ---------------------------------------------------------------------------
-- name: block-tcp-fully-encrypted
+- name: override-tcp-fully-encrypted
+  enabled: false
   protocol: fet
   action: block
   log: true
   expr: fet.yes == true
 
-- name: block-udp-fully-encrypted
+- name: override-udp-fully-encrypted
+  enabled: false
   protocol: udp_fet
   action: block
   log: true
   expr: udp_fet.yes == true
 
-# ---------------------------------------------------------------------------
-# 5. Trojan & TLS-in-TLS Nested Encrypted Proxies
-# ---------------------------------------------------------------------------
-- name: block-trojan-tls-in-tls
+- name: override-trojan-tls-in-tls
+  enabled: false
   protocol: trojan
   action: block
   log: true
   expr: trojan.detected == true
 
-# ---------------------------------------------------------------------------
-# 6. Traditional VPN Protocols (WireGuard / OpenVPN / IPsec / L2TP / PPTP)
-# ---------------------------------------------------------------------------
-- name: block-wireguard
+- name: override-wireguard
+  enabled: false
   protocol: wireguard
   action: block
   log: true
   expr: wireguard.detected == true
 
-- name: block-openvpn
+- name: override-openvpn
+  enabled: false
   protocol: openvpn
   action: block
   log: true
   expr: openvpn.detected == true
 
-- name: block-ipsec-l2tp-pptp
+- name: override-ipsec-l2tp-pptp
+  enabled: false
   protocol: ipsec
   action: block
   log: true
   expr: ipsec.detected == true
 
-# ---------------------------------------------------------------------------
-# 7. Plaintext Proxy / Tunneling Protocols (SOCKS4/5, HTTP CONNECT, SSH)
-# ---------------------------------------------------------------------------
-- name: block-socks-proxy
+- name: override-socks-proxy
+  enabled: false
   protocol: socks
   action: block
   log: true
   expr: socks.detected == true
 
-- name: block-http-connect-proxy
+- name: override-http-connect-proxy
+  enabled: false
   protocol: http
   action: block
   log: true

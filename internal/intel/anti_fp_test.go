@@ -33,24 +33,35 @@ func TestAntiFPCrossProviderAndIPFamilyGuards(t *testing.T) {
 		t.Fatalf("CloudFront GeoDNS rotation must be SNIConsistent, got %s (%s)", cons, detail)
 	}
 
-	// 2. Microsoft expanded ranges (4.144.0.0/12, 48.192.0.0/10, 150.171.0.0/16 & 216.220.208.0/20 — e.g. WNS, Telemetry & Xbox Live).
-	if p := ipCloudProvider(net.ParseIP("4.145.79.81")); p != "microsoft" {
-		t.Fatalf("expected 4.145.79.81 (Azure/WNS) to classify as microsoft, got %q", p)
+	// 2. Dedicated Microsoft first-party edge ranges (13.104.0.0/14, 150.171.0.0/16,
+	//    204.79.197.0/24, 216.220.208.0/20) classify as "microsoft", while broad Azure public
+	//    customer VM pools (20.0.0.0/8, 4.144.0.0/12, 48.192.0.0/10) are EXCLUDED so rented
+	//    Azure proxy VMs cannot spoof Microsoft SNIs.
+	if p := ipCloudProvider(net.ParseIP("13.107.42.14")); p != "microsoft" {
+		t.Fatalf("expected 13.107.42.14 (Microsoft edge) to classify as microsoft, got %q", p)
 	}
-	if p := ipCloudProvider(net.ParseIP("48.211.4.16")); p != "microsoft" {
-		t.Fatalf("expected 48.211.4.16 (Azure telemetry) to classify as microsoft, got %q", p)
+	if p := ipCloudProvider(net.ParseIP("216.220.211.10")); p != "microsoft" {
+		t.Fatalf("expected 216.220.211.10 (Xbox Live edge) to classify as microsoft, got %q", p)
+	}
+	for _, azureVM := range []string{"20.201.10.10", "4.145.79.81", "48.211.4.16"} {
+		if p := ipCloudProvider(net.ParseIP(azureVM)); p != "" {
+			t.Fatalf("Azure public VM pool IP %s must NOT classify as first-party microsoft, got %q", azureVM, p)
+		}
 	}
 	hub.storeVerifyEntry("device.auth.xboxlive.com", &verifyEntry{
 		ips:       map[string]struct{}{"150.171.22.16": {}},
-		prefixes:  map[string]struct{}{"150.171.0.0/16": {}},
+		prefixes:  map[string]struct{}{"150.171.22.0/24": {}},
 		providers: map[string]struct{}{"microsoft": {}},
 		hasV4:     true,
 		expiresAt: now.Add(5 * time.Minute),
 	}, now)
-	for _, msIP := range []string{"20.201.10.10", "48.211.4.16", "216.220.211.10", "4.145.79.81"} {
+	for _, msIP := range []string{"13.107.42.14", "150.171.22.16", "204.79.197.200", "216.220.211.10"} {
 		if cons, detail := hub.VerifySNIConsistency("device.auth.xboxlive.com", net.ParseIP(msIP)); cons != pkgintel.SNIConsistent {
 			t.Fatalf("Microsoft edge %s must be SNIConsistent, got %s (%s)", msIP, cons, detail)
 		}
+	}
+	if cons, detail := hub.VerifySNIConsistency("device.auth.xboxlive.com", net.ParseIP("20.201.10.10")); cons == pkgintel.SNIConsistent {
+		t.Fatalf("Azure public VM 20.201.10.10 must NOT match first-party microsoft SNI, got %s (%s)", cons, detail)
 	}
 	// Newly added Mainland China ISP prefixes (Unicom 42.0/11, 60.0/11, 123.192/10, 221.192/11, 1.56/13, 153.0/14)
 	for _, cnIP := range []string{"42.4.56.57", "60.18.197.14", "123.247.86.147", "221.204.56.95", "153.3.238.28", "1.56.81.134", "110.242.70.57"} {

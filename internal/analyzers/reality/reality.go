@@ -104,6 +104,8 @@ type stream struct {
 	shadowTLSSuspect  bool
 	chTime            time.Time
 	shTime            time.Time
+	clientPostTime    time.Time
+	certFlightDone    bool
 	dataRTTChecked    bool
 }
 
@@ -208,6 +210,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		//          where DNS did NOT directly resolve that IP, so we inspect the server cert flight size!
 		isSameCloudFallback := s.consistency == pkgintel.SNIConsistent &&
 			(s.consistencyDetail == "known_shared_cdn" || s.consistencyDetail == "upstream_verified" ||
+				s.consistencyDetail == "upstream_provider" || s.consistencyDetail == "upstream_prefix" ||
 				strings.HasPrefix(s.consistencyDetail, "cloud_provider_") || strings.HasPrefix(s.consistencyDetail, "shared_cloud_"))
 		// Never skip server inspection just because GREASE ECH (0xfe0d) was sent to a non-CDN VPS!
 		isVerifiedECHExempt := s.reason == "ech_outer_sni_exempt"
@@ -293,36 +296,56 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		return s.buildProps(), false
 	}
 
-	// Stage 3: Capture remaining server handshake flight bytes before Client's first post-HS packet.
-	if dir == pkganalyzer.DirServerToClient {
-		if s.ctx.Shared != nil && s.ctx.Shared.TLS.ServerCertFlightBytes > s.serverCertBytes {
-			s.serverCertBytes = s.ctx.Shared.TLS.ServerCertFlightBytes
-		} else {
-			s.serverCertBytes += countTrailingAppDataBytes(data)
+	// Stage 3: Capture remaining server handshake flight bytes before Client's first post-HS AppData.
+	if !s.certFlightDone {
+		if dir == pkganalyzer.DirServerToClient {
+			if s.ctx.Shared != nil && s.ctx.Shared.TLS.ServerCertFlightBytes > s.serverCertBytes {
+				s.serverCertBytes = s.ctx.Shared.TLS.ServerCertFlightBytes
+			} else {
+				s.serverCertBytes += countTrailingAppDataBytes(data)
+			}
+			return nil, false
 		}
+		// Ignore middlebox-compatibility client ChangeCipherSpec (0x14, 6 bytes) arriving before
+		// the server's Certificate flight finishes so it never freezes serverCertBytes prematurely.
+		if isOnlyChangeCipherSpec(data) {
+			return nil, false
+		}
+
+		// Client sent real post-handshake AppData -> Server Certificate Flight is now 100% complete!
+		s.certFlightDone = true
+		if s.ctx.Shared != nil && s.ctx.Shared.TLS.ServerCertFlightBytes > 0 {
+			s.serverCertBytes = s.ctx.Shared.TLS.ServerCertFlightBytes
+		}
+		s.applyServerTLS13Scoring()
+
+		if s.score >= scoreDetectedThresh || s.consistency == pkgintel.SNIConsistent ||
+			(!s.nonStdPort && s.consistency != pkgintel.SNIMismatch) ||
+			s.chTime.IsZero() || s.shTime.IsZero() {
+			return s.buildProps(), true
+		}
+		// Wait 1 server post-handshake packet to measure true server-side WAN RTT (ShadowTLS v3)
+		// on non-standard TLS ports or confirmed SNI mismatches.
+		s.clientPostTime = currentPacketTime(s.ctx.Shared)
+		return s.buildProps(), false
+	}
+
+	// Stage 4: ShadowTLS v3 server-side WAN RTT discontinuity check (outer handshake relayed
+	// proxy -> real target vs inner response generated locally on the proxy server).
+	if dir != pkganalyzer.DirServerToClient {
 		return nil, false
 	}
-
-	// Client sent post-handshake data -> Server Certificate Flight is now 100% complete!
-	if s.ctx.Shared != nil && s.ctx.Shared.TLS.ServerCertFlightBytes > 0 {
-		s.serverCertBytes = s.ctx.Shared.TLS.ServerCertFlightBytes
-	}
-	s.applyServerTLS13Scoring()
-
-	// ShadowTLS v3 RTT-discontinuity check (outer handshake relayed to real dest vs local proxy response).
-	if !s.dataRTTChecked && !s.chTime.IsZero() && !s.shTime.IsZero() {
+	if !s.dataRTTChecked && !s.chTime.IsZero() && !s.shTime.IsZero() && !s.clientPostTime.IsZero() {
 		s.dataRTTChecked = true
-		nowTS := time.Now()
-		if s.ctx.Shared != nil {
-			if capTS := s.ctx.Shared.GetLastPacketTime(); !capTS.IsZero() {
-				nowTS = capTS
-			}
-		}
+		serverPostTime := currentPacketTime(s.ctx.Shared)
 		hsRTT := s.shTime.Sub(s.chTime)
-		postGap := nowTS.Sub(s.shTime)
-		if hsRTT >= 45*time.Millisecond && postGap > 0 && postGap*3 < hsRTT && s.consistency != pkgintel.SNIConsistent {
+		postRTT := serverPostTime.Sub(s.clientPostTime)
+		if hsRTT >= 45*time.Millisecond && postRTT > 0 && postRTT*3 < hsRTT && s.consistency != pkgintel.SNIConsistent {
 			s.shadowTLSSuspect = true
 			s.score += 15
+			if !s.nonStdPort && s.consistency != pkgintel.SNIMismatch && s.score >= scoreDetectedThresh {
+				s.score = scoreDetectedThresh - 10
+			}
 			if s.score > 100 {
 				s.score = 100
 			}
@@ -330,6 +353,33 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	}
 
 	return s.buildProps(), true
+}
+
+func currentPacketTime(shared *pkganalyzer.SharedFlowState) time.Time {
+	if shared != nil {
+		if capTS := shared.GetLastPacketTime(); !capTS.IsZero() {
+			return capTS
+		}
+	}
+	return time.Now()
+}
+
+func isOnlyChangeCipherSpec(data []byte) bool {
+	if len(data) < 6 {
+		return false
+	}
+	pos := 0
+	for pos+5 <= len(data) {
+		if data[pos] != tlsanalyzer.RecordChangeSpec || data[pos+1] != 0x03 {
+			return false
+		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || recLen > 64 || pos+5+recLen > len(data) {
+			return false
+		}
+		pos += 5 + recLen
+	}
+	return pos == len(data)
 }
 
 func (s *stream) applyServerEchoScoring() {
@@ -398,31 +448,12 @@ func (s *stream) applyServerTLS13Scoring() {
 	s.applyServerEchoScoring()
 }
 
-func hasTruncatedTrailingRecord(data []byte) bool {
-	pos := 0
-	for pos+5 <= len(data) {
-		ct := data[pos]
-		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
-			return false
-		}
-		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
-		if recLen == 0 || recLen > 18432 {
-			return false
-		}
-		if pos+5+recLen > len(data) {
-			return true
-		}
-		pos += 5 + recLen
-	}
-	return pos < len(data) && pos > 0
-}
-
 func countTrailingAppDataBytes(data []byte) int {
 	total := 0
 	pos := 0
 	for pos+5 <= len(data) {
 		ct := data[pos]
-		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
+		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 {
 			break
 		}
 		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))

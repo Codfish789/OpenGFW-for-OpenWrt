@@ -36,8 +36,7 @@ type tlsRecordTracker struct {
 	hLen  int
 }
 
-func (t *tlsRecordTracker) consume(data []byte) int {
-	total := 0
+func (t *tlsRecordTracker) consume(data []byte) (total int, firstRec int, recCount int) {
 	for len(data) > 0 {
 		if t.rem > 0 {
 			n := t.rem
@@ -62,19 +61,36 @@ func (t *tlsRecordTracker) consume(data []byte) int {
 		t.hLen = 0
 
 		ct := t.hdr[0]
-		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 || t.hdr[2] > 0x04 {
+		// RFC 8446 §5.1: accept any 0x03xx legacy_record_version.
+		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 {
 			total += 5 + len(data)
+			if firstRec == 0 {
+				firstRec = 5 + len(data)
+			}
+			recCount++
 			break
 		}
 		recLen := int(binary.BigEndian.Uint16(t.hdr[3:5]))
 		if recLen == 0 || recLen > 18432 {
 			total += len(data)
+			if len(data) > 0 {
+				if firstRec == 0 {
+					firstRec = len(data)
+				}
+				recCount++
+			}
 			break
 		}
 		t.inApp = (ct == tlsanalyzer.RecordAppData)
+		if t.inApp {
+			if firstRec == 0 {
+				firstRec = recLen
+			}
+			recCount++
+		}
 		t.rem = recLen
 	}
-	return total
+	return total, firstRec, recCount
 }
 
 type turnEntry struct {
@@ -118,14 +134,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		if len(data) < need {
 			copy(s.initBuf[s.initLen:], data)
 			s.initLen += len(data)
-			_ = s.cTrack.consume(data)
+			_, _, _ = s.cTrack.consume(data)
 			return nil, false
 		}
 		copy(s.initBuf[s.initLen:], data[:need])
 		s.initLen = 5
 		s.first = false
 
-		if s.initBuf[0] != tlsanalyzer.RecordHandshake || s.initBuf[1] != 0x03 || s.initBuf[2] > 0x04 {
+		if s.initBuf[0] != tlsanalyzer.RecordHandshake || s.initBuf[1] != 0x03 {
 			return nil, true
 		}
 		if s.ctx.Intel != nil && (s.ctx.Intel.IsPrivateOrLocal(s.ctx.Flow.DstIP) || s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP) || s.ctx.Intel.IsPublicDNSResolver(s.ctx.Flow.DstIP)) {
@@ -137,16 +153,22 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			}
 		}
 		// Keep cTrack aligned from byte 0 through fragmented ClientHello!
-		_ = s.cTrack.consume(data)
+		_, _, _ = s.cTrack.consume(data)
 		return nil, false
 	}
 
 	// Always advance directional TLS record trackers so multi-segment outer handshakes stay 100% aligned!
-	var appBytes int
+	var appBytes, firstRec, recCount int
 	if dir == pkganalyzer.DirClientToServer {
-		appBytes = s.cTrack.consume(data)
+		appBytes, firstRec, recCount = s.cTrack.consume(data)
 	} else {
-		appBytes = s.sTrack.consume(data)
+		appBytes, firstRec, recCount = s.sTrack.consume(data)
+	}
+	if firstRec == 0 {
+		firstRec = appBytes
+	}
+	if recCount == 0 && appBytes > 0 {
+		recCount = 1
 	}
 
 	// Track transition from outer TLS handshake into encrypted application data.
@@ -159,13 +181,13 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			s.outerDone = true
 			if appBytes > 80 {
 				s.counting = true
-				s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
+				s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: firstRec, recCount: recCount})
 			}
 			return nil, false
 		}
 		if s.outerDone && dir == pkganalyzer.DirClientToServer && appBytes > 0 {
 			s.counting = true
-			s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
+			s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: firstRec, recCount: recCount})
 			return nil, false
 		}
 		return nil, false
@@ -182,14 +204,14 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	// avoid letting a solitary NewSessionTicket abort the stream prematurely.
 	if len(s.turns) == 1 && !s.ticketSkipped && dir == pkganalyzer.DirServerToClient && appBytes >= 100 && appBytes <= 560 {
 		s.ticketSkipped = true
-		s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
+		s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: firstRec, recCount: recCount})
 		return nil, false
 	}
 
 	lastIdx := len(s.turns) - 1
 	if s.turns[lastIdx].dir == dir {
 		s.turns[lastIdx].bytes += appBytes
-		s.turns[lastIdx].recCount++
+		s.turns[lastIdx].recCount += recCount
 		if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
 			return s.emit(true, score, reason, window), true
 		}
@@ -203,7 +225,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	if len(s.turns) >= maxTurns {
 		return s.emit(false, 0, "normal", lastFourSlice(s.turns)), true
 	}
-	s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: appBytes, recCount: 1})
+	s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: firstRec, recCount: recCount})
 	if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
 		return s.emit(true, score, reason, window), true
 	}
@@ -309,37 +331,9 @@ func evaluateTLSInTLSTurns(t [4]int, c2FirstRec, c2RecCount int) (detected bool,
 func hasChangeCipherSpec(data []byte) bool {
 	for i := 0; i+6 <= len(data); i++ {
 		if data[i] == tlsanalyzer.RecordChangeSpec && data[i+1] == 0x03 &&
-			(data[i+2] == 0x03 || data[i+2] == 0x01) &&
 			data[i+3] == 0x00 && data[i+4] == 0x01 && data[i+5] == 0x01 {
 			return true
 		}
 	}
 	return false
-}
-
-func hasAppDataRecord(data []byte) bool {
-	return sumAppDataPayload(data) > 0
-}
-
-func sumAppDataPayload(data []byte) int {
-	total := 0
-	pos := 0
-	for pos+5 <= len(data) {
-		ct := data[pos]
-		if ct < 0x14 || ct > 0x17 || data[pos+1] != 0x03 || data[pos+2] > 0x04 {
-			break
-		}
-		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
-		if recLen == 0 || recLen > 18432 {
-			break
-		}
-		if ct == tlsanalyzer.RecordAppData {
-			total += recLen
-		}
-		if pos+5+recLen > len(data) {
-			break
-		}
-		pos += 5 + recLen
-	}
-	return total
 }

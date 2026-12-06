@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
@@ -94,11 +95,34 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesYAML failed: %v", err)
 	}
-	// Also append Mieru rule to verify end-to-end Mieru detection.
-	specs = append(specs, policy.RuleSpec{
-		Name: "block-mieru-confirmed", ProtocolTag: "mieru", Action: "block", Log: true, Expr: "mieru.detected == true",
-	})
-	pol, err := policy.Compile(specs, analyzers.DefaultRegistry(), nil, hub, protocol.ModeSmart, nil)
+	// Corpus labels VPNs (WireGuard/WARP/OpenVPN) & SOCKS5 as isProxy=true to exercise full
+	// detection precision/recall across both Layer-2 circumvention and optional VPN/SOCKS blocks.
+	for i := range specs {
+		if specs[i].Name == "category-vpn" {
+			specs[i].Action = "block"
+		}
+		if specs[i].Name == "override-socks-proxy" {
+			en := true
+			specs[i].Enabled = &en
+		}
+	}
+	// Move enabled override-socks-proxy before category-other (mirroring production override order).
+	var reordered []policy.RuleSpec
+	var socksOverride []policy.RuleSpec
+	for _, sp := range specs {
+		if sp.Name == "override-socks-proxy" {
+			socksOverride = append(socksOverride, sp)
+			continue
+		}
+		if sp.Name == "category-other" {
+			reordered = append(reordered, socksOverride...)
+			socksOverride = nil
+		}
+		reordered = append(reordered, sp)
+	}
+	reordered = append(reordered, socksOverride...)
+	cls := classifier.DefaultEngine()
+	pol, err := policy.CompileWithClassifier(reordered, analyzers.DefaultRegistry(), nil, hub, cls, protocol.ModeSmart, nil)
 	if err != nil {
 		t.Fatalf("policy.Compile failed: %v", err)
 	}
@@ -508,15 +532,22 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 		})
 	}
 
-	// 8. 30 WireGuard + OpenVPN
+	// 8. 30 WireGuard + OpenVPN (bidirectional handshake confirmation)
 	for i := 0; i < 15; i++ {
 		wg := make([]byte, 148)
 		wg[0] = 1
 		binary.LittleEndian.PutUint32(wg[4:8], uint32(1000+i))
+		wgResp := make([]byte, 92)
+		wgResp[0] = 2
+		binary.LittleEndian.PutUint32(wgResp[4:8], uint32(2000+i))
+		binary.LittleEndian.PutUint32(wgResp[8:12], uint32(1000+i))
 		corpus = append(corpus, corpusFlow{
 			name: "proxy_wireguard", isProxy: true, proto: protocol.ProtoUDP,
 			srcIP: clientIP, dstIP: vpsIP, dstPort: 51820,
-			packets: []corpusPacket{{pkganalyzer.DirClientToServer, wg}},
+			packets: []corpusPacket{
+				{pkganalyzer.DirClientToServer, wg},
+				{pkganalyzer.DirServerToClient, wgResp},
+			},
 		})
 		ovC, ovS := make([]byte, 42), make([]byte, 42)
 		ovC[0] = 7 << 3
@@ -614,6 +645,7 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 			packets: []corpusPacket{
 				{pkganalyzer.DirClientToServer, chR},
 				{pkganalyzer.DirServerToClient, append(buildTLS13ServerHelloRecord(sidR), makeTLSAppData(520)...)},
+				{pkganalyzer.DirClientToServer, makeTLSAppData(53)},
 			},
 		})
 		// AmneziaWG with S1=29, S2=19, Jc=3
@@ -735,6 +767,11 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 					}
 					e.done = done
 				}
+				if cr := cls.Evaluate(meta, bag, hub); cr.Detected {
+					bag["classify"] = cr.ToProps()
+				} else {
+					delete(bag, "classify")
+				}
 				dec := pol.Evaluate(meta, bag)
 				if dec.Action == protocol.ActionAllow {
 					blocked = false
@@ -769,6 +806,11 @@ func TestCorpusPrecisionAndFPR(t *testing.T) {
 						applyCorpusUpdate(bag, e.name, upd)
 					}
 					e.done = done
+				}
+				if cr := cls.Evaluate(meta, bag, hub); cr.Detected {
+					bag["classify"] = cr.ToProps()
+				} else {
+					delete(bag, "classify")
 				}
 				dec := pol.Evaluate(meta, bag)
 				if dec.Action == protocol.ActionAllow {

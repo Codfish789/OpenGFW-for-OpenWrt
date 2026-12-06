@@ -4,6 +4,7 @@ package vless
 
 import (
 	"encoding/binary"
+	"net"
 	"strings"
 	"time"
 
@@ -266,7 +267,7 @@ func parseVLESSAddr(b []byte, pos int, addrType byte) (addr string, end int, nee
 		if len(b) < pos+16 {
 			return "", 0, true, false
 		}
-		return "ipv6", pos + 16, false, true
+		return net.IP(b[pos : pos+16]).String(), pos + 16, false, true
 	default:
 		return "", 0, false, false
 	}
@@ -294,8 +295,8 @@ func looksLikeInnerProtocol(inner []byte, cmd byte) bool {
 	if len(inner) < 4 {
 		return false
 	}
-	// Inner TLS ClientHello (0x16 0x03 0x01..0x04)
-	if inner[0] == 0x16 && inner[1] == 0x03 && inner[2] <= 0x04 {
+	// Inner TLS ClientHello (RFC 8446 §5.1 accepts any 0x03xx legacy_record_version)
+	if inner[0] == 0x16 && inner[1] == 0x03 {
 		return true
 	}
 	// Inner HTTP/1.x or HTTP/2
@@ -353,7 +354,7 @@ func (t *standaloneTLSTracker) consume(data []byte) []int {
 		data = data[need:]
 		t.hLen = 0
 		ct := t.hdr[0]
-		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 || t.hdr[2] > 0x04 {
+		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 {
 			t.bad = true
 			break
 		}
@@ -375,6 +376,8 @@ type tcpStream struct {
 	rawBuf     []byte
 	rawMatch   rawVLESSMatch
 	rawPending bool
+	rawRespBuf [2]byte
+	rawRespLen int
 
 	// Fallback TLS fields when ctx.Shared == nil
 	chBuf         []byte
@@ -484,11 +487,20 @@ func (s *tcpStream) feedRawVLESS(dir pkganalyzer.Direction, data []byte) (*proto
 	}
 
 	// Confirm via server response: VLESS response ALWAYS starts with [version=0x00, addonLen=0x00].
+	// Buffer up to 2 bytes so 1-byte TCP split server responses are never missed.
 	if dir != pkganalyzer.DirServerToClient {
 		return nil, false
 	}
+	need := 2 - s.rawRespLen
+	if len(data) < need {
+		copy(s.rawRespBuf[s.rawRespLen:], data)
+		s.rawRespLen += len(data)
+		return nil, false
+	}
+	copy(s.rawRespBuf[s.rawRespLen:], data[:need])
+	s.rawRespLen = 2
 	s.mode = 3
-	if len(data) >= 2 && data[0] == 0x00 && data[1] == 0x00 {
+	if s.rawRespBuf[0] == 0x00 && s.rawRespBuf[1] == 0x00 {
 		variant := "vless_raw_tcp"
 		reason := "vless_raw_bidir_confirmed"
 		if s.rawMatch.cmd == 0x03 {
@@ -856,8 +868,12 @@ func (s *udpStream) Feed(_ pkganalyzer.Direction, payload []byte) (*protocol.Pro
 		}
 	}
 
-	// 2. VLESS/VMess mKCP with wechat-video fake header (0xa1 0x08 ... + large high-entropy payload).
-	if len(payload) >= 600 && payload[0] == 0xa1 && payload[1] == 0x08 {
+	// 2. VLESS/VMess mKCP with wechat-video fake header:
+	//    V2Ray/Xray WeChatVideoHeader writes [0xa1 0x08] [4B seq] [0x00 0x10 0x11 0x18 0x30 0x22] [0x30]
+	//    Checking the fixed bytes [6:12] eliminates false positives on real WeChat video calls!
+	if len(payload) >= 600 && payload[0] == 0xa1 && payload[1] == 0x08 &&
+		payload[6] == 0x00 && payload[7] == 0x10 && payload[8] == 0x11 &&
+		payload[9] == 0x18 && payload[10] == 0x30 && payload[11] == 0x22 {
 		if tlsanalyzer.ShannonEntropy(payload[12:]) >= 6.8 {
 			s.wechatHits++
 			if s.wechatHits >= 3 {
@@ -876,14 +892,16 @@ func (s *udpStream) Feed(_ pkganalyzer.Direction, payload []byte) (*protocol.Pro
 		}
 	}
 
-	// 3. VLESS/VMess mKCP with DTLS fake header: emits 0x17 0xfe 0xfd (DTLS AppData) from packet #1
-	//    without any preceding 0x16 DTLS handshake, carrying large high-entropy payload!
+	// 3. VLESS/VMess mKCP with DTLS fake header: emits 0x17 0xfe 0xfd with epoch==0 (bytes [3:5]==0x0000)
+	//    from packet #1 without any preceding 0x16 DTLS handshake. Real mid-stream WebRTC DTLS 1.2
+	//    ApplicationData ALWAYS has epoch >= 1 after ChangeCipherSpec, guaranteeing 0% FP!
 	if len(payload) >= 13 && payload[1] == 0xfe && (payload[2] == 0xff || payload[2] == 0xfd) {
 		if payload[0] == 0x16 {
 			s.sawDTLSClient = true
 			return nil, true
 		}
-		if !s.sawDTLSClient && payload[0] == 0x17 && len(payload) >= 850 && tlsanalyzer.ShannonEntropy(payload[13:]) >= 6.8 {
+		if !s.sawDTLSClient && payload[0] == 0x17 && payload[3] == 0x00 && payload[4] == 0x00 &&
+			len(payload) >= 850 && tlsanalyzer.ShannonEntropy(payload[13:]) >= 6.8 {
 			s.dtlsFakeHits++
 			if s.dtlsFakeHits >= 3 {
 				return &protocol.PropUpdate{

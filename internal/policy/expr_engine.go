@@ -4,9 +4,11 @@ package policy
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,11 +50,24 @@ type ModifierSpec struct {
 	Args map[string]any `yaml:"args,omitempty" json:"args,omitempty"`
 }
 
-// LoadRulesYAML parses a YAML rule list from disk.
+const maxRulesYAMLBytes = 1 * 1024 * 1024 // 1 MiB safety bound
+
+// LoadRulesYAML parses a bounded YAML rule list from disk.
 func LoadRulesYAML(path string) ([]RuleSpec, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read rules %q: %w", path, err)
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Size() > maxRulesYAMLBytes {
+		return nil, fmt.Errorf("read rules %q: exceeds %d byte cap", path, maxRulesYAMLBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxRulesYAMLBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read rules %q: %w", path, err)
+	}
+	if len(raw) > maxRulesYAMLBytes {
+		return nil, fmt.Errorf("read rules %q: exceeds %d byte cap", path, maxRulesYAMLBytes)
 	}
 	var rules []RuleSpec
 	if err := yaml.Unmarshal(raw, &rules); err != nil {
@@ -163,8 +178,8 @@ func CompileWithOptions(
 		nowFunc: time.Now,
 	}
 
-	cidrCache := &sync.Map{}
-	portCache := &sync.Map{}
+	cidrCache := newBoundedExprCache[*net.IPNet](1024)
+	portCache := newBoundedExprCache[[]portRange](1024)
 	builtinOpts := []expr.Option{
 		expr.AsBool(),
 		expr.Function("cidr", func(params ...any) (any, error) {
@@ -370,7 +385,12 @@ func CompileWithOptions(
 		}
 		cr.program = prog
 
+		sortedIDs := make([]string, 0, len(visitor.ids))
 		for id := range visitor.ids {
+			sortedIDs = append(sortedIDs, id)
+		}
+		sort.Strings(sortedIDs)
+		for _, id := range sortedIDs {
 			if id == "classify" {
 				// Activate only the Layer-1 analyzers required by enabled Layer-2 classifier rules.
 				if clsEng != nil {
@@ -663,8 +683,11 @@ func (e *ExprEngine) EvaluatePreRouteDomain(meta protocol.FlowMeta, domain strin
 	if dom == "" {
 		return pkgpolicy.Decision{Action: protocol.ActionMaybe}
 	}
-	// Never pre-route domains or IPs blocked by Layer-0 global blacklists or dynamic blocklists.
+	// Never pre-route domains or IPs controlled by Layer-0 global whitelists, blacklists, or dynamic blocklists.
 	if e.intel != nil {
+		if e.intel.IsWhitelistedIP(meta.SrcIP, resolvedIP) || e.intel.IsWhitelistedDomain(dom) {
+			return pkgpolicy.Decision{Action: protocol.ActionAllow, RuleName: "global-whitelist"}
+		}
 		if e.intel.IsBlacklistedIP(meta.SrcIP, resolvedIP) || e.intel.IsBlacklistedDomain(dom) {
 			return pkgpolicy.Decision{Action: protocol.ActionMaybe}
 		}
@@ -762,19 +785,34 @@ func (e *ExprEngine) isWhitelistedDomainBound(meta protocol.FlowMeta, bag protoc
 	if st != pkgintel.SNIConsistent {
 		return false
 	}
-	// Shared CDN pool or untrusted external DNS cache cannot alone grant Layer-0 global whitelist bypass.
-	return reason != "known_shared_cdn" && reason != "client_dns_cache_match"
+	// Layer-0 global whitelist bypass requires an EXACT trusted DNS binding (local trusted
+	// resolver cache or exact upstream A/AAAA IP match). Never trust shared CDN pools,
+	// untrusted external resolver caches, /24 prefixes, or cloud-provider equivalence!
+	return reason == "dns_cache_match" || reason == "upstream_exact" || reason == "private_ip"
 }
 
 func extractObservedDomain(bag protocol.PropertyBag) string {
 	if bag == nil {
 		return ""
 	}
-	for _, key := range []string{"tls", "quic", "reality", "hysteria2", "tuic", "anytls", "vless"} {
+	for _, key := range []string{"tls", "quic", "reality", "hysteria2", "tuic", "anytls", "vless", "obfs", "mtproto"} {
 		if p := bag[key]; p != nil {
 			if s := p.String("sni"); s != "" {
 				return s
 			}
+			if key == "vless" {
+				if t := p.String("target_addr"); t != "" && net.ParseIP(t) == nil {
+					return t
+				}
+			}
+		}
+	}
+	if p := bag["socks"]; p != nil {
+		if t := p.String("dst_host"); t != "" && net.ParseIP(t) == nil {
+			return t
+		}
+		if t := p.String("target"); t != "" && net.ParseIP(t) == nil {
+			return t
 		}
 	}
 	if p := bag["http"]; p != nil {
@@ -934,19 +972,48 @@ func isPreRouteEligible(ids, members map[string]struct{}) bool {
 	return false
 }
 
-func matchCIDRCached(cache *sync.Map, ipStr, cidrStr string) bool {
+type boundedExprCache[V any] struct {
+	mu    sync.RWMutex
+	max   int
+	items map[string]V
+}
+
+func newBoundedExprCache[V any](maxEntries int) *boundedExprCache[V] {
+	return &boundedExprCache[V]{
+		max:   maxEntries,
+		items: make(map[string]V, 32),
+	}
+}
+
+func (c *boundedExprCache[V]) get(k string) (V, bool) {
+	c.mu.RLock()
+	v, ok := c.items[k]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *boundedExprCache[V]) put(k string, v V) {
+	c.mu.Lock()
+	if len(c.items) >= c.max {
+		clear(c.items)
+	}
+	c.items[k] = v
+	c.mu.Unlock()
+}
+
+func matchCIDRCached(cache *boundedExprCache[*net.IPNet], ipStr, cidrStr string) bool {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		return false
 	}
-	if v, ok := cache.Load(cidrStr); ok {
-		return v.(*net.IPNet).Contains(ip)
+	if ipNet, ok := cache.get(cidrStr); ok {
+		return ipNet.Contains(ip)
 	}
 	_, ipNet, err := net.ParseCIDR(cidrStr)
 	if err != nil {
 		return false
 	}
-	cache.Store(cidrStr, ipNet)
+	cache.put(cidrStr, ipNet)
 	return ipNet.Contains(ip)
 }
 
@@ -981,16 +1048,16 @@ func toIntPort(v any) (int, bool) {
 	}
 }
 
-func matchPortSpecCached(cache *sync.Map, port int, spec string) bool {
+func matchPortSpecCached(cache *boundedExprCache[[]portRange], port int, spec string) bool {
 	if port < 0 || port > 65535 {
 		return false
 	}
-	var ranges []portRange
-	if v, ok := cache.Load(spec); ok {
-		ranges = v.([]portRange)
-	} else {
+	ranges, ok := cache.get(spec)
+	if !ok {
 		ranges = parsePortSpec(spec)
-		cache.Store(spec, ranges)
+		if len(ranges) > 0 {
+			cache.put(spec, ranges)
+		}
 	}
 	for _, r := range ranges {
 		if port >= r.min && port <= r.max {

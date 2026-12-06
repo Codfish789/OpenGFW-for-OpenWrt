@@ -61,7 +61,8 @@ func (e *epAggregateEntry) reset(now time.Time) {
 	e.windowStart = now
 	e.lastTouch = now
 	e.connCount = 0
-	e.concurrent = 0
+	// Preserve e.concurrent across 5-minute window rolls because live flows opened in the
+	// previous window are still open and will decrement concurrent when they close.
 	e.shortCount = 0
 	e.longCount = 0
 	e.ruleSuspectHits = 0
@@ -216,6 +217,56 @@ func (h *Hub) RecordEndpointFlowStat(u pkgintel.EndpointFlowUpdate) {
 	if len(sub.dstIPs) < epMaxTrackedSetLen {
 		sub.dstIPs[u.DstIP.String()] = struct{}{}
 	}
+
+	// Track distinct remote /24 (or /56) subnets per LAN client for accurate P2P fanout features.
+	srcKey := u.SrcIP.String()
+	dstPrefix := peerPrefix24(u.DstIP)
+	if dstPrefix != "" {
+		if h.srcSubnets24 == nil {
+			h.srcSubnets24 = make(map[string]*epSubnetEntry, 64)
+		}
+		if len(h.srcSubnets24) >= epStatsMaxEntries/4 {
+			cutoff := now.Add(-epStatsWindow)
+			for k, v := range h.srcSubnets24 {
+				if v.lastTouch.Before(cutoff) {
+					delete(h.srcSubnets24, k)
+				}
+			}
+		}
+		ss, ok := h.srcSubnets24[srcKey]
+		if !ok {
+			ss = &epSubnetEntry{
+				windowStart: now,
+				dstIPs:      make(map[string]struct{}, 8),
+			}
+			h.srcSubnets24[srcKey] = ss
+		} else if now.Sub(ss.windowStart) > epStatsWindow {
+			ss.windowStart = now
+			clear(ss.dstIPs)
+		}
+		ss.lastTouch = now
+		if len(ss.dstIPs) < epMaxTrackedSetLen {
+			ss.dstIPs[dstPrefix] = struct{}{}
+		}
+	}
+}
+
+// GetClientPeerSubnets24 returns the number of distinct public /24 (IPv4) or /56 (IPv6)
+// destination subnets contacted by srcIP within the current 5-minute window.
+func (h *Hub) GetClientPeerSubnets24(srcIP net.IP, now time.Time) int {
+	if h == nil || srcIP == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-epStatsWindow)
+	h.epStatMu.RLock()
+	defer h.epStatMu.RUnlock()
+	if ss, ok := h.srcSubnets24[srcIP.String()]; ok && !ss.lastTouch.Before(cutoff) {
+		return len(ss.dstIPs)
+	}
+	return 0
 }
 
 // GetEndpointStats returns the 12 cheap 5-minute sliding-window endpoint features.
@@ -285,6 +336,11 @@ func (h *Hub) sweepEndpointStats(now time.Time) {
 	for k, v := range h.epSubnets24 {
 		if v.lastTouch.Before(cutoff) {
 			delete(h.epSubnets24, k)
+		}
+	}
+	for k, v := range h.srcSubnets24 {
+		if v.lastTouch.Before(cutoff) {
+			delete(h.srcSubnets24, k)
 		}
 	}
 }

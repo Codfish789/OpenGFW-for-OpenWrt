@@ -566,21 +566,31 @@ func ShannonEntropy(data []byte) float64 {
 
 // ExtractHandshakeFromRecords parses one or more TLS Handshake records and
 // returns the reassembled message body matching expectedType (ClientHello or ServerHello).
+// Per RFC 8446 §5.1, legacy_record_version minor byte is ignored (major byte 0x03),
+// and middlebox-compatibility ChangeCipherSpec (0x14) records before ServerHello are skipped.
 func ExtractHandshakeFromRecords(buf []byte, expectedType byte) (body []byte, needMore bool, invalid bool) {
 	if len(buf) < 5 {
 		return nil, true, false
-	}
-	if buf[0] != RecordHandshake || buf[1] != 0x03 || buf[2] > 0x04 {
-		return nil, false, true
 	}
 
 	var hs []byte
 	pos := 0
 	for pos+5 <= len(buf) {
-		if buf[pos] != RecordHandshake || buf[pos+1] != 0x03 || buf[pos+2] > 0x04 {
+		ct := buf[pos]
+		if buf[pos+1] != 0x03 {
 			return nil, false, true
 		}
 		recLen := int(binary.BigEndian.Uint16(buf[pos+3 : pos+5]))
+		if ct == RecordChangeSpec && expectedType == HandshakeServerHi && recLen > 0 && recLen <= 64 {
+			if pos+5+recLen > len(buf) {
+				return nil, true, false
+			}
+			pos += 5 + recLen
+			continue
+		}
+		if ct != RecordHandshake {
+			return nil, false, true
+		}
 		if recLen == 0 || recLen > 16384 {
 			return nil, false, true
 		}
@@ -672,7 +682,8 @@ func (t *recordFramingTracker) feed(data []byte) []parsedTLSRec {
 		data = data[need:]
 		t.hLen = 0
 		ct := t.hdr[0]
-		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 || t.hdr[2] > 0x04 {
+		// RFC 8446 §5.1: ignore legacy_record_version minor byte (require major 0x03).
+		if ct < 0x14 || ct > 0x17 || t.hdr[1] != 0x03 {
 			t.bad = true
 			break
 		}
@@ -695,6 +706,7 @@ type handshakeRecordAssembler struct {
 	hdr     [5]byte
 	hLen    int
 	recRem  int
+	skipRec bool // true while draining middlebox-compat ChangeCipherSpec (0x14) after HRR
 	hsBuf   []byte
 	hsNeed  int // 4 + hsLen once header is read; 0 if unknown
 	invalid bool
@@ -709,6 +721,14 @@ func (a *handshakeRecordAssembler) feed(data []byte, expectedType byte) (body []
 			n := a.recRem
 			if n > len(data) {
 				n = len(data)
+			}
+			if a.skipRec {
+				a.recRem -= n
+				data = data[n:]
+				if a.recRem == 0 {
+					a.skipRec = false
+				}
+				continue
 			}
 			// Only retain up to the exact needed handshake bytes (or cap).
 			take := n
@@ -756,11 +776,21 @@ func (a *handshakeRecordAssembler) feed(data []byte, expectedType byte) (body []
 		copy(a.hdr[a.hLen:], data[:need])
 		data = data[need:]
 		a.hLen = 0
-		if a.hdr[0] != RecordHandshake || a.hdr[1] != 0x03 || a.hdr[2] > 0x04 {
+		// RFC 8446 §5.1: ignore legacy_record_version minor byte (require major 0x03).
+		if a.hdr[1] != 0x03 {
 			a.invalid = true
 			return nil, false, true
 		}
 		recLen := int(binary.BigEndian.Uint16(a.hdr[3:5]))
+		if a.hdr[0] == RecordChangeSpec && expectedType == HandshakeServerHi && recLen > 0 && recLen <= 64 {
+			a.recRem = recLen
+			a.skipRec = true
+			continue
+		}
+		if a.hdr[0] != RecordHandshake {
+			a.invalid = true
+			return nil, false, true
+		}
 		if recLen == 0 || recLen > 16384 {
 			a.invalid = true
 			return nil, false, true

@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	maxTUICPackets    = 16
 	detectedThreshold = 70
 	suspectThreshold  = 45
 )
@@ -50,6 +51,7 @@ type stream struct {
 	disableMig      bool
 	initSize        int
 	largePkts       int
+	pendingVerify   bool
 }
 
 func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.PropUpdate, bool) {
@@ -87,10 +89,19 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		s.largePkts++
 	}
 
+	if s.pendingVerify && s.quicParsed {
+		upd, done := s.evaluate()
+		if done || s.pkts >= maxTUICPackets {
+			s.pendingVerify = false
+			return upd, true
+		}
+		return upd, false
+	}
+
 	if dir == pkganalyzer.DirClientToServer && !s.quicParsed {
 		if s.ctx.Shared != nil && s.ctx.Shared.QUIC.InitialDecrypted {
 			if !s.ctx.Shared.QUIC.ClientHelloParsed {
-				return nil, s.pkts >= 6
+				return nil, s.pkts >= maxTUICPackets
 			}
 			sq := &s.ctx.Shared.QUIC
 			s.quicParsed = true
@@ -111,12 +122,12 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 					s.hasH3ALPN = true
 				}
 			}
-			return s.evaluate(), true
+			return s.evaluate()
 		}
 
 		_, _, _, segs, err := quic.DecryptInitial(payload)
 		if err != nil {
-			if s.pkts >= 3 {
+			if s.pkts >= 6 {
 				return nil, true
 			}
 			return nil, false
@@ -129,7 +140,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 		}
 		ch, ok := s.crypto.TryClientHello()
 		if !ok {
-			return nil, s.pkts >= 6
+			return nil, s.pkts >= maxTUICPackets
 		}
 		s.quicParsed = true
 		s.sni = ch.SNI
@@ -150,16 +161,16 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 				s.hasH3ALPN = true
 			}
 		}
-		return s.evaluate(), true
+		return s.evaluate()
 	}
 
-	if s.pkts >= 6 {
+	if s.pkts >= maxTUICPackets {
 		return nil, true
 	}
 	return nil, false
 }
 
-func (s *stream) evaluate() *protocol.PropUpdate {
+func (s *stream) evaluate() (*protocol.PropUpdate, bool) {
 	if s.ctx.Intel != nil && s.sni != "" {
 		if matched, vendor := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, s.sni); matched {
 			s.ctx.Intel.RecordClientAccelerator(s.ctx.Flow.SrcIP, vendor, time.Now())
@@ -169,7 +180,7 @@ func (s *stream) evaluate() *protocol.PropUpdate {
 					"detected": false, "suspect": false, "score": 0, "sni": s.sni,
 					"reason": "exempt_game_accel_" + vendor,
 				},
-			}
+			}, true
 		}
 	}
 
@@ -227,18 +238,25 @@ func (s *stream) evaluate() *protocol.PropUpdate {
 			reason = "quic_h3_nonstd_port"
 		}
 	}
-	if s.hasDatagram && s.maxDatagramSize >= 1200 && nonStdPort && (consistency != pkgintel.SNIConsistent || s.disableMig) {
-		score += 35
+	if s.hasDatagram && s.maxDatagramSize >= 1200 && nonStdPort && consistency != pkgintel.SNIConsistent {
+		score += 25
 		if reason == "normal" {
 			reason = "quic_masque_datagram_proxy"
 		}
 	}
 
-	// Only record UDP port-hopping for suspicious non-443 or SNI-mismatched QUIC flows
-	// (never pollute port-hopping tracker with legitimate UDP:443 HTTP/3 traffic!).
-	if s.ctx.Intel != nil && (nonStdPort || consistency != pkgintel.SNIConsistent || s.hasTuicALPN || s.hasJuicityALPN) {
-		if _, hopping := s.ctx.Intel.RecordUDPPort(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()); hopping {
-			score += 30
+	deferVerify := consistency == pkgintel.SNIBareIP && score < detectedThreshold &&
+		s.ctx.Intel != nil && !s.pendingVerify && s.pkts < maxTUICPackets-1
+	if deferVerify {
+		s.pendingVerify = true
+	} else {
+		s.pendingVerify = false
+		// Only record UDP port-hopping for suspicious non-443 or SNI-mismatched QUIC flows
+		// (never pollute port-hopping tracker with legitimate UDP:443 HTTP/3 traffic!).
+		if s.ctx.Intel != nil && (nonStdPort || consistency != pkgintel.SNIConsistent || s.hasTuicALPN || s.hasJuicityALPN) {
+			if _, hopping := s.ctx.Intel.RecordUDPPort(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()); hopping {
+				score += 30
+			}
 		}
 	}
 
@@ -265,7 +283,7 @@ func (s *stream) evaluate() *protocol.PropUpdate {
 			"sni_consistency":   string(consistency),
 			"non_standard_port": nonStdPort,
 		},
-	}
+	}, !deferVerify
 }
 
 func (s *stream) Close(_ bool) *protocol.PropUpdate {

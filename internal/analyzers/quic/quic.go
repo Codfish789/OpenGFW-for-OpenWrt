@@ -19,7 +19,7 @@ const (
 	VersionV1 uint32 = 0x00000001 // RFC 9000 / 9001
 	VersionV2 uint32 = 0x6b3343cf // RFC 9369
 
-	maxQUICPackets = 8
+	maxQUICPackets = 16
 	maxCryptoBytes = 16384
 )
 
@@ -50,7 +50,7 @@ func DecryptInitial(pkt []byte) (version uint32, dcid, scid []byte, segments []C
 	pos := 0
 	var firstErr error
 	foundAny := false
-	for steps := 0; steps < 4 && pos+20 <= len(pkt); steps++ {
+	for steps := 0; steps < 16 && pos+20 <= len(pkt); steps++ {
 		sub := pkt[pos:]
 		first := sub[0]
 		// Long Header (bit 7 = 1). Allow RFC 9287 Fixed-Bit Greasing when version is known v1/v2.
@@ -549,6 +549,10 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 			sq.MaxIdleTimeout = tp.MaxIdleTimeout
 			sq.DisableMigration = tp.DisableMigration
 		}
+		clampedDGSize := tp.MaxDatagramSize
+		if clampedDGSize > 65535 {
+			clampedDGSize = 65535
+		}
 		return &protocol.PropUpdate{
 			Op: protocol.UpdateReplace,
 			Props: protocol.Props{
@@ -559,7 +563,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.Prop
 				"ja4":               ja4q,
 				"ech":               ch.HasECH,
 				"has_datagram":      tp.HasDatagram,
-				"max_datagram_size": int(tp.MaxDatagramSize),
+				"max_datagram_size": int(clampedDGSize),
 				"non_standard_port": s.ctx.Flow.DstPort != 443,
 				"req": protocol.Props{
 					"sni":  ch.SNI,

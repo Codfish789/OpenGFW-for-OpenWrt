@@ -666,21 +666,53 @@ func (w *worker) processPacket(streamID uint32, p gopacket.Packet, skipTCPChecks
 		}
 		dec := w.handleUDPAt(streamID, ipFlow, tr, ts)
 		if dec.Verdict == protocol.VerdictAcceptModify && len(dec.ModifiedPayload) > 0 {
-			netSer, okNet := netLayer.(gopacket.SerializableLayer)
-			if !okNet {
+			failClosed := func() protocol.VerdictDecision {
+				if w.capabilities().InlinePacketDrop {
+					return protocol.VerdictDecision{Verdict: protocol.VerdictDrop}
+				}
 				return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
 			}
-			_ = tr.SetNetworkLayerForChecksum(netLayer)
+			var netSer gopacket.SerializableLayer
+			var isV6 bool
+			switch nl := netLayer.(type) {
+			case *layers.IPv4:
+				ipCopy := *nl
+				ipCopy.Protocol = layers.IPProtocolUDP
+				netSer = &ipCopy
+				_ = tr.SetNetworkLayerForChecksum(&ipCopy)
+			case *layers.IPv6:
+				// Build a clean 40-byte IPv6 header pointing directly to UDP so any
+				// intermediate IPv6 extension headers do not corrupt NextHeader.
+				ipCopy := &layers.IPv6{
+					Version:      6,
+					TrafficClass: nl.TrafficClass,
+					FlowLabel:    nl.FlowLabel,
+					NextHeader:   layers.IPProtocolUDP,
+					HopLimit:     nl.HopLimit,
+					SrcIP:        nl.SrcIP,
+					DstIP:        nl.DstIP,
+				}
+				netSer = ipCopy
+				isV6 = true
+				_ = tr.SetNetworkLayerForChecksum(ipCopy)
+			default:
+				return failClosed()
+			}
 			_ = w.serBuf.Clear()
 			err := gopacket.SerializeLayers(w.serBuf, gopacket.SerializeOptions{
 				FixLengths:       true,
 				ComputeChecksums: true,
 			}, netSer, tr, gopacket.Payload(dec.ModifiedPayload))
 			if err != nil {
-				return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+				return failClosed()
 			}
 			cp := make([]byte, len(w.serBuf.Bytes()))
 			copy(cp, w.serBuf.Bytes())
+			// RFC 8200 §8.1: an IPv6 UDP checksum of 0x0000 MUST be transmitted as 0xFFFF.
+			if isV6 && len(cp) >= 48 && cp[46] == 0 && cp[47] == 0 {
+				cp[46] = 0xFF
+				cp[47] = 0xFF
+			}
 			dec.ModifiedPayload = cp
 		}
 		return dec
@@ -947,6 +979,24 @@ func (w *worker) preRouteFromDNS(meta protocol.FlowMeta, bag protocol.PropertyBa
 			w.audit.IncDisposition(protocol.ActionRoute, "dns_preroute", dec.RouteTarget, enforced)
 		}
 	}
+}
+
+func (w *worker) flushDNSObservations(shared *pkganalyzer.SharedFlowState, commit bool) {
+	if shared == nil || len(shared.PendingDNSObservations) == 0 {
+		return
+	}
+	if commit && w.intel != nil {
+		if scoped, ok := w.intel.(pkgintel.ScopedDNSRecorder); ok {
+			for _, obs := range shared.PendingDNSObservations {
+				scoped.RecordDNSObservation(obs)
+			}
+		} else {
+			for _, obs := range shared.PendingDNSObservations {
+				w.intel.RecordDNS(obs.Domain, obs.IPs, obs.TTL)
+			}
+		}
+	}
+	shared.PendingDNSObservations = shared.PendingDNSObservations[:0]
 }
 
 func (w *worker) applyAutoList(meta protocol.FlowMeta, autoList string, ttl time.Duration, ruleName string, enforced bool) string {

@@ -135,8 +135,15 @@ func (s *IPSet) AddPrefix(p netip.Prefix) {
 		return
 	}
 	p = p.Masked()
-	addr := p.Addr().Unmap()
+	origAddr := p.Addr()
 	bits := p.Bits()
+	if origAddr.Is4In6() {
+		if bits < 96 {
+			return
+		}
+		bits -= 96
+	}
+	addr := origAddr.Unmap()
 	if addr.Is4() {
 		if bits > 32 {
 			bits = 32

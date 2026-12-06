@@ -355,13 +355,25 @@ func TestVLESSXUDPAllTransports(t *testing.T) {
 		t.Fatalf("VLESS+mKCP large-MTU encrypted KCP was not detected")
 	}
 
-	// 6. VLESS + mKCP wechat-video fake header (0xa1 0x08) -> detected!
+	// 6. VLESS + mKCP wechat-video fake header (V2Ray fixed signature [0xa1 0x08] + [6:12]=00 10 11 18 30 22) -> detected,
+	//    while plain real WeChat video packets without V2Ray's fixed bytes must NOT false-positive!
+	realWxSt := va.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: srcIP, DstIP: vpsIP, DstPort: 20003}, Intel: hub})
+	for i := 0; i < 3; i++ {
+		p := make([]byte, 900)
+		_, _ = rand.Read(p)
+		p[0], p[1] = 0xa1, 0x08
+		p[6] = 0xFF
+		if u, _ := realWxSt.Feed(pkganalyzer.DirClientToServer, p); u != nil && u.Props.Bool("detected") {
+			t.Fatalf("real WeChat video packet without V2Ray fixed bytes falsely triggered vless_mkcp_wechat: %+v", u)
+		}
+	}
 	wxSt := va.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: srcIP, DstIP: vpsIP, DstPort: 20002}, Intel: hub})
 	var wxHit bool
 	for i := 0; i < 3; i++ {
 		p := make([]byte, 900)
 		_, _ = rand.Read(p)
 		p[0], p[1] = 0xa1, 0x08
+		copy(p[6:12], []byte{0x00, 0x10, 0x11, 0x18, 0x30, 0x22})
 		if u, d := wxSt.Feed(pkganalyzer.DirClientToServer, p); d && u != nil && u.Props.Bool("detected") {
 			wxHit = true
 			break
@@ -629,12 +641,19 @@ func TestMainstreamVPNAndAntiCensorshipProtocols(t *testing.T) {
 		t.Fatalf("Cloudflare WARP missed: done=%v upd=%+v", dWarp, uWarp)
 	}
 
-	// 3. Tailscale Disco magic ("TS💬")!
+	// 3. Tailscale Disco magic ("TS💬"): unilateral client packet must NOT trigger detected=true;
+	//    bidirectional client+server Disco with distinct 32B node keys confirms!
 	tsSt := wgAn.NewUDPStream(pkganalyzer.Context{Flow: protocol.FlowMeta{SrcIP: srcIP, DstIP: vpsIP, DstPort: 41641}, Intel: hub})
-	disco := append([]byte{0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac}, make([]byte, 48)...)
-	uTS, dTS := tsSt.Feed(pkganalyzer.DirClientToServer, disco)
+	discoC := append([]byte{0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac}, make([]byte, 48)...)
+	discoC[6] = 0x11
+	if uUni, dUni := tsSt.Feed(pkganalyzer.DirClientToServer, discoC); dUni || (uUni != nil && uUni.Props.Bool("detected")) {
+		t.Fatalf("unilateral client Tailscale Disco must not emit detected=true: done=%v upd=%+v", dUni, uUni)
+	}
+	discoS := append([]byte{0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac}, make([]byte, 48)...)
+	discoS[6] = 0x22
+	uTS, dTS := tsSt.Feed(pkganalyzer.DirServerToClient, discoS)
 	if !dTS || uTS == nil || !uTS.Props.Bool("detected") || uTS.Props.String("variant") != "tailscale_disco" {
-		t.Fatalf("Tailscale Disco missed: done=%v upd=%+v", dTS, uTS)
+		t.Fatalf("bidirectional Tailscale Disco missed: done=%v upd=%+v", dTS, uTS)
 	}
 
 	// 4. ZeroTier VL1 (80-bit bidirectional 40-bit node address swap on UDP 9993)!

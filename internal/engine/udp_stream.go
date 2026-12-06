@@ -321,10 +321,6 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 		s.shared.PublishSNISnapshot(s.shared.TLS.SNI, s.shared.QUIC.SNI)
 	}
 
-	if dnsUpdated {
-		s.worker.preRouteFromDNS(s.meta, s.bag, pol)
-	}
-
 	if (updated || s.virgin) && pol != nil {
 		s.virgin = false
 		if updated {
@@ -335,6 +331,11 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 			}
 		}
 		res := pol.Evaluate(s.meta, s.bag)
+		dnsAllowed := res.Action != protocol.ActionBlock && res.Action != protocol.ActionDrop && res.Action != protocol.ActionModify
+		s.worker.flushDNSObservations(s.shared, dnsAllowed)
+		if dnsUpdated && dnsAllowed {
+			s.worker.preRouteFromDNS(s.meta, s.bag, pol)
+		}
 		if len(res.LogMatches) > 0 {
 			if s.loggedRule == nil {
 				s.loggedRule = make(map[string]struct{}, len(res.LogMatches))
@@ -346,6 +347,7 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 			enforced := mode != protocol.ModeAudit
 			outcome := "audit_only"
 			var rewritten []byte
+			failClosedDrop := false
 			if enforced {
 				if !s.worker.capabilities().InlinePacketModify {
 					enforced = false
@@ -353,15 +355,23 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 				} else if res.Modifier == nil {
 					enforced = false
 					outcome = "enforcement_failed"
+					failClosedDrop = s.worker.capabilities().InlinePacketDrop
 				} else if rw, err := res.Modifier.Rewrite(payload); err != nil || len(rw) == 0 {
-					enforced = false
-					outcome = "enforcement_failed"
+					// Fail closed on inline NFQUEUE when a matched sinkhole/rewrite fails on
+					// malformed/oversized DNS packets so attackers cannot bypass DNS sinkholes.
+					enforced = s.worker.capabilities().InlinePacketDrop
+					if enforced {
+						outcome = "enforced_drop_fallback"
+						failClosedDrop = true
+					} else {
+						outcome = "enforcement_failed"
+					}
 				} else {
 					rewritten = rw
 					outcome = "enforced_ok"
 				}
 			}
-			if enforced && len(rewritten) > 0 && s.worker.deferSyncAudit {
+			if enforced && (len(rewritten) > 0 || failClosedDrop) && s.worker.deferSyncAudit {
 				s.worker.pendingSync = &pendingAuditCommit{
 					meta:          s.meta,
 					action:        protocol.ActionModify,
@@ -373,6 +383,9 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 					autoListTTL:   res.AutoListTTL,
 					mode:          mode,
 					logEvent:      true,
+				}
+				if failClosedDrop {
+					return protocol.VerdictDecision{Verdict: protocol.VerdictDrop}
 				}
 				return protocol.VerdictDecision{
 					Verdict:         protocol.VerdictAcceptModify,
@@ -410,6 +423,9 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 					s.worker.notifier.Emit(ev)
 				}
 			}
+			if enforced && failClosedDrop {
+				return protocol.VerdictDecision{Verdict: protocol.VerdictDrop}
+			}
 			if enforced && len(rewritten) > 0 {
 				return protocol.VerdictDecision{
 					Verdict:         protocol.VerdictAcceptModify,
@@ -426,6 +442,11 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 			}
 			return vd
 		}
+	} else if dnsUpdated {
+		s.worker.flushDNSObservations(s.shared, true)
+		s.worker.preRouteFromDNS(s.meta, s.bag, pol)
+	} else {
+		s.worker.flushDNSObservations(s.shared, true)
 	}
 
 	if len(s.active) == 0 && !s.finalized {
