@@ -335,3 +335,9 @@ func RecordEndpointSignalForFlow(hub Hub, streamID int64, srcIP, dstIP net.IP, d
 type DistinctDNSTunnelRecorder interface {
 	RecordDNSTunnelQueryUnique(srcIP net.IP, baseZone, qname string, qtype uint16, now time.Time) (distinctCount int, detected bool)
 }
+
+// ClientPeerFanoutReader is optionally implemented by intelligence hubs that track
+// distinct remote /24 (IPv4) or /56 (IPv6) destination subnets contacted by each LAN client.
+type ClientPeerFanoutReader interface {
+	GetClientPeerSubnets24(srcIP net.IP, now time.Time) int
+}

@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -162,6 +163,20 @@ def fetch_zenodo_files(record_url: str) -> List[Dict[str, str]]:
     return files
 
 
+def safe_download_target(base_dir: Path, remote_key: str) -> Path:
+    """Reject path traversal or directory components in remote Zenodo file keys."""
+    if not remote_key or "\x00" in remote_key or "/" in remote_key or "\\" in remote_key or ".." in remote_key:
+        raise ValueError(f"unsafe remote file key rejected: {remote_key!r}")
+    name = os.path.basename(remote_key)
+    if not name or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise ValueError(f"invalid remote file key rejected: {remote_key!r}")
+    base_resolved = base_dir.resolve()
+    dst = (base_resolved / name).resolve()
+    if dst.parent != base_resolved:
+        raise ValueError(f"resolved download target escapes dataset directory: {dst}")
+    return dst
+
+
 def download_file(url: str, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "OpenGFW-ML-Downloader/2.0"})
@@ -213,7 +228,7 @@ def main() -> int:
                 try:
                     files = fetch_zenodo_files(spec.url)[: max(1, args.max_files)]
                     for fmeta in files:
-                        dst = ds_dir / fmeta["key"]
+                        dst = safe_download_target(ds_dir, fmeta["key"])
                         if not dst.exists():
                             print(f"[download] {spec.id}/{fmeta['key']} ({fmeta['size']} bytes)...")
                             download_file(fmeta["url"], dst)

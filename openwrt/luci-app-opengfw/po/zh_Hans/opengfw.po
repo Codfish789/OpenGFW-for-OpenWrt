@@ -1461,3 +1461,51 @@ msgstr "VPN"
 
 msgid "Enforcement mode switched to %s and saved."
 msgstr "执行模式已切换为 %s 并持久化保存。"
+
+msgid "Auto (0x00030000+)"
+msgstr "自动分配（0x00030000+）"
+
+msgid "Auto (201+)"
+msgstr "自动分配（201+）"
+
+msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, AmneziaWG) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (WireGuard, OpenVPN, IPsec/ESP/GRE, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier) belong to \"vpn\", and utility tunnels (SSH, SOCKS, HTTP CONNECT) belong to \"other\"."
+msgstr "默认情况下，“circumvention”匹配主流代理/翻墙协议（VLESS/XUDP、REALITY、Hysteria 2、TUIC/Juicity/MASQUE、AnyTLS、XHTTP、Mieru、Trojan、simple-obfs、Tor、MTProto、DNS Tunnel、FET、UDP-FET、AmneziaWG），并通过 GeoIP Exclude = cn 放行国内 IP。企业/组网 VPN（WireGuard、OpenVPN、IPsec/ESP/GRE、SoftEther、SSTP、AnyConnect、Tailscale、ZeroTier）归属“vpn”，通用隧道（SSH、SOCKS、HTTP CONNECT）归属“other”。"
+
+msgid "Clear Saved Webhook Secret"
+msgstr "清除已保存的 Webhook 密钥"
+
+msgid "Clear Saved Webhook URL"
+msgstr "清除已保存的 Webhook URL"
+
+msgid "Clear Webhook Secret"
+msgstr "清除 Webhook 密钥"
+
+msgid "Clear Webhook URL"
+msgstr "清除 Webhook URL"
+
+msgid "Cleared saved Webhook Secret."
+msgstr "已清除保存的 Webhook 密钥。"
+
+msgid "Cleared saved Webhook URL."
+msgstr "已清除保存的 Webhook URL。"
+
+msgid "Failed to load custom rules (save disabled to prevent data loss): "
+msgstr "加载自定义规则失败（已禁用保存以防止数据丢失）："
+
+msgid "Failed to load file (save disabled to prevent data loss): "
+msgstr "加载文件失败（已禁用保存以防止数据丢失）："
+
+msgid "Failed to read custom rules file"
+msgstr "读取自定义规则文件失败"
+
+msgid "Failed to read file"
+msgstr "读取文件失败"
+
+msgid "fe80::1 / 2001:db8::1 (Optional)"
+msgstr "fe80::1 / 2001:db8::1（可选）"
+
+msgid "Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, vpn, other). Enable, disable, edit, reorder, or add custom categories freely."
+msgstr "第 2 层将第 1 层识别的协议与 GeoIP 地区/类别、GeoSite、域名及 CIDR 规则结合，统一归类到各个流量分类（默认：circumvention、accelerator、vpn、other）。可自由启用、停用、编辑、排序或新增自定义分类。"
+
+msgid "Next-Hop IPv6 Gateway (Optional)"
+msgstr "下一跳 IPv6 网关（可选）"

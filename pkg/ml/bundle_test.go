@@ -21,6 +21,7 @@ import (
 func buildTestBundle(t *testing.T, priv ed25519.PrivateKey, schemaHash string, tamperArtifact bool) string {
 	t.Helper()
 	tcpLGB := []byte("mock-lightgbm-tcp-model-v2")
+	udpLGB := []byte("mock-lightgbm-udp-model-v2")
 	onnxBytes := []byte("mock-onnx-int8-m2-model-v2")
 	centroids := []byte("0 0.05 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
 
@@ -38,6 +39,7 @@ func buildTestBundle(t *testing.T, priv ed25519.PrivateKey, schemaHash string, t
 		Classes:              append([]string(nil), CanonicalClassOrder...),
 		Files: map[string]string{
 			"m1_tcp.lgb":           sha256Hex(tcpLGB),
+			"m1_udp.lgb":           sha256Hex(udpLGB),
 			"multimodal_int8.onnx": sha256Hex(onnxBytes),
 			"osr_centroids.tsv":    sha256Hex(centroids),
 		},
@@ -74,6 +76,7 @@ func buildTestBundle(t *testing.T, priv ed25519.PrivateKey, schemaHash string, t
 	addFile("manifest.json", mBytes)
 	addFile("manifest.sig.json", sBytes)
 	addFile("m1_tcp.lgb", tcpLGB)
+	addFile("m1_udp.lgb", udpLGB)
 	addFile("multimodal_int8.onnx", onnxBytes)
 	addFile("osr_centroids.tsv", centroids)
 	if err := tw.Close(); err != nil {
@@ -227,5 +230,34 @@ func TestBundleTarHardeningAndClassOrderValidation(t *testing.T) {
 	})
 	if _, err := VerifyAndActivateBundle(badClsBundle, pubPath, filepath.Join(t.TempDir(), "s3"), true); err == nil {
 		t.Fatalf("expected reordered classes manifest to be rejected")
+	}
+
+	// 4. Legacy single m1_gbdt.lgb (or missing m1_udp.lgb) MUST be rejected!
+	legacyLGB := []byte("legacy-single-lgb")
+	legacyManifest := BundleManifest{
+		Format:               "ogml2",
+		Version:              "v2.1.0-legacy",
+		ActiveTier:           "M1",
+		EscalatePolicy:       "never",
+		SchemaHash:           validSchema,
+		ExtractorVersion:     FeatureExtractorVersion,
+		ExtractorFingerprint: fmt.Sprintf("0x%016x", ComputeExtractorFingerprint()),
+		IntelProfile:         FeatureIntelProfile,
+		Classes:              append([]string(nil), CanonicalClassOrder...),
+		Files:                map[string]string{"m1_gbdt.lgb": sha256Hex(legacyLGB)},
+	}
+	lmBytes, _ := json.Marshal(legacyManifest)
+	lsBytes, _ := json.Marshal(BundleSignature{
+		SHA256:        sha256Hex(lmBytes),
+		Ed25519SigHex: hex.EncodeToString(ed25519.Sign(priv, lmBytes)),
+	})
+	legacyBundle := writeTar(func(tw *tar.Writer) {
+		for name, b := range map[string][]byte{"manifest.json": lmBytes, "manifest.sig.json": lsBytes, "m1_gbdt.lgb": legacyLGB} {
+			_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(b))})
+			_, _ = tw.Write(b)
+		}
+	})
+	if _, err := VerifyAndActivateBundle(legacyBundle, pubPath, filepath.Join(t.TempDir(), "s4"), true); err == nil {
+		t.Fatalf("expected legacy m1_gbdt.lgb bundle to be rejected")
 	}
 }

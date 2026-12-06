@@ -437,19 +437,23 @@ def run_neural_tier(
             torch.from_numpy(np.asarray(y_list, dtype=np.int64)),
         )
 
+    if not train_s or not test_s:
+        return {"error": "empty_train_or_test_split"}
+
     tr_tensors = to_tensors(train_s, augment=True)
-    va_tensors = to_tensors(val_s, augment=False)
+    has_val = len(val_s) > 0
+    va_tensors = to_tensors(val_s, augment=False) if has_val else None
     te_tensors = to_tensors(test_s, augment=False)
 
     y_np = tr_tensors[4].numpy()
     cw = np.ones(len(IDX_TO_CLASS), dtype=np.float32)
     uniq, cnts = np.unique(y_np, return_counts=True)
     for c, cnt in zip(uniq, cnts):
-        cw[int(c)] = min(5.0, float(np.sqrt(len(y_np) / (len(uniq) * cnt))))
+        cw[int(c)] = min(5.0, float(np.sqrt(len(y_np) / max(1, len(uniq) * cnt))))
     cw_tensor = torch.from_numpy(cw).to(device)
 
     tr_loader = DataLoader(TensorDataset(*tr_tensors), batch_size=batch_size, shuffle=True, pin_memory=(device.type == "cuda"))
-    va_loader = DataLoader(TensorDataset(*va_tensors), batch_size=batch_size * 2, shuffle=False)
+    va_loader = DataLoader(TensorDataset(*va_tensors), batch_size=batch_size * 2, shuffle=False) if has_val and va_tensors is not None else None
 
     model = MultiModalTrafficNet(num_classes=len(IDX_TO_CLASS), tier=tier).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=1e-2)
@@ -482,58 +486,66 @@ def run_neural_tier(
                 opt.zero_grad(set_to_none=True)
         sched.step()
 
-        model.eval()
-        val_loss = 0.0
-        val_n = 0
-        with torch.no_grad():
-            for bt, bs, br, bg, by in va_loader:
-                bt, bs, br, bg, by = bt.to(device), bs.to(device), br.to(device).float() / 255.0, bg.to(device), by.to(device)
-                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    logits, _ = model(bt, bs, br, bg)
-                    l = torch.nn.functional.cross_entropy(logits, by, weight=cw_tensor)
-                val_loss += float(l.item()) * len(by)
-                val_n += len(by)
-        avg_val = val_loss / max(1, val_n)
-        if avg_val < best_val_loss:
-            best_val_loss = avg_val
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        print(f"  [{tier}] epoch {ep+1}/{epochs} val_wce={avg_val:.4f}", flush=True)
+        if va_loader is not None:
+            model.eval()
+            val_loss = 0.0
+            val_n = 0
+            with torch.no_grad():
+                for bt, bs, br, bg, by in va_loader:
+                    bt, bs, br, bg, by = bt.to(device), bs.to(device), br.to(device).float() / 255.0, bg.to(device), by.to(device)
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        logits, _ = model(bt, bs, br, bg)
+                        l = torch.nn.functional.cross_entropy(logits, by, weight=cw_tensor)
+                    val_loss += float(l.item()) * len(by)
+                    val_n += len(by)
+            avg_val = val_loss / max(1, val_n)
+            if avg_val < best_val_loss:
+                best_val_loss = avg_val
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            print(f"  [{tier}] epoch {ep+1}/{epochs} val_wce={avg_val:.4f}", flush=True)
+        else:
+            print(f"  [{tier}] epoch {ep+1}/{epochs} (no val split)", flush=True)
 
     if best_state is not None:
         model.load_state_dict(best_state)
 
     # Post-hoc L-BFGS Temperature Scaling strictly on UNWEIGHTED validation logits (drives ECE < 0.02!)
     model.eval()
-    val_logits_list, val_y_list = [], []
-    with torch.no_grad():
-        cur_t = float(model.temperature.clamp(min=0.25, max=10.0).item())
-        for bt, bs, br, bg, by in va_loader:
-            logits, _ = model(bt.to(device), bs.to(device), br.to(device).float() / 255.0, bg.to(device))
-            # Recover unscaled logits = logits * cur_t
-            val_logits_list.append((logits * cur_t).cpu())
-            val_y_list.append(by.cpu())
-    val_raw_logits = torch.cat(val_logits_list, dim=0)
-    val_targets = torch.cat(val_y_list, dim=0)
-    pre_probs = torch.softmax(val_raw_logits / cur_t, dim=-1).numpy()
-    ece_before = compute_ece(pre_probs.max(axis=1).tolist(), (pre_probs.argmax(axis=1) == val_targets.numpy()).tolist())
+    fitted_t = 1.0
+    ece_before = 0.0
+    ece_after = 0.0
+    if va_loader is not None:
+        val_logits_list, val_y_list = [], []
+        with torch.no_grad():
+            cur_t = float(model.temperature.clamp(min=0.25, max=10.0).item())
+            for bt, bs, br, bg, by in va_loader:
+                logits, _ = model(bt.to(device), bs.to(device), br.to(device).float() / 255.0, bg.to(device))
+                # Recover unscaled logits = logits * cur_t
+                val_logits_list.append((logits * cur_t).cpu())
+                val_y_list.append(by.cpu())
+        if val_logits_list:
+            val_raw_logits = torch.cat(val_logits_list, dim=0)
+            val_targets = torch.cat(val_y_list, dim=0)
+            pre_probs = torch.softmax(val_raw_logits / cur_t, dim=-1).numpy()
+            ece_before = compute_ece(pre_probs.max(axis=1).tolist(), (pre_probs.argmax(axis=1) == val_targets.numpy()).tolist())
 
-    log_temp = torch.nn.Parameter(torch.zeros(1))
-    lbfgs = torch.optim.LBFGS([log_temp], lr=0.2, max_iter=40)
+            log_temp = torch.nn.Parameter(torch.zeros(1))
+            lbfgs = torch.optim.LBFGS([log_temp], lr=0.2, max_iter=40)
 
-    def _closure():
-        lbfgs.zero_grad()
-        temp = torch.exp(log_temp).clamp(min=0.25, max=10.0)
-        loss = torch.nn.functional.cross_entropy(val_raw_logits / temp, val_targets)
-        loss.backward()
-        return loss
+            def _closure():
+                lbfgs.zero_grad()
+                temp = torch.exp(log_temp).clamp(min=0.25, max=10.0)
+                loss = torch.nn.functional.cross_entropy(val_raw_logits / temp, val_targets)
+                loss.backward()
+                return loss
 
-    lbfgs.step(_closure)
-    fitted_t = float(torch.exp(log_temp).clamp(min=0.25, max=10.0).item())
-    with torch.no_grad():
-        model.temperature.fill_(fitted_t)
-    post_probs = torch.softmax(val_raw_logits / fitted_t, dim=-1).numpy()
-    ece_after = compute_ece(post_probs.max(axis=1).tolist(), (post_probs.argmax(axis=1) == val_targets.numpy()).tolist())
-    print(f"  [{tier}] temperature scaling: T={fitted_t:.3f} val_ECE {ece_before:.4f} -> {ece_after:.4f}", flush=True)
+            lbfgs.step(_closure)
+            fitted_t = float(torch.exp(log_temp).clamp(min=0.25, max=10.0).item())
+            with torch.no_grad():
+                model.temperature.fill_(fitted_t)
+            post_probs = torch.softmax(val_raw_logits / fitted_t, dim=-1).numpy()
+            ece_after = compute_ece(post_probs.max(axis=1).tolist(), (post_probs.argmax(axis=1) == val_targets.numpy()).tolist())
+            print(f"  [{tier}] temperature scaling: T={fitted_t:.3f} val_ECE {ece_before:.4f} -> {ece_after:.4f}", flush=True)
 
     # Compute real 16D SupCon class centroids on unaugmented train_s embeddings!
     tr_clean_tensors = to_tensors(train_s, augment=False)
@@ -548,11 +560,12 @@ def run_neural_tier(
 
     # Calibrate 99.5th-percentile OSR threshold on validation embeddings
     va_embs = []
-    with torch.no_grad():
-        for bt, bs, br, bg, _ in va_loader:
-            _, emb = model(bt.to(device), bs.to(device), br.to(device).float() / 255.0, bg.to(device))
-            va_embs.append(emb.cpu().numpy())
-    va_osr = score_osr_distances(np.concatenate(va_embs, axis=0), centroids)
+    if va_loader is not None:
+        with torch.no_grad():
+            for bt, bs, br, bg, _ in va_loader:
+                _, emb = model(bt.to(device), bs.to(device), br.to(device).float() / 255.0, bg.to(device))
+                va_embs.append(emb.cpu().numpy())
+    va_osr = score_osr_distances(np.concatenate(va_embs, axis=0), centroids) if va_embs else np.array([], dtype=np.float32)
     osr_p995 = float(np.percentile(va_osr, 99.5)) if len(va_osr) > 0 else 3.50
     osr_thr = max(2.5, min(6.0, osr_p995))
     print(f"  [{tier}] SupCon OSR centroids={len(centroids)} val_p99.5={osr_p995:.2f} -> osr_threshold={osr_thr:.2f}", flush=True)

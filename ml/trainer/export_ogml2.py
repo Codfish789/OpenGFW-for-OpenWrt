@@ -48,7 +48,7 @@ def export_onnx_and_quantize(
     import torch.nn as nn
     from models import MultiModalTrafficNet
 
-    payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     tier = payload["tier"]
     base_model = MultiModalTrafficNet(num_classes=len(IDX_TO_CLASS), tier=tier)
     base_model.load_state_dict(payload["state_dict"])
@@ -212,7 +212,7 @@ def generate_golden_parity_tsv(
                 if p_m1 is not None:
                     order = np.argsort(p_m1)[::-1]
                     p1, p2 = float(p_m1[order[0]]), float(p_m1[order[1]])
-                    if (p1 >= 0.15) and (p1 < min_prob or (p1 - p2) < min_margin):
+                    if p1 < min_prob or (p1 - p2) < min_margin:
                         gray_chosen.append(s)
             if len(chosen) >= 10 and (sess is None or len(gray_chosen) >= 4):
                 break
@@ -240,7 +240,7 @@ def generate_golden_parity_tsv(
             if probs is not None:
                 order = np.argsort(probs)[::-1]
                 p1, p2 = float(probs[order[0]]), float(probs[order[1]])
-                is_gray = (p1 >= 0.15) and (p1 < min_prob or (p1 - p2) < min_margin)
+                is_gray = (p1 < min_prob or (p1 - p2) < min_margin)
                 if is_gray and sess is not None:
                     grp = build_graph_feats(s.proto, tab).reshape(1, 16)
                     raw = np.zeros((1, MAX_RAW_PKTS, RAW_PKT_BYTES), dtype=np.float32)
@@ -307,15 +307,18 @@ def main() -> int:
     active_tier = "M1"
     calibrated_osr_thr = 2.50
 
-    if args.lgb and Path(args.lgb).exists():
-        artifacts["m1_gbdt.lgb"] = Path(args.lgb)
+    if args.lgb:
+        raise SystemExit(
+            "error: legacy --lgb (single m1_gbdt.lgb) is unsupported because TCP uses 64 dims and UDP uses 48 dims; "
+            "pass both --tcp-lgb and --udp-lgb instead."
+        )
     if args.tcp_lgb and Path(args.tcp_lgb).exists():
         artifacts["m1_tcp.lgb"] = Path(args.tcp_lgb)
     if args.udp_lgb and Path(args.udp_lgb).exists():
         artifacts["m1_udp.lgb"] = Path(args.udp_lgb)
     if args.ckpt and Path(args.ckpt).exists():
         import torch
-        ckpt_meta = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        ckpt_meta = torch.load(args.ckpt, map_location="cpu", weights_only=True)
         tier_name = str(ckpt_meta.get("tier", "m2")).lower()
         active_tier = tier_name.upper()
         if "osr_threshold" in ckpt_meta:

@@ -161,10 +161,22 @@ def iter_jsonl_records(paths: Sequence[Path], verify_schema: bool = True) -> Ite
                 if not line:
                     continue
                 obj = json.loads(line)
-                if verify_schema and obj.get("schema_hash") and obj["schema_hash"] != EXPECTED_SCHEMA_HASH:
-                    raise ValueError(
-                        f"{p}:{line_no}: schema_hash mismatch {obj['schema_hash']} != {EXPECTED_SCHEMA_HASH}"
-                    )
+                if verify_schema:
+                    sh = str(obj.get("schema_hash") or "").strip()
+                    if sh.lower() != EXPECTED_SCHEMA_HASH.lower():
+                        raise ValueError(
+                            f"{p}:{line_no}: schema_hash mismatch {sh!r} != {EXPECTED_SCHEMA_HASH!r}"
+                        )
+                    ev = str(obj.get("extractor_version") or "").strip()
+                    if ev != EXPECTED_EXTRACTOR_VERSION:
+                        raise ValueError(
+                            f"{p}:{line_no}: extractor_version mismatch {ev!r} != {EXPECTED_EXTRACTOR_VERSION!r}"
+                        )
+                    efp = str(obj.get("extractor_fingerprint") or "").strip()
+                    if efp.lower() != EXPECTED_EXTRACTOR_FINGERPRINT.lower():
+                        raise ValueError(
+                            f"{p}:{line_no}: extractor_fingerprint mismatch {efp!r} != {EXPECTED_EXTRACTOR_FINGERPRINT!r}"
+                        )
                 fam = obj["label_family"]
                 if fam not in CLASS_TO_IDX:
                     continue

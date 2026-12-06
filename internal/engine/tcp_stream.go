@@ -318,6 +318,7 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 	s.active = kept
 	if s.shared != nil {
 		s.shared.PublishSNISnapshot(s.shared.TLS.SNI, s.shared.QUIC.SNI)
+		publishAsyncSafetySnapshots(s.shared, s.bag)
 	}
 
 	if (updated || s.virgin) && pol != nil {

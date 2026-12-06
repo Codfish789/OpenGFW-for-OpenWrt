@@ -119,6 +119,8 @@ type SharedFlowState struct {
 	lastPktUnixNano atomic.Int64
 	tlsSNISnap      atomic.Value // string
 	quicSNISnap     atomic.Value // string
+	gameAccelSnap   atomic.Value // string (vendor)
+	confirmedVPN    atomic.Value // string (protocol name)
 }
 
 // SetLastPacketTime records the packet's capture-point timestamp for both the owning worker
@@ -167,6 +169,44 @@ func (s *SharedFlowState) SnapshotSNI() (tlsSNI, quicSNI string) {
 		quicSNI = v
 	}
 	return tlsSNI, quicSNI
+}
+
+// PublishGameAccel records a confirmed commercial game accelerator vendor for async readers.
+func (s *SharedFlowState) PublishGameAccel(vendor string) {
+	if s == nil || vendor == "" {
+		return
+	}
+	s.gameAccelSnap.Store(vendor)
+}
+
+// SnapshotGameAccel returns any published game accelerator vendor safely from any goroutine.
+func (s *SharedFlowState) SnapshotGameAccel() string {
+	if s == nil {
+		return ""
+	}
+	if v, ok := s.gameAccelSnap.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// PublishConfirmedVPN records a confirmed enterprise/mesh VPN protocol name for async readers.
+func (s *SharedFlowState) PublishConfirmedVPN(proto string) {
+	if s == nil || proto == "" {
+		return
+	}
+	s.confirmedVPN.Store(proto)
+}
+
+// SnapshotConfirmedVPN returns any published confirmed enterprise VPN protocol name safely.
+func (s *SharedFlowState) SnapshotConfirmedVPN() string {
+	if s == nil {
+		return ""
+	}
+	if v, ok := s.confirmedVPN.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 // Context passes immutable stream metadata, logger, shared intelligence, and

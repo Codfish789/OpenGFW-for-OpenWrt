@@ -162,7 +162,9 @@ func VerifyAndActivateBundle(bundlePath, pubKeyPEMPath, activeDir string, requir
 	}
 	defer gzr.Close()
 
-	tr := tar.NewReader(gzr)
+	// Cap total decompressed stream read (headers + padding + payloads) against gzip bombs.
+	const maxDecompressedStreamBytes = maxBundleTotalBytes + 2*1024*1024
+	tr := tar.NewReader(io.LimitReader(gzr, maxDecompressedStreamBytes))
 	members := make(map[string][]byte, 8)
 	var totalBytes int64
 	entryCount := 0
@@ -249,7 +251,7 @@ func VerifyAndActivateBundle(bundlePath, pubKeyPEMPath, activeDir string, requir
 		escPol = "gray_only"
 	}
 	switch escPol {
-	case "gray_only", "mid_plus_gray", "mid_and_gray":
+	case "gray_only", "mid_plus_gray", "mid_and_gray", "never":
 		if escPol == "mid_and_gray" {
 			escPol = "mid_plus_gray"
 		}
@@ -321,7 +323,8 @@ func VerifyAndActivateBundle(bundlePath, pubKeyPEMPath, activeDir string, requir
 	if len(manifest.Files) == 0 {
 		return nil, errors.New("bundle manifest declares zero model artifacts")
 	}
-	hasLGB := false
+	hasTCPLGB := false
+	hasUDPLGB := false
 	hasONNX := false
 	for name, wantHash := range manifest.Files {
 		if !isSafeArchiveName(name) {
@@ -336,14 +339,18 @@ func VerifyAndActivateBundle(bundlePath, pubKeyPEMPath, activeDir string, requir
 			return nil, fmt.Errorf("artifact %q sha256 mismatch: got %s want %s", name, gotHash, wantHash)
 		}
 		switch name {
-		case "m1_tcp.lgb", "m1_udp.lgb", "m1_gbdt.lgb":
-			hasLGB = true
+		case "m1_tcp.lgb":
+			hasTCPLGB = true
+		case "m1_udp.lgb":
+			hasUDPLGB = true
+		case "m1_gbdt.lgb":
+			return nil, errors.New("legacy single m1_gbdt.lgb is unsupported (64-dim TCP vs 48-dim UDP mismatch); bundle must provide separate m1_tcp.lgb and m1_udp.lgb")
 		case "multimodal_int8.onnx", "multimodal.onnx":
 			hasONNX = true
 		}
 	}
-	if !hasLGB {
-		return nil, errors.New("bundle manifest missing required LightGBM model artifact (m1_tcp.lgb / m1_udp.lgb)")
+	if !hasTCPLGB || !hasUDPLGB {
+		return nil, errors.New("bundle manifest missing required LightGBM model artifacts (both m1_tcp.lgb and m1_udp.lgb are required)")
 	}
 	if (tier == "M2" || tier == "M3" || tier == "M4") && !hasONNX {
 		return nil, fmt.Errorf("bundle manifest tier=%s missing required ONNX model artifact", tier)
@@ -412,13 +419,6 @@ func VerifyAndActivateBundle(bundlePath, pubKeyPEMPath, activeDir string, requir
 			act.TCPLGBPath = dst
 		case "m1_udp.lgb":
 			act.UDPLGBPath = dst
-		case "m1_gbdt.lgb":
-			if act.TCPLGBPath == "" {
-				act.TCPLGBPath = dst
-			}
-			if act.UDPLGBPath == "" {
-				act.UDPLGBPath = dst
-			}
 		case "multimodal_int8.onnx", "multimodal.onnx":
 			if act.ONNXPath == "" || name == "multimodal_int8.onnx" {
 				act.ONNXPath = dst

@@ -319,6 +319,7 @@ func (s *udpStream) feed(dir pkganalyzer.Direction, payload []byte, ts time.Time
 	s.active = kept
 	if s.shared != nil {
 		s.shared.PublishSNISnapshot(s.shared.TLS.SNI, s.shared.QUIC.SNI)
+		publishAsyncSafetySnapshots(s.shared, s.bag)
 	}
 
 	if (updated || s.virgin) && pol != nil {

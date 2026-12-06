@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"runtime/debug"
@@ -22,6 +23,7 @@ var (
 	_ pkgintel.Hub                       = (*Hub)(nil)
 	_ pkgintel.ScopedDNSRecorder         = (*Hub)(nil)
 	_ pkgintel.DistinctDNSTunnelRecorder = (*Hub)(nil)
+	_ pkgintel.ClientPeerFanoutReader    = (*Hub)(nil)
 )
 
 const maxDomainsPerIP = 32
@@ -2609,7 +2611,6 @@ func (h *Hub) RecordEndpointSignalForStream(streamID int64, srcIP, dstIP net.IP,
 	key := srcIP.String() + "|" + dstIP.String() + ":" + strconv.Itoa(int(dstPort))
 
 	h.endpointMu.Lock()
-	defer h.endpointMu.Unlock()
 	if len(h.endpointTrackers) >= 2048 {
 		for k, v := range h.endpointTrackers {
 			if v.lastTouch.Before(cutoff) {
@@ -2636,6 +2637,7 @@ func (h *Hub) RecordEndpointSignalForStream(streamID int64, srcIP, dstIP net.IP,
 		h.endpointTrackers[key] = ent
 	}
 	ent.lastTouch = now
+	newSuspectEvent := false
 	if streamID > 0 {
 		if ent.seenStreams == nil {
 			ent.seenStreams = make(map[int64]struct{}, 4)
@@ -2645,12 +2647,17 @@ func (h *Hub) RecordEndpointSignalForStream(streamID int64, srcIP, dstIP net.IP,
 				ent.seenStreams[streamID] = struct{}{}
 			}
 			ent.flows++
+			newSuspectEvent = true
 		}
 	} else {
 		ent.flows++
+		newSuspectEvent = true
 	}
 	if prev, exists := ent.signals[signal]; !exists || weight > prev {
 		ent.signals[signal] = weight
+		if !exists {
+			newSuspectEvent = true
+		}
 	}
 	total := 0
 	for _, w := range ent.signals {
@@ -2668,7 +2675,21 @@ func (h *Hub) RecordEndpointSignalForStream(streamID int64, srcIP, dstIP net.IP,
 	if total > 100 {
 		total = 100
 	}
-	return total, len(ent.signals), ent.flows
+	distinctSignals := len(ent.signals)
+	flows := ent.flows
+	h.endpointMu.Unlock()
+
+	if newSuspectEvent {
+		h.RecordEndpointFlowStat(pkgintel.EndpointFlowUpdate{
+			SrcIP:          srcIP,
+			DstIP:          dstIP,
+			DstPort:        dstPort,
+			CrossRTTDelta:  math.NaN(),
+			RuleSuspectHit: true,
+			Now:            now,
+		})
+	}
+	return total, distinctSignals, flows
 }
 
 // RecordTLSSplitStream correlates paired concurrent TLS connections from the same client

@@ -15,6 +15,8 @@ import argparse
 import gzip
 import io
 import json
+import os
+import re
 import sys
 import time
 import urllib.request
@@ -127,6 +129,25 @@ def stream_zip_csv_gz_prefix(
     return max(0, rows_written - 1)
 
 
+def _safe_child_path(base_dir: Path, raw_name: str, flatten_sep: str = "__") -> Path:
+    """Sanitize a remote Zenodo key or ZIP entry name so it can never escape base_dir."""
+    cleaned = raw_name.replace("\\", "/").lstrip("/")
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError(f"unsafe remote filename: {raw_name!r}")
+    parts = [p for p in cleaned.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"path traversal rejected in remote filename: {raw_name!r}")
+    safe_name = flatten_sep.join(parts)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_name)
+    if not safe_name or safe_name in (".", ".."):
+        raise ValueError(f"empty sanitized filename for: {raw_name!r}")
+    base_resolved = base_dir.resolve()
+    dst = (base_resolved / safe_name).resolve()
+    if dst.parent != base_resolved:
+        raise ValueError(f"resolved path escapes output directory: {dst}")
+    return dst
+
+
 def fetch_cesnet_dataset(
     name: str,
     record_id: int,
@@ -147,7 +168,7 @@ def fetch_cesnet_dataset(
         if f["key"].endswith(".zip"):
             zip_url = f["links"]["self"]
         elif f["key"].endswith(".csv"):
-            smap = out_dir / f["key"]
+            smap = _safe_child_path(out_dir, os.path.basename(f["key"]))
             if not smap.exists():
                 req_s = urllib.request.Request(f["links"]["self"], headers={"User-Agent": "OpenGFW-ML/2.0"})
                 with urllib.request.urlopen(req_s, timeout=45) as rs:
@@ -177,8 +198,8 @@ def fetch_cesnet_dataset(
         total_rows = 0
         saved_files: List[str] = []
         for info in picked:
-            tag = info.filename.replace("/", "_").replace(".csv.gz", "")
-            dst = out_dir / f"{tag}.csv.gz"
+            tag = info.filename.removesuffix(".csv.gz")
+            dst = _safe_child_path(out_dir, f"{tag}.csv.gz", flatten_sep="_")
             if dst.exists() and dst.stat().st_size > 1024:
                 print(f"[{name}] Reusing cached {dst.name}", flush=True)
                 saved_files.append(str(dst))
@@ -225,8 +246,7 @@ def fetch_encrypted_vpn_sample(out_dir: Path, max_files: int = 12, max_file_mb: 
             if len(picked) >= max_files:
                 break
         for info in picked:
-            safe_name = info.filename.replace("/", "__")
-            dst = out_dir / safe_name
+            dst = _safe_child_path(out_dir, info.filename, flatten_sep="__")
             if not dst.exists():
                 print(f"[EncryptedVPN] Extracting {info.filename} ({info.compress_size/1048576:.2f} MB)...", flush=True)
                 with zf.open(info, "r") as src, dst.open("wb") as out:

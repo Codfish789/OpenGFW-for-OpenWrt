@@ -1384,7 +1384,10 @@ func (s *Server) handleMLPrototypeAdd(w http.ResponseWriter, r *http.Request) {
 		h = ml.HashEndpoint(src, dst)
 	}
 	note := sanitizeShortNote(req.Note, "luci-local-benign")
-	s.ctrl.ML.AddLocalBenignPrototype(h, note)
+	if err := s.ctrl.ML.AddLocalBenignPrototype(h, note); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	tel := s.ctrl.ML.Telemetry()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,

@@ -1461,3 +1461,51 @@ msgstr "VPN"
 
 msgid "Enforcement mode switched to %s and saved."
 msgstr "実行モードを %s に切り替えて保存しました。"
+
+msgid "Auto (0x00030000+)"
+msgstr "自動割り当て（0x00030000+）"
+
+msgid "Auto (201+)"
+msgstr "自動割り当て（201+）"
+
+msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, AmneziaWG) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (WireGuard, OpenVPN, IPsec/ESP/GRE, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier) belong to \"vpn\", and utility tunnels (SSH, SOCKS, HTTP CONNECT) belong to \"other\"."
+msgstr "デフォルトでは、「circumvention」は主要なプロキシ／回避プロトコル（VLESS/XUDP、REALITY、Hysteria 2、TUIC/Juicity/MASQUE、AnyTLS、XHTTP、Mieru、Trojan、simple-obfs、Tor、MTProto、DNS Tunnel、FET、UDP-FET、AmneziaWG）に一致し、GeoIP Exclude = cn により中国国内 IP を許可します。企業／メッシュ VPN（WireGuard、OpenVPN、IPsec/ESP/GRE、SoftEther、SSTP、AnyConnect、Tailscale、ZeroTier）は「vpn」、汎用トンネル（SSH、SOCKS、HTTP CONNECT）は「other」に分類されます。"
+
+msgid "Clear Saved Webhook Secret"
+msgstr "保存済み Webhook シークレットを削除"
+
+msgid "Clear Saved Webhook URL"
+msgstr "保存済み Webhook URL を削除"
+
+msgid "Clear Webhook Secret"
+msgstr "Webhook シークレットを削除"
+
+msgid "Clear Webhook URL"
+msgstr "Webhook URL を削除"
+
+msgid "Cleared saved Webhook Secret."
+msgstr "保存済みの Webhook シークレットを削除しました。"
+
+msgid "Cleared saved Webhook URL."
+msgstr "保存済みの Webhook URL を削除しました。"
+
+msgid "Failed to load custom rules (save disabled to prevent data loss): "
+msgstr "カスタムルールの読み込みに失敗しました（データ損失防止のため保存を無効化）："
+
+msgid "Failed to load file (save disabled to prevent data loss): "
+msgstr "ファイルの読み込みに失敗しました（データ損失防止のため保存を無効化）："
+
+msgid "Failed to read custom rules file"
+msgstr "カスタムルールファイルの読み込みに失敗しました"
+
+msgid "Failed to read file"
+msgstr "ファイルの読み込みに失敗しました"
+
+msgid "fe80::1 / 2001:db8::1 (Optional)"
+msgstr "fe80::1 / 2001:db8::1（任意）"
+
+msgid "Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, vpn, other). Enable, disable, edit, reorder, or add custom categories freely."
+msgstr "レイヤー 2 は、レイヤー 1 で検出されたプロトコルと GeoIP 地域／カテゴリ、GeoSite、ドメイン、CIDR ルールを組み合わせてトラフィックカテゴリ（デフォルト：circumvention、accelerator、vpn、other）に分類します。カスタムカテゴリの有効化・無効化・編集・並び替え・追加を自由に行えます。"
+
+msgid "Next-Hop IPv6 Gateway (Optional)"
+msgstr "次ホップ IPv6 ゲートウェイ（任意）"

@@ -7,7 +7,7 @@ Directly answers Mandates 3 & 4 on the IDENTICAL blind test split under exact si
   1. Compares:
        - Real Go M0 (Layer-1 + Layer-2 deterministic rules from `ogml-extract --eval-m0`)
        - M1 only (LightGBM TCP + UDP)
-       - M1 + M2 (gray_only escalation: `0.15 <= m1.prob < min_prob || m1.margin < min_margin`)
+       - M1 + M2 (gray_only escalation: `m1.prob < min_prob || m1.margin < min_margin`)
        - M1 + M2 (mid_plus_gray escalation: `m1.escalate || window >= Mid`)
        - M2 standalone (reference)
   2. Reports per 1,000 connections: `+Proxy TP / 1k`, `+VPN Strict / 1k`, `-FP / 1k`,
@@ -231,6 +231,8 @@ def main() -> int:
         resolved.extend(Path(m) for m in matches) if matches else resolved.append(Path(pat))
     samples = list(iter_jsonl_records(resolved))
     _, _, test_s = flow_atomic_group_temporal_split(samples)
+    if not test_s:
+        raise SystemExit("error: empty test split after group-temporal partitioning")
 
     tcp_lgb = lgb.Booster(model_file=args.tcp_lgb)
     udp_lgb = lgb.Booster(model_file=args.udp_lgb)
@@ -242,11 +244,11 @@ def main() -> int:
     m1_rep = evaluate_connection_level(m1_preds, args.min_prob, args.min_margin, args.osr_threshold)
 
     # Exact sidecar gray-zone predicate matching ml/sidecar/src/gbdt_engine.hpp:
-    #   escalate = (prob >= 0.15 && (prob < min_prob || margin < min_margin))
+    #   escalate = (prob < min_prob || margin < min_margin)
     gray_indices: List[int] = []
     mid_plus_gray_indices: List[int] = []
     for i, (s, _, p1, margin, _) in enumerate(m1_preds):
-        is_gray = (p1 >= 0.15) and (p1 < args.min_prob or margin < args.min_margin)
+        is_gray = (p1 < args.min_prob or margin < args.min_margin)
         is_mid_plus = s.window_id in ("W2", "W_STREAM", "W_FINAL")
         if is_gray:
             gray_indices.append(i)

@@ -39,9 +39,21 @@ jobs:
           govulncheck ./...
           go run ./cmd/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
 
+      - name: Validate release version input
+        id: ver
+        env:
+          RAW_VERSION: ${{ inputs.version || '0.8.0' }}
+        run: |
+          CLEAN_VER="${RAW_VERSION#v}"
+          if ! printf '%s\n' "$CLEAN_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+            echo "ERROR: invalid inputs.version '$RAW_VERSION' (expected semver e.g. 0.8.0 or 0.8.0-rc1)" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$CLEAN_VER" >> "$GITHUB_OUTPUT"
+
       - name: Build multi-arch bundles and .ipk packages (with blocking binary govulncheck)
         env:
-          VERSION: ${{ inputs.version || '0.8.0' }}
+          VERSION: ${{ steps.ver.outputs.version }}
           OUT_DIR: dist/release
           REQUIRE_VULNCHECK: "1"
         run: sh openwrt/scripts/build-packages.sh
@@ -54,7 +66,7 @@ jobs:
       - name: Upload verified build artifacts (workflow run only, no public Release)
         uses: actions/upload-artifact@v7
         with:
-          name: opengfw-packages-${{ inputs.version || '0.8.0' }}
+          name: opengfw-packages-${{ steps.ver.outputs.version }}
           path: |
             dist/release/*.tar.gz
             dist/release/*.ipk

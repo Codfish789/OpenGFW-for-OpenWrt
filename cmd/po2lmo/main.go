@@ -51,14 +51,14 @@ func sfhHash(data []byte) uint32 {
 	case 3:
 		hash += uint32(data[i]) | (uint32(data[i+1]) << 8)
 		hash ^= hash << 16
-		hash ^= uint32(data[i+2]) << 18
+		hash ^= uint32(int32(int8(data[i+2]))) << 18
 		hash += hash >> 11
 	case 2:
 		hash += uint32(data[i]) | (uint32(data[i+1]) << 8)
 		hash ^= hash << 11
 		hash += hash >> 17
 	case 1:
-		hash += uint32(data[i])
+		hash += uint32(int32(int8(data[i])))
 		hash ^= hash << 10
 		hash += hash >> 1
 	}
@@ -108,18 +108,51 @@ func extractQuoted(line string) (string, bool) {
 	return unescapePO(line[first+1 : last]), true
 }
 
-func parsePO(raw []byte) []poEntry {
+func parsePluralForms(headerStr string) string {
+	for _, line := range strings.Split(headerStr, "\n") {
+		if len(line) >= len("Plural-Forms:") && strings.EqualFold(line[:len("Plural-Forms:")], "Plural-Forms:") {
+			if val := strings.TrimSpace(line[len("Plural-Forms:"):]); val != "" {
+				return val
+			}
+		}
+	}
+	return "nplurals=1; plural=0;"
+}
+
+func isFuzzyFlagComment(line string) bool {
+	if !strings.HasPrefix(line, "#,") {
+		return false
+	}
+	for _, tok := range strings.Split(line[2:], ",") {
+		if strings.TrimSpace(tok) == "fuzzy" {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePO(raw []byte) ([]poEntry, string, error) {
+	// Strip UTF-8 BOM if present so the first msgid directive is never missed.
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+
 	var entries []poEntry
 	var curID, curStr string
+	pluralForms := "nplurals=1; plural=0;"
 	hasID, hasStr := false, false
+	fuzzy := false
 	mode := ""
 
 	flush := func() {
-		if hasID && hasStr && curID != "" && curStr != "" {
-			entries = append(entries, poEntry{id: curID, str: curStr})
+		if hasID && hasStr && !fuzzy {
+			if curID == "" {
+				pluralForms = parsePluralForms(curStr)
+			} else if curStr != "" {
+				entries = append(entries, poEntry{id: curID, str: curStr})
+			}
 		}
 		curID, curStr = "", ""
 		hasID, hasStr = false, false
+		fuzzy = false
 		mode = ""
 	}
 
@@ -132,11 +165,17 @@ func parsePO(raw []byte) []poEntry {
 			continue
 		}
 		if strings.HasPrefix(line, "#") {
+			if isFuzzyFlagComment(line) {
+				fuzzy = true
+			}
 			continue
 		}
 		switch {
 		case strings.HasPrefix(line, "msgid "):
+			// Preserve fuzzy flag that preceded this msgid block (do not clear it on msgid start).
+			prevFuzzy := fuzzy
 			flush()
+			fuzzy = prevFuzzy
 			if s, ok := extractQuoted(line[len("msgid "):]); ok {
 				curID = s
 				hasID = true
@@ -158,8 +197,11 @@ func parsePO(raw []byte) []poEntry {
 			}
 		}
 	}
+	if err := sc.Err(); err != nil {
+		return nil, "", fmt.Errorf("scan po: %w", err)
+	}
 	flush()
-	return entries
+	return entries, pluralForms, nil
 }
 
 func compileLMO(poPath, lmoPath string) (int, int, error) {
@@ -167,7 +209,10 @@ func compileLMO(poPath, lmoPath string) (int, int, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	entries := parsePO(raw)
+	entries, pluralForms, err := parsePO(raw)
+	if err != nil {
+		return 0, 0, err
+	}
 
 	var dataBuf bytes.Buffer
 	var idx []lmoIndex
@@ -187,16 +232,20 @@ func compileLMO(poPath, lmoPath string) (int, int, error) {
 		})
 	}
 
-	addRec(0, 0, "nplurals=1; plural=0;")
+	addRec(0, 0, pluralForms)
 	seen := make(map[uint32]struct{}, len(entries))
 	count := 0
 	for _, e := range entries {
 		kid := sfhHash([]byte(e.id))
+		if kid == 0 {
+			continue
+		}
 		if _, dup := seen[kid]; dup {
 			continue
 		}
 		seen[kid] = struct{}{}
-		addRec(kid, 1, e.str)
+		vid := sfhHash([]byte(e.str))
+		addRec(kid, vid, e.str)
 		count++
 	}
 

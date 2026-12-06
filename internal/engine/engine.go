@@ -536,13 +536,50 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 	bag := protocol.PropertyBag{
 		"ml": pred.ToProps(false),
 	}
+	var sniForAccel string
 	if entry.shared != nil {
 		tlsSNI, quicSNI := entry.shared.SnapshotSNI()
 		if tlsSNI != "" {
-			bag["tls"] = protocol.Props{"sni": tlsSNI}
+			// Populate both flat tls.sni and nested tls.req.sni to match Stage-1 TLS analyzer schema.
+			bag["tls"] = protocol.Props{
+				"sni": tlsSNI,
+				"req": protocol.Props{"sni": tlsSNI},
+			}
+			sniForAccel = tlsSNI
 		}
 		if quicSNI != "" {
 			bag["quic"] = protocol.Props{"sni": quicSNI}
+			if sniForAccel == "" {
+				sniForAccel = quicSNI
+			}
+		}
+		if vendor := entry.shared.SnapshotGameAccel(); vendor != "" {
+			bag["game_accel"] = protocol.Props{
+				"detected": true,
+				"vendor":   vendor,
+				"reason":   "shared_game_accel_" + vendor,
+			}
+		}
+		if vpnProto := entry.shared.SnapshotConfirmedVPN(); vpnProto != "" {
+			bag[vpnProto] = protocol.Props{
+				"detected": true,
+				"reason":   "shared_confirmed_vpn",
+			}
+		}
+	}
+	if _, hasGA := bag["game_accel"]; !hasGA && e.intel != nil {
+		if ok, vendor := e.intel.ClassifyGameAccelerator(meta.DstIP, sniForAccel); ok {
+			bag["game_accel"] = protocol.Props{
+				"detected": true,
+				"vendor":   vendor,
+				"reason":   "accel_vendor_" + vendor,
+			}
+		} else if ok, vendor := e.intel.ClassifyClientAcceleratorRelay(meta.SrcIP, meta.DstIP, meta.DstPort); ok {
+			bag["game_accel"] = protocol.Props{
+				"detected": true,
+				"vendor":   vendor,
+				"reason":   "accel_relay_" + vendor,
+			}
 		}
 	}
 	if cls := e.classifier.Load().Evaluate(meta, bag, e.intel); cls.Detected {
@@ -551,6 +588,7 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 	dec := pol.Evaluate(meta, bag)
 
 	for _, lm := range dec.LogMatches {
+		autoTag := e.applyAutoList(meta, lm.AutoList, lm.AutoListTTL, lm.RuleName, polMode != protocol.ModeAudit)
 		if e.audit != nil {
 			e.audit.Record(pkgaudit.Event{
 				Timestamp:        time.Now(),
@@ -567,7 +605,7 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 				Action:           "audit",
 				Enforced:         false,
 				Outcome:          "audit_only",
-				Detail:           appendDetailTag(lm.Detail, detail),
+				Detail:           appendDetailTag(appendDetailTag(lm.Detail, detail), autoTag),
 				Mode:             polMode,
 			})
 		}
@@ -667,6 +705,10 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 		case protocol.ActionRoute:
 			if e.router == nil || dec.RouteTarget == "" {
 				outcome = "enforcement_failed"
+			} else if meta.SrcPort == 53 || meta.DstPort == 53 ||
+				dataplane.IsPrivateOrSpecialIP(meta.DstIP) ||
+				(e.intel != nil && e.intel.IsPrivateOrLocal(meta.DstIP)) {
+				outcome = "skipped_local_or_dns"
 			} else if e.ModeEpoch() != modeEpoch || pol.Mode() == protocol.ModeAudit {
 				outcome = "stale_mode"
 			} else {
@@ -704,7 +746,8 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 		}
 	}
 
-	fullDetail := appendDetailTag(dec.Detail, detail+" outcome="+outcome)
+	autoTag := e.applyAutoList(meta, dec.AutoList, dec.AutoListTTL, dec.RuleName, polMode != protocol.ModeAudit && outcome != "stale_mode")
+	fullDetail := appendDetailTag(appendDetailTag(dec.Detail, detail+" outcome="+outcome), autoTag)
 	if dec.Log || dec.Action != protocol.ActionAllow {
 		ev := pkgaudit.Event{
 			Timestamp:        time.Now(),
@@ -737,6 +780,72 @@ func (e *Engine) handleAsyncMLPrediction(pred pkgml.Prediction) {
 			e.notifier.Emit(ev)
 		}
 	}
+}
+
+func publishAsyncSafetySnapshots(shared *pkganalyzer.SharedFlowState, bag protocol.PropertyBag) {
+	if shared == nil || len(bag) == 0 {
+		return
+	}
+	if ga := bag["game_accel"]; ga != nil && ga.Bool("detected") {
+		vendor := ga.String("vendor")
+		if vendor == "" {
+			vendor = "detected"
+		}
+		shared.PublishGameAccel(vendor)
+	}
+	for _, vpnProto := range []string{"wireguard", "openvpn", "ipsec", "zerotier", "tailscale", "softether", "sstp", "anyconnect"} {
+		if p := bag[vpnProto]; p != nil && p.Bool("detected") {
+			shared.PublishConfirmedVPN(vpnProto)
+			break
+		}
+	}
+}
+
+func (e *Engine) applyAutoList(meta protocol.FlowMeta, autoList string, ttl time.Duration, ruleName string, enforced bool) string {
+	if autoList == "" || autoList == "none" || e.intel == nil {
+		return ""
+	}
+	if !enforced {
+		return "auto_list_preview=" + autoList
+	}
+	var kind, scope string
+	var targetIP net.IP
+	switch autoList {
+	case "whitelist_src":
+		kind, scope, targetIP = "whitelist", "src", meta.SrcIP
+	case "whitelist_dst":
+		kind, scope, targetIP = "whitelist", "dst", meta.DstIP
+	case "blacklist_src":
+		kind, scope, targetIP = "blacklist", "src", meta.SrcIP
+	case "blacklist_dst":
+		kind, scope, targetIP = "blacklist", "dst", meta.DstIP
+	default:
+		return ""
+	}
+	if targetIP == nil {
+		return ""
+	}
+	var added bool
+	e.withEnforceGuard(func(curMode protocol.Mode) {
+		if curMode == protocol.ModeAudit {
+			return
+		}
+		if !e.intel.AddAutoAccessIP(kind, scope, targetIP, "L3-ML:"+ruleName, ttl) {
+			return
+		}
+		added = true
+		if kind == "blacklist" && scope == "dst" && e.onBlockIP != nil {
+			kernTTL := ttl
+			if kernTTL <= 0 {
+				kernTTL = 24 * time.Hour
+			}
+			e.onBlockIP(targetIP, kernTTL)
+		}
+	})
+	if !added {
+		return ""
+	}
+	return "auto_list=" + autoList
 }
 
 // Run starts all workers and processes packets until ctx is cancelled or a fatal IO error occurs.

@@ -63,6 +63,8 @@ def convert_dir(raw_dir: Path, out_dir: Path, pkts_per_slice: int = 36, max_slic
                 iats: List[float] = []
                 dirs: List[int] = []
                 sizes: List[int] = []
+                flow_src_ip = str(flow.get("ip_src") or "")
+                inferred_dir_count = 0
                 prev_ms = parse_ts_ms(str(chunk[0].get("timestamp_start", "")))
                 for idx, pkt in enumerate(chunk):
                     cur_ms = parse_ts_ms(str(pkt.get("timestamp_start", "")))
@@ -71,10 +73,27 @@ def convert_dir(raw_dir: Path, out_dir: Path, pkts_per_slice: int = 36, max_slic
                     total_b = int(pkt.get("bytes") or 128)
                     n_p = max(1, int(pkt.get("packets") or 1))
                     avg_sz = max(32, min(1440, total_b // n_p))
-                    d = 1 if (idx % 3 == 0 or avg_sz < 240) else -1
+                    # Prefer authentic direction metadata when present in the JSON burst record;
+                    # only fall back to neutral alternating bursts if the source lacks direction.
+                    raw_dir = pkt.get("direction", pkt.get("dir"))
+                    if raw_dir in (1, "1", "c2s", "out", "outbound", "forward", True):
+                        d = 1
+                    elif raw_dir in (-1, "-1", 0, "0", "s2c", "in", "inbound", "backward", False):
+                        d = -1
+                    elif flow_src_ip and pkt.get("ip_src"):
+                        d = 1 if str(pkt.get("ip_src")) == flow_src_ip else -1
+                    else:
+                        inferred_dir_count += 1
+                        d = 1 if (idx % 2 == 0) else -1
                     iats.append(round(iat, 2))
                     dirs.append(d)
                     sizes.append(avg_sz)
+                if inferred_dir_count == len(chunk) and slices == 0:
+                    print(
+                        f"[convert_vpn_json] note: {jf.name} lacks per-burst direction metadata; "
+                        "using neutral alternating direction (burst-approximated PPI)",
+                        flush=True,
+                    )
                 grouped.setdefault(fam, []).append((
                     f"{fam}_{app_tag}_{fi}_{start}",
                     orig_flow_id,

@@ -21,8 +21,9 @@
 namespace ogml {
 
 struct NeuralOutput {
-    bool               valid       = false;
-    ProtocolFamily     family      = ProtocolFamily::Unknown;
+    bool               valid         = false;
+    bool               has_embedding = false;
+    ProtocolFamily     family        = ProtocolFamily::Unknown;
     ProtocolFamily     top2_family = ProtocolFamily::Unknown;
     float              prob        = 0.0f;
     float              top2_prob   = 0.0f;
@@ -51,7 +52,7 @@ public:
 
     bool load(const std::string& onnx_path, ActiveTier tier) {
         unload();
-        tier_ = tier;
+        (void)tier;
 #ifdef USE_ONNXRUNTIME
         if (onnx_path.empty()) return false;
         try {
@@ -138,7 +139,8 @@ public:
                     return outs;
                 }
                 auto p_shape = p_info.GetShape();
-                if (p_shape.size() < 2 || p_shape[0] < B || p_shape[1] != static_cast<int64_t>(kNumClasses)) {
+                if (p_shape.size() != 2 || p_shape[0] != B || p_shape[1] != static_cast<int64_t>(kNumClasses) ||
+                    p_info.GetElementCount() != static_cast<size_t>(B) * static_cast<size_t>(kNumClasses)) {
                     return outs;
                 }
                 const float* probs_ptr = outputs[0].GetTensorData<float>();
@@ -150,7 +152,8 @@ public:
                     auto e_info = outputs[1].GetTensorTypeAndShapeInfo();
                     if (e_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
                         auto e_shape = e_info.GetShape();
-                        if (e_shape.size() >= 2 && e_shape[0] >= B && e_shape[1] >= 16) {
+                        if (e_shape.size() == 2 && e_shape[0] == B && e_shape[1] >= 16 &&
+                            e_info.GetElementCount() == static_cast<size_t>(B) * static_cast<size_t>(e_shape[1])) {
                             emb_ptr = outputs[1].GetTensorData<float>();
                             emb_dim = static_cast<size_t>(e_shape[1]);
                         }
@@ -173,7 +176,18 @@ public:
                     outs[i].family = class_index_to_family(b1);
                     outs[i].top2_family = class_index_to_family(b2);
                     if (emb_ptr != nullptr && emb_dim >= 16) {
-                        std::memcpy(outs[i].embedding.data(), emb_ptr + i * emb_dim, 16 * sizeof(float));
+                        double emb_norm2 = 0.0;
+                        bool emb_ok = true;
+                        for (size_t k = 0; k < 16; ++k) {
+                            float ev = emb_ptr[i * emb_dim + k];
+                            if (!std::isfinite(ev)) {
+                                emb_ok = false;
+                                ev = 0.0f;
+                            }
+                            outs[i].embedding[k] = ev;
+                            emb_norm2 += static_cast<double>(ev) * static_cast<double>(ev);
+                        }
+                        outs[i].has_embedding = emb_ok && std::isfinite(emb_norm2) && emb_norm2 > 1e-6;
                     }
                 }
                 return outs;
@@ -194,7 +208,6 @@ private:
     }
 #endif
 
-    ActiveTier      tier_   = ActiveTier::M1;
     bool            loaded_ = false;
 #ifdef USE_ONNXRUNTIME
     std::unique_ptr<Ort::Session> session_;

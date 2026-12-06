@@ -7,6 +7,16 @@ set -eu
 
 VERSION="${VERSION:-0.8.0}"
 VERSION="${VERSION#v}"
+case "$VERSION" in
+	""|*[!0-9A-Za-z._-]*)
+		echo "ERROR: unsafe VERSION '${VERSION}'" >&2
+		exit 1
+		;;
+esac
+if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+	echo "ERROR: invalid semver VERSION '${VERSION}' (expected e.g. 0.8.0 or 0.8.0-rc1)" >&2
+	exit 1
+fi
 OUT_DIR="${OUT_DIR:-dist/release}"
 GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

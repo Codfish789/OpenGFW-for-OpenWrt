@@ -1461,3 +1461,51 @@ msgstr ""
 
 msgid "Enforcement mode switched to %s and saved."
 msgstr ""
+
+msgid "Auto (0x00030000+)"
+msgstr ""
+
+msgid "Auto (201+)"
+msgstr ""
+
+msgid "By default, \"circumvention\" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, AmneziaWG) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (WireGuard, OpenVPN, IPsec/ESP/GRE, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier) belong to \"vpn\", and utility tunnels (SSH, SOCKS, HTTP CONNECT) belong to \"other\"."
+msgstr ""
+
+msgid "Clear Saved Webhook Secret"
+msgstr ""
+
+msgid "Clear Saved Webhook URL"
+msgstr ""
+
+msgid "Clear Webhook Secret"
+msgstr ""
+
+msgid "Clear Webhook URL"
+msgstr ""
+
+msgid "Cleared saved Webhook Secret."
+msgstr ""
+
+msgid "Cleared saved Webhook URL."
+msgstr ""
+
+msgid "Failed to load custom rules (save disabled to prevent data loss): "
+msgstr ""
+
+msgid "Failed to load file (save disabled to prevent data loss): "
+msgstr ""
+
+msgid "Failed to read custom rules file"
+msgstr ""
+
+msgid "Failed to read file"
+msgstr ""
+
+msgid "fe80::1 / 2001:db8::1 (Optional)"
+msgstr ""
+
+msgid "Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, vpn, other). Enable, disable, edit, reorder, or add custom categories freely."
+msgstr ""
+
+msgid "Next-Hop IPv6 Gateway (Optional)"
+msgstr ""

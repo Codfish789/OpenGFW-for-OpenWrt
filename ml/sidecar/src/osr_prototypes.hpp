@@ -95,20 +95,23 @@ public:
     // or falls back to calibrated uncertainty distance when running without neural centroids.
     float compute_osr_distance(const std::array<float, 16>& emb, float top_prob, float margin) const {
         std::lock_guard<std::mutex> lk(mu_);
-        float norm2 = 0.0f;
+        double norm2 = 0.0;
         for (float v : emb) {
-            if (std::isfinite(v)) norm2 += v * v;
+            if (std::isfinite(v)) {
+                const double dv = static_cast<double>(v);
+                norm2 += dv * dv;
+            }
         }
-        if (!centroids_.empty() && norm2 > 1e-6f) {
-            float inv = 1.0f / std::sqrt(norm2);
+        if (!centroids_.empty() && std::isfinite(norm2) && norm2 > 1e-6) {
+            const double inv = 1.0 / std::sqrt(norm2);
             float best_z = std::numeric_limits<float>::infinity();
             for (const auto& c : centroids_) {
-                float dot = 0.0f;
+                double dot = 0.0;
                 for (int k = 0; k < 16; ++k) {
-                    float ev = std::isfinite(emb[k]) ? emb[k] * inv : 0.0f;
-                    dot += ev * c.mu[k];
+                    double ev = std::isfinite(emb[k]) ? static_cast<double>(emb[k]) * inv : 0.0;
+                    dot += ev * static_cast<double>(c.mu[k]);
                 }
-                float cos_dist = std::clamp(1.0f - dot, 0.0f, 2.0f);
+                float cos_dist = std::clamp(static_cast<float>(1.0 - dot), 0.0f, 2.0f);
                 float z = cos_dist / c.sigma;
                 if (z < best_z) best_z = z;
             }

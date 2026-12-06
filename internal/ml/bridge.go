@@ -66,8 +66,9 @@ type Bridge struct {
 	streamCBs map[uint64]func(pkgml.Prediction)
 
 	// Local benign prototype store (1-click LuCI adaptation without retraining).
-	protoMu    sync.RWMutex
-	prototypes map[uint64]string // endpointHash -> note
+	protoMu        sync.RWMutex
+	protoPersistMu sync.Mutex
+	prototypes     map[uint64]string // endpointHash -> note
 
 	// Telemetry counters for IPQ9570 gating, cascade cost & shadow blast-radius evaluation.
 	windowsSubmitted         atomic.Uint64
@@ -235,6 +236,17 @@ func (b *Bridge) UpdateConfig(cfg config.MLConfig) {
 	b.mu.Unlock()
 }
 
+// ModifyConfig atomically reads, mutates, and commits MLConfig under the bridge lock
+// to prevent concurrent read-modify-write races.
+func (b *Bridge) ModifyConfig(fn func(*config.MLConfig)) config.MLConfig {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if fn != nil {
+		fn(&b.cfg)
+	}
+	return b.cfg
+}
+
 // Start launches non-blocking streaming inference dispatcher workers sharded by StreamID%2
 // so escalated M2 neural inferences never head-of-line block other flows while preserving
 // strict per-flow FIFO window ordering.
@@ -332,12 +344,23 @@ func (b *Bridge) InferRealtime(req pkgml.FlowRequest) pkgml.Prediction {
 }
 
 // AddLocalBenignPrototype registers an endpoint hash as locally benign (On-Device Adaptation)
-// and persists it to cfg.PrototypeFile (when configured) so restarts and opengfw-ml stay in sync.
-func (b *Bridge) AddLocalBenignPrototype(endpointHash uint64, note string) {
-	b.protoMu.Lock()
-	if len(b.prototypes) < 256 {
-		b.prototypes[endpointHash] = note
+// and atomically persists it to cfg.PrototypeFile (when configured) so restarts and opengfw-ml stay in sync.
+func (b *Bridge) AddLocalBenignPrototype(endpointHash uint64, note string) error {
+	if endpointHash == 0 {
+		return errors.New("endpoint hash must be non-zero")
 	}
+
+	b.protoPersistMu.Lock()
+	defer b.protoPersistMu.Unlock()
+
+	b.protoMu.Lock()
+	_, existed := b.prototypes[endpointHash]
+	prevNote := b.prototypes[endpointHash]
+	if !existed && len(b.prototypes) >= 256 {
+		b.protoMu.Unlock()
+		return errors.New("local benign prototype limit reached (max 256)")
+	}
+	b.prototypes[endpointHash] = note
 	snapshot := make(map[uint64]string, len(b.prototypes))
 	for k, v := range b.prototypes {
 		snapshot[k] = v
@@ -346,10 +369,12 @@ func (b *Bridge) AddLocalBenignPrototype(endpointHash uint64, note string) {
 
 	path := b.Config().PrototypeFile
 	if path == "" {
-		return
+		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		b.rollbackPrototype(endpointHash, existed, prevNote)
+		return fmt.Errorf("create prototype dir: %w", err)
 	}
 	var sb strings.Builder
 	sb.WriteString("# OpenGFW local benign endpoint prototypes (read by opengfwd and opengfw-ml)\n")
@@ -362,13 +387,51 @@ func (b *Bridge) AddLocalBenignPrototype(endpointHash uint64, note string) {
 		cleanNote := strings.ReplaceAll(strings.ReplaceAll(snapshot[k], "\n", " "), "\r", " ")
 		fmt.Fprintf(&sb, "0x%x # %s\n", k, cleanNote)
 	}
-	tmpPath := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, []byte(sb.String()), 0o600); err != nil {
-		return
+	tmpFile, err := os.CreateTemp(dir, ".ml_local_benign.*.tmp")
+	if err != nil {
+		b.rollbackPrototype(endpointHash, existed, prevNote)
+		return fmt.Errorf("create temp prototype file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.WriteString(sb.String()); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		b.rollbackPrototype(endpointHash, existed, prevNote)
+		return fmt.Errorf("write temp prototype file: %w", err)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		b.rollbackPrototype(endpointHash, existed, prevNote)
+		return fmt.Errorf("chmod temp prototype file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		b.rollbackPrototype(endpointHash, existed, prevNote)
+		return fmt.Errorf("sync temp prototype file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		b.rollbackPrototype(endpointHash, existed, prevNote)
+		return fmt.Errorf("close temp prototype file: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
+		b.rollbackPrototype(endpointHash, existed, prevNote)
+		return fmt.Errorf("replace prototype file: %w", err)
 	}
+	return nil
+}
+
+func (b *Bridge) rollbackPrototype(endpointHash uint64, existed bool, prevNote string) {
+	b.protoMu.Lock()
+	if existed {
+		b.prototypes[endpointHash] = prevNote
+	} else {
+		delete(b.prototypes, endpointHash)
+	}
+	b.protoMu.Unlock()
 }
 
 // IsLocalBenignPrototype reports whether endpointHash was marked benign locally by the admin.
@@ -506,33 +569,35 @@ func (b *Bridge) executeRequest(req pkgml.FlowRequest, timeout time.Duration) pk
 				pred.HoldoutProbe = (req.Flags & 1) != 0
 				return b.applyAbstainAndOSRGuards(pred, cfg)
 			} else {
+				// Isolate tight realtime deadline timeouts (e.g. 8ms M2 spike) from the global
+				// sidecar connectivity circuit breaker so healthy 250ms streaming workers are NOT
+				// tripped into heuristic fallback mode!
+				if req.Priority == 1 && (errors.Is(err, context.DeadlineExceeded) || isNetTimeout(err)) {
+					b.realtimeTimeouts.Add(1)
+					return pkgml.Prediction{
+						StreamID:           req.StreamID,
+						Status:             pkgml.StatusAbstain,
+						Family:             pkgml.FamilyUnknown,
+						FamilyName:         pkgml.FamilyUnknown.String(),
+						AbstainReason:      "timeout",
+						Window:             req.Window,
+						PayloadPkts:        req.PayloadPkts,
+						BytesBeforeVerdict: req.BytesForwarded,
+						ActiveTier:         pkgml.TierM1,
+						HoldoutProbe:       (req.Flags & 1) != 0,
+						Degraded:           true,
+						BackendFlags:       1 << 4,
+						InferenceUS:        uint32(time.Since(start).Microseconds()),
+					}
+				}
 				b.sidecarOK.Store(false)
 				b.observedTier.Store(pkgml.TierM1)
 				b.backendName.Store("builtin-fallback")
 				b.degradedFlag.Store(true)
 				b.degradedReason.Store("sidecar_unreachable")
-				if b.sidecarFails.Add(1) >= 5 {
+				if b.sidecarFails.Add(1) >= 5 || coolUntil != 0 {
 					b.sidecarCoolNS.Store(time.Now().Add(2 * time.Second).UnixNano())
-				}
-				if errors.Is(err, context.DeadlineExceeded) || isNetTimeout(err) {
-					if req.Priority == 1 {
-						b.realtimeTimeouts.Add(1)
-						return pkgml.Prediction{
-							StreamID:           req.StreamID,
-							Status:             pkgml.StatusAbstain,
-							Family:             pkgml.FamilyUnknown,
-							FamilyName:         pkgml.FamilyUnknown.String(),
-							AbstainReason:      "timeout",
-							Window:             req.Window,
-							PayloadPkts:        req.PayloadPkts,
-							BytesBeforeVerdict: req.BytesForwarded,
-							ActiveTier:         pkgml.TierM1,
-							HoldoutProbe:       (req.Flags & 1) != 0,
-							Degraded:           true,
-							BackendFlags:       1 << 4,
-							InferenceUS:        uint32(time.Since(start).Microseconds()),
-						}
-					}
+					b.sidecarFails.Store(0)
 				}
 			}
 		}

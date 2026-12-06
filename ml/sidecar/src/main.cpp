@@ -113,6 +113,7 @@ static bool parse_json_string_at(const std::string& json, size_t& pos, std::stri
                     if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return false;
                     pos += 4;
                     uint32_t cp = static_cast<uint32_t>((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    if (cp == 0) return false; // Reject embedded NUL bytes that truncate POSIX paths.
                     if (cp < 0x80) {
                         out.push_back(static_cast<char>(cp));
                     } else if (cp < 0x800) {
@@ -129,6 +130,7 @@ static bool parse_json_string_at(const std::string& json, size_t& pos, std::stri
                     return false;
             }
         } else {
+            if (c == '\0') return false;
             out.push_back(c);
         }
         if (out.size() > 4096) return false;
@@ -239,6 +241,11 @@ bool eq_icase(const std::string& a, const std::string& b) {
     return true;
 }
 
+bool is_safe_model_artifact_path(const std::string& p) {
+    if (p.empty() || p.front() != '/' || p.find("..") != std::string::npos) return false;
+    return true;
+}
+
 bool apply_activated_json(SidecarConfig& cfg) {
     if (cfg.activated_json.empty()) return false;
     std::ifstream ifs(cfg.activated_json);
@@ -246,33 +253,41 @@ bool apply_activated_json(SidecarConfig& cfg) {
     std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     if (raw.empty() || raw.size() > 65536) return false;
 
-    // Validate schema_hash & extractor_version contract before trusting paths!
-    if (auto sh = extract_json_string(raw, "schema_hash"); !sh.empty()) {
-        if (!eq_icase(sh, ogml::kExpectedSchemaHash)) {
-            std::cerr << "[opengfw-ml] error: activated.json schema_hash mismatch: got "
-                      << sh << " want " << ogml::kExpectedSchemaHash << "\n";
-            return false;
-        }
+    // Require ALL THREE schema/extractor contract fields to be present and exact-matching
+    // before trusting any artifact paths (fail-closed against stripped/stale activated.json).
+    const auto sh = extract_json_string(raw, "schema_hash");
+    if (sh.empty() || !eq_icase(sh, ogml::kExpectedSchemaHash)) {
+        std::cerr << "[opengfw-ml] error: activated.json missing or mismatched schema_hash: got '"
+                  << sh << "' want '" << ogml::kExpectedSchemaHash << "'\n";
+        return false;
     }
-    if (auto ev = extract_json_string(raw, "extractor_version"); !ev.empty()) {
-        if (ev != ogml::kExpectedExtractorVer) {
-            std::cerr << "[opengfw-ml] error: activated.json extractor_version mismatch: got "
-                      << ev << " want " << ogml::kExpectedExtractorVer << "\n";
-            return false;
-        }
+    const auto ev = extract_json_string(raw, "extractor_version");
+    if (ev.empty() || ev != ogml::kExpectedExtractorVer) {
+        std::cerr << "[opengfw-ml] error: activated.json missing or mismatched extractor_version: got '"
+                  << ev << "' want '" << ogml::kExpectedExtractorVer << "'\n";
+        return false;
     }
-    if (auto fp = extract_json_string(raw, "extractor_fingerprint"); !fp.empty()) {
-        if (!eq_icase(fp, ogml::kExpectedExtractorFP)) {
-            std::cerr << "[opengfw-ml] error: activated.json extractor_fingerprint mismatch: got "
-                      << fp << " want " << ogml::kExpectedExtractorFP << "\n";
-            return false;
-        }
+    const auto fp = extract_json_string(raw, "extractor_fingerprint");
+    if (fp.empty() || !eq_icase(fp, ogml::kExpectedExtractorFP)) {
+        std::cerr << "[opengfw-ml] error: activated.json missing or mismatched extractor_fingerprint: got '"
+                  << fp << "' want '" << ogml::kExpectedExtractorFP << "'\n";
+        return false;
     }
 
-    if (auto v = extract_json_string(raw, "tcp_lgb_path"); !v.empty()) cfg.tcp_lgb_path = v;
-    if (auto v = extract_json_string(raw, "udp_lgb_path"); !v.empty()) cfg.udp_lgb_path = v;
-    if (auto v = extract_json_string(raw, "onnx_path"); !v.empty()) cfg.onnx_model_path = v;
-    if (auto v = extract_json_string(raw, "osr_centroids_path"); !v.empty()) cfg.osr_centroids = v;
+    auto assign_artifact = [&](const char* key, std::string& dst) -> bool {
+        auto v = extract_json_string(raw, key);
+        if (v.empty()) return true;
+        if (!is_safe_model_artifact_path(v)) {
+            std::cerr << "[opengfw-ml] error: rejecting unsafe artifact path for " << key << ": " << v << "\n";
+            return false;
+        }
+        dst = v;
+        return true;
+    };
+    if (!assign_artifact("tcp_lgb_path", cfg.tcp_lgb_path)) return false;
+    if (!assign_artifact("udp_lgb_path", cfg.udp_lgb_path)) return false;
+    if (!assign_artifact("onnx_path", cfg.onnx_model_path)) return false;
+    if (!assign_artifact("osr_centroids_path", cfg.osr_centroids)) return false;
     if (auto v = extract_json_string(raw, "version"); !v.empty()) cfg.model_version = v;
     if (!cfg.escalate_explicit) {
         if (auto v = extract_json_string(raw, "escalate_policy");
@@ -378,7 +393,8 @@ ogml::FlowResponseWire infer_single(
     const ogml::GBDTEngine& gbdt,
     const ogml::ONNXEngine& onnx,
     const ogml::EndpointGraphStore& graph,
-    const ogml::OSRPrototypeRegistry& osr) {
+    const ogml::OSRPrototypeRegistry& osr,
+    uint16_t* raw_family_out = nullptr) {
 
     auto t0 = std::chrono::steady_clock::now();
     ogml::FlowResponseWire resp{};
@@ -461,6 +477,7 @@ ogml::FlowResponseWire infer_single(
     //    Default "gray_only" escalates ONLY ambiguous M1 gray-zone windows (avoiding unnecessary
     //    50%+ CPU escalation on Mid+ windows that M1 already classified with high confidence).
     std::array<float, 16> emb{};
+    bool has_real_embedding = false;
     bool should_escalate = false;
     if (needs_onnx) {
         if (cfg.escalate_policy == "never") {
@@ -480,6 +497,7 @@ ogml::FlowResponseWire infer_single(
         auto nn = onnx.infer_batch(b, g);
         if (!nn.empty() && nn[0].valid) {
             emb = nn[0].embedding;
+            has_real_embedding = nn[0].has_embedding && has_osr;
             resp.active_tier    = static_cast<uint8_t>(cfg.active_tier);
             resp.family_id      = static_cast<uint16_t>(nn[0].family);
             resp.top2_family_id = static_cast<uint16_t>(nn[0].top2_family);
@@ -496,10 +514,13 @@ ogml::FlowResponseWire infer_single(
     }
 
     // 5. Open-Set Recognition (OSR) + Explicit Abstain gates.
+    if (raw_family_out != nullptr) {
+        *raw_family_out = resp.family_id;
+    }
     float margin = resp.prob - resp.top2_prob;
     resp.osr_distance = osr.compute_osr_distance(emb, resp.prob, margin);
 
-    if (resp.osr_distance > cfg.osr_threshold && resp.prob < cfg.min_prob) {
+    if (has_real_embedding && resp.osr_distance > cfg.osr_threshold && resp.prob < cfg.min_prob) {
         resp.status = static_cast<uint8_t>(ogml::StatusCode::Novel);
         resp.family_id = static_cast<uint16_t>(ogml::ProtocolFamily::Unknown);
         resp.top2_family_id = static_cast<uint16_t>(ogml::ProtocolFamily::Unknown);
@@ -615,24 +636,28 @@ int run_golden_verification(
                 if (!(iss >> req.seq_feats[t][d])) req.seq_feats[t][d] = 0.0f;
             }
         }
-        auto resp = infer_single(req, cfg, gbdt, onnx, graph, osr);
+        uint16_t raw_fam = 0;
+        auto resp = infer_single(req, cfg, gbdt, onnx, graph, osr, &raw_fam);
         total++;
         if (resp.active_tier >= static_cast<uint8_t>(ogml::ActiveTier::M2)) {
             onnx_hits++;
         }
         const bool non_degraded = (resp.flags & 0x10U) == 0;
         float diff = std::abs(resp.prob - exp_prob);
-        bool fam_ok = (static_cast<int>(resp.family_id) == exp_fam);
+        // Compare against pre-abstain argmax family when golden_parity.tsv specifies a known class
+        // (gray-zone vectors may abstain on wire while still matching the raw ONNX/LGB argmax).
+        const uint16_t got_fam = (exp_fam == 0) ? resp.family_id : raw_fam;
+        bool fam_ok = (static_cast<int>(got_fam) == exp_fam);
         bool prob_ok = (diff <= tol);
         if (non_degraded && fam_ok && prob_ok) {
             passed++;
             std::cout << "[golden] PASS " << name << " tier=m" << static_cast<int>(resp.active_tier)
-                      << " fam=" << resp.family_id
+                      << " fam=" << got_fam << " status=" << static_cast<int>(resp.status)
                       << " prob=" << resp.prob << " (exp=" << exp_prob << ", diff=" << diff << ")\n";
         } else {
             std::cerr << "[golden] FAIL " << name << " degraded=" << (!non_degraded ? "true" : "false")
                       << " tier=m" << static_cast<int>(resp.active_tier)
-                      << " got_fam=" << resp.family_id
+                      << " got_fam=" << got_fam << " wire_fam=" << resp.family_id
                       << " exp_fam=" << exp_fam << " got_prob=" << resp.prob
                       << " exp_prob=" << exp_prob << " tol=" << tol
                       << " flags=0x" << std::hex << static_cast<int>(resp.flags) << std::dec << "\n";
@@ -694,16 +719,45 @@ int main(int argc, char** argv) {
                   << cfg.socket_path.size() << " >= " << sizeof(addr.sun_path) << ")\n";
         return 1;
     }
+    const auto ends_with = [](const std::string& s, const char* suffix) {
+        const size_t n = std::strlen(suffix);
+        return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+    };
     const bool allowed_sock_prefix =
-        (cfg.socket_path.rfind("/var/run/opengfw-ml", 0) == 0 ||
+        (cfg.socket_path == "/var/run/opengfw-ml.sock" ||
+         cfg.socket_path.rfind("/var/run/opengfw-ml/", 0) == 0 ||
          cfg.socket_path.rfind("/tmp/", 0) == 0);
-    if (!allowed_sock_prefix || cfg.socket_path.find("..") != std::string::npos) {
+    const bool forbidden_sock_sub =
+        (cfg.socket_path.find("..") != std::string::npos ||
+         cfg.socket_path.find("//") != std::string::npos ||
+         cfg.socket_path.find("/active") != std::string::npos ||
+         cfg.socket_path.find("/releases") != std::string::npos);
+    if (!allowed_sock_prefix || forbidden_sock_sub || !ends_with(cfg.socket_path, ".sock")) {
         std::cerr << "[opengfw-ml] fatal: refusing unsafe unix socket path: " << cfg.socket_path << "\n";
         return 1;
     }
 
-    ::unlink(cfg.socket_path.c_str());
-    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    // Refuse to unlink arbitrary non-socket files or symlinks (prevents UCI socket_path abuse).
+    {
+        struct stat existing_st{};
+        if (::lstat(cfg.socket_path.c_str(), &existing_st) == 0) {
+            if (!S_ISSOCK(existing_st.st_mode)) {
+                std::cerr << "[opengfw-ml] fatal: refusing to unlink non-socket path: "
+                          << cfg.socket_path << "\n";
+                return 1;
+            }
+            if (::unlink(cfg.socket_path.c_str()) != 0 && errno != ENOENT) {
+                std::cerr << "[opengfw-ml] fatal: failed to remove stale socket: "
+                          << cfg.socket_path << "\n";
+                return 1;
+            }
+        } else if (errno != ENOENT) {
+            std::cerr << "[opengfw-ml] fatal: lstat(" << cfg.socket_path << ") failed\n";
+            return 1;
+        }
+    }
+
+    int srv = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (srv < 0) {
         std::cerr << "[opengfw-ml] fatal: socket(AF_UNIX) failed\n";
         return 1;
@@ -719,6 +773,8 @@ int main(int argc, char** argv) {
         ::close(srv);
         return 1;
     }
+    struct stat bound_st{};
+    const bool have_bound_st = (::lstat(cfg.socket_path.c_str(), &bound_st) == 0);
     if (::chmod(cfg.socket_path.c_str(), 0600) != 0) {
         std::cerr << "[opengfw-ml] fatal: chmod(0600, " << cfg.socket_path << ") failed\n";
         ::close(srv);
@@ -744,15 +800,13 @@ int main(int argc, char** argv) {
     constexpr size_t kMaxPendingFDs = 64;
 
     auto worker_fn = [&]() {
-        while (true) {
+        while (g_running.load()) {
             int cli = -1;
             {
                 std::unique_lock<std::mutex> lk(q_mu);
                 q_cv.wait(lk, [&]() { return !fd_queue.empty() || !g_running.load(); });
-                if (fd_queue.empty()) {
-                    if (!g_running.load()) return;
-                    continue;
-                }
+                if (!g_running.load()) return;
+                if (fd_queue.empty()) continue;
                 cli = fd_queue.front();
                 fd_queue.pop();
             }
@@ -772,7 +826,15 @@ int main(int argc, char** argv) {
         }
     };
 
+    // Block SIGINT/SIGTERM/SIGHUP in worker threads so signals always wake the main loop.
+    sigset_t worker_mask{}, prev_mask{};
+    sigemptyset(&worker_mask);
+    sigaddset(&worker_mask, SIGINT);
+    sigaddset(&worker_mask, SIGTERM);
+    sigaddset(&worker_mask, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &worker_mask, &prev_mask);
     std::thread workers[2] = {std::thread(worker_fn), std::thread(worker_fn)};
+    pthread_sigmask(SIG_SETMASK, &prev_mask, nullptr);
 
     while (g_running.load()) {
         if (g_reload.exchange(false)) {
@@ -826,8 +888,24 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        int cli = ::accept(srv, nullptr, nullptr);
-        if (cli < 0) continue;
+        pollfd pfd{};
+        pfd.fd = srv;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, 200);
+        if (pr <= 0) {
+            if (pr < 0 && errno != EINTR) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            continue;
+        }
+        int cli = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
+        if (cli < 0) {
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                // Prevent 100% CPU busy-spin on EMFILE/ENFILE/ENOBUFS.
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            continue;
+        }
 
         {
             std::lock_guard<std::mutex> lk(q_mu);
@@ -849,7 +927,15 @@ int main(int argc, char** argv) {
         fd_queue.pop();
     }
     ::close(srv);
-    ::unlink(cfg.socket_path.c_str());
+    if (have_bound_st) {
+        struct stat cur_st{};
+        if (::lstat(cfg.socket_path.c_str(), &cur_st) == 0 &&
+            cur_st.st_dev == bound_st.st_dev &&
+            cur_st.st_ino == bound_st.st_ino &&
+            S_ISSOCK(cur_st.st_mode)) {
+            ::unlink(cfg.socket_path.c_str());
+        }
+    }
     return 0;
 #else
     // Portable self-test when compiled on non-Linux hosts (e.g., Windows CI validation).

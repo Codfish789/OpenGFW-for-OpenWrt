@@ -118,6 +118,8 @@ type FlowFeatureExtractor struct {
 	dormantWatchActive bool
 	dormantBytesSince  uint64
 	dormantLastCheck   time.Time
+	wokeDeadline       time.Time // Extended streaming deadline after a late dormant-watch wakeup
+	exhaustedByTime    bool
 	closed             bool
 }
 
@@ -274,18 +276,23 @@ func (e *FlowFeatureExtractor) IsExhausted() bool {
 	hp := e.holdoutProbe
 	dormant := e.dormantWatchActive
 	closed := e.closed
+	exTime := e.exhaustedByTime
+	wokeDL := e.wokeDeadline
 	e.stateMu.Unlock()
-	if closed {
+	if closed || exTime {
 		return true
 	}
 	if er && !hp && !dormant {
 		return true
 	}
-	if e.emittedW2 {
+	if e.emittedW2 && !dormant {
 		if e.payloadPkts >= WindowMaxPkts {
 			return true
 		}
-		if !e.firstPktTime.IsZero() && e.lastPktTime.After(e.firstPktTime) && e.lastPktTime.Sub(e.firstPktTime) > WindowMaxDuration {
+		if wokeDL.IsZero() && !e.firstPktTime.IsZero() && e.lastPktTime.After(e.firstPktTime) && e.lastPktTime.Sub(e.firstPktTime) > WindowMaxDuration {
+			return true
+		}
+		if !wokeDL.IsZero() && e.lastPktTime.After(wokeDL) {
 			return true
 		}
 	}
@@ -331,15 +338,19 @@ func (e *FlowFeatureExtractor) ObservePayload(dir pkganalyzer.Direction, payload
 				e.stateMu.Unlock()
 				return 0, false
 			}
-			// Burst spike detected -> wake flow back up into streaming inspection!
+			// Burst spike detected -> wake flow back up into streaming inspection with a
+			// fresh 30-second observation window even if the flow originally started >60s ago!
 			e.earlyReleased = false
 			e.lowScoreRuns = 0
 			e.dormantWatchActive = false
+			e.exhaustedByTime = false
+			e.wokeDeadline = captureTime.Add(30 * time.Second)
 		} else {
 			e.stateMu.Unlock()
 			return 0, false
 		}
 	}
+	wokeDL := e.wokeDeadline
 	e.stateMu.Unlock()
 
 	if e.firstPktTime.IsZero() {
@@ -355,7 +366,19 @@ func (e *FlowFeatureExtractor) ObservePayload(dir pkganalyzer.Direction, payload
 	if captureTime.After(e.firstPktTime) {
 		relMS = float64(captureTime.Sub(e.firstPktTime).Microseconds()) / 1000.0
 	}
-	if relMS > float64(WindowMaxDuration.Milliseconds()) && e.emittedW2 {
+	expired := false
+	if !wokeDL.IsZero() {
+		expired = captureTime.After(wokeDL)
+	} else {
+		expired = relMS > float64(WindowMaxDuration.Milliseconds())
+	}
+	if expired && e.emittedW2 {
+		// Advance lastPktTime and mark time-exhausted so IsExhausted() becomes reachable
+		// and releases this extractor + streamCBs slot cleanly on long-lived flows.
+		e.lastPktTime = captureTime
+		e.stateMu.Lock()
+		e.exhaustedByTime = true
+		e.stateMu.Unlock()
 		return 0, false
 	}
 
@@ -590,6 +613,10 @@ func (e *FlowFeatureExtractor) ObservePacketMeta(dir pkganalyzer.Direction, payl
 		relMS = float64(captureTime.Sub(e.firstPktTime).Microseconds()) / 1000.0
 	}
 	if relMS > float64(WindowMaxDuration.Milliseconds()) && e.emittedW2 {
+		e.lastPktTime = captureTime
+		e.stateMu.Lock()
+		e.exhaustedByTime = true
+		e.stateMu.Unlock()
 		return 0, false
 	}
 
@@ -1077,8 +1104,13 @@ func (e *FlowFeatureExtractor) fillUDPTabular(f *[pkgml.MaxTabularDims]float32, 
 		f[44] = float32(ep.Subnet24DstIPs5m)
 		f[45] = float32(ep.RuleSuspectHits5m)
 		f[46] = float32(ep.ByteRatio5m)
-		// Normalized P2P fan-out score in [0, 1]: 0 for <=2 distinct /24 peers, saturating at >=8 peers.
-		fanout := float64(ep.Subnet24DstIPs5m-2) / 6.0
+		// Normalized P2P fan-out score in [0, 1]: counts distinct remote /24 (IPv4) or /56 (IPv6)
+		// peer subnets contacted by this LAN client in the last 5 minutes (0 for <=2 subnets, 1 for >=8).
+		peerSubnets := ep.Subnet24DstIPs5m
+		if fanoutReader, ok := e.intel.(pkgintel.ClientPeerFanoutReader); ok {
+			peerSubnets = fanoutReader.GetClientPeerSubnets24(e.meta.SrcIP, now)
+		}
+		fanout := float64(peerSubnets-2) / 6.0
 		if fanout < 0 {
 			fanout = 0
 		} else if fanout > 1 {

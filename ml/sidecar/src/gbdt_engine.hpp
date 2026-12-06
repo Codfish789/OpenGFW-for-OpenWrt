@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -46,51 +47,80 @@ public:
     GBDTEngine& operator=(GBDTEngine&&) = delete;
 
     bool load_models(const std::string& tcp_model_path, const std::string& udp_model_path) {
-        unload();
 #ifdef USE_LIGHTGBM
+        BoosterHandle next_tcp = nullptr;
+        BoosterHandle next_udp = nullptr;
+        int next_tcp_classes = 0, next_tcp_features = 0;
+        int next_udp_classes = 0, next_udp_features = 0;
+        bool failed = false;
         int n_iter = 0;
+
         if (!tcp_model_path.empty()) {
-            if (LGBM_BoosterCreateFromModelfile(tcp_model_path.c_str(), &n_iter, &tcp_booster_) == 0) {
+            if (LGBM_BoosterCreateFromModelfile(tcp_model_path.c_str(), &n_iter, &next_tcp) == 0) {
                 int n_cls = 0, n_feat = 0;
-                if (LGBM_BoosterGetNumClasses(tcp_booster_, &n_cls) == 0 &&
-                    LGBM_BoosterGetNumFeature(tcp_booster_, &n_feat) == 0 &&
+                if (LGBM_BoosterGetNumClasses(next_tcp, &n_cls) == 0 &&
+                    LGBM_BoosterGetNumFeature(next_tcp, &n_feat) == 0 &&
                     n_cls == static_cast<int>(kNumClasses) &&
                     n_feat == static_cast<int>(kTCPTabularDims)) {
-                    tcp_classes_ = n_cls;
-                    tcp_features_ = n_feat;
+                    next_tcp_classes = n_cls;
+                    next_tcp_features = n_feat;
                 } else {
                     std::cerr << "[opengfw-ml] error: rejecting TCP LightGBM model with invalid shape (classes="
                               << n_cls << " features=" << n_feat << ", expected "
                               << kNumClasses << "x" << kTCPTabularDims << ")\n";
-                    LGBM_BoosterFree(tcp_booster_);
-                    tcp_booster_ = nullptr;
+                    LGBM_BoosterFree(next_tcp);
+                    next_tcp = nullptr;
+                    failed = true;
                 }
             } else {
-                tcp_booster_ = nullptr;
+                std::cerr << "[opengfw-ml] error: failed to load TCP LightGBM model: " << tcp_model_path << "\n";
+                next_tcp = nullptr;
+                failed = true;
             }
         }
-        if (!udp_model_path.empty()) {
-            if (LGBM_BoosterCreateFromModelfile(udp_model_path.c_str(), &n_iter, &udp_booster_) == 0) {
+        if (!failed && !udp_model_path.empty()) {
+            if (LGBM_BoosterCreateFromModelfile(udp_model_path.c_str(), &n_iter, &next_udp) == 0) {
                 int n_cls = 0, n_feat = 0;
-                if (LGBM_BoosterGetNumClasses(udp_booster_, &n_cls) == 0 &&
-                    LGBM_BoosterGetNumFeature(udp_booster_, &n_feat) == 0 &&
+                if (LGBM_BoosterGetNumClasses(next_udp, &n_cls) == 0 &&
+                    LGBM_BoosterGetNumFeature(next_udp, &n_feat) == 0 &&
                     n_cls == static_cast<int>(kNumClasses) &&
                     n_feat == static_cast<int>(kUDPTabularDims)) {
-                    udp_classes_ = n_cls;
-                    udp_features_ = n_feat;
+                    next_udp_classes = n_cls;
+                    next_udp_features = n_feat;
                 } else {
                     std::cerr << "[opengfw-ml] error: rejecting UDP LightGBM model with invalid shape (classes="
                               << n_cls << " features=" << n_feat << ", expected "
                               << kNumClasses << "x" << kUDPTabularDims << ")\n";
-                    LGBM_BoosterFree(udp_booster_);
-                    udp_booster_ = nullptr;
+                    LGBM_BoosterFree(next_udp);
+                    next_udp = nullptr;
+                    failed = true;
                 }
             } else {
-                udp_booster_ = nullptr;
+                std::cerr << "[opengfw-ml] error: failed to load UDP LightGBM model: " << udp_model_path << "\n";
+                next_udp = nullptr;
+                failed = true;
             }
         }
-        return tcp_booster_ != nullptr || udp_booster_ != nullptr;
+
+        if (failed || (next_tcp == nullptr && next_udp == nullptr)) {
+            if (next_tcp) LGBM_BoosterFree(next_tcp);
+            if (next_udp) LGBM_BoosterFree(next_udp);
+            unload();
+            return false;
+        }
+
+        std::scoped_lock lk(tcp_mu_, udp_mu_);
+        if (tcp_booster_) LGBM_BoosterFree(tcp_booster_);
+        if (udp_booster_) LGBM_BoosterFree(udp_booster_);
+        tcp_booster_  = next_tcp;
+        udp_booster_  = next_udp;
+        tcp_classes_  = next_tcp_classes;
+        udp_classes_  = next_udp_classes;
+        tcp_features_ = next_tcp_features;
+        udp_features_ = next_udp_features;
+        return true;
 #else
+        unload();
         (void)tcp_model_path;
         (void)udp_model_path;
         return false;
@@ -99,6 +129,7 @@ public:
 
     void unload() {
 #ifdef USE_LIGHTGBM
+        std::scoped_lock lk(tcp_mu_, udp_mu_);
         if (tcp_booster_) {
             LGBM_BoosterFree(tcp_booster_);
             tcp_booster_ = nullptr;
@@ -116,7 +147,12 @@ public:
 
     bool has_native_model(uint8_t proto) const {
 #ifdef USE_LIGHTGBM
-        return proto == 6 ? (tcp_booster_ != nullptr) : (udp_booster_ != nullptr);
+        if (proto == 6) {
+            std::lock_guard<std::mutex> lk(tcp_mu_);
+            return tcp_booster_ != nullptr;
+        }
+        std::lock_guard<std::mutex> lk(udp_mu_);
+        return udp_booster_ != nullptr;
 #else
         (void)proto;
         return false;
@@ -126,6 +162,10 @@ public:
     GBDTOutput predict(const FlowRequestWire& req, float min_prob, float min_margin,
                        ExplainMode explain = ExplainMode::NonBenign) const {
 #ifdef USE_LIGHTGBM
+        // LightGBM C API single-row prediction mutates per-Booster predictor state
+        // (and switches between NORMAL / CONTRIB modes), so serialize access per handle.
+        std::mutex& handle_mu = (req.proto == 6) ? tcp_mu_ : udp_mu_;
+        std::lock_guard<std::mutex> lk(handle_mu);
         BoosterHandle bh = (req.proto == 6) ? tcp_booster_ : udp_booster_;
         int n_cls = (req.proto == 6) ? tcp_classes_ : udp_classes_;
         int m_feat = (req.proto == 6) ? tcp_features_ : udp_features_;
@@ -215,8 +255,8 @@ private:
         res.prob = static_cast<float>(std::clamp(best_p, 0.0, 1.0));
         res.top2_prob = static_cast<float>(std::clamp(second_p, 0.0, 1.0));
         res.margin = res.prob - res.top2_prob;
-        // Escalate gray-zone flows (between 0.15 and min_prob, or low margin) to M2/M3/M4.
-        res.escalate = (res.prob >= 0.15f && (res.prob < min_prob || res.margin < min_margin));
+        // Escalate all uncertain / gray-zone flows (below min_prob or low margin) to M2/M3/M4.
+        res.escalate = (res.prob < min_prob || res.margin < min_margin);
         return res;
     }
 
@@ -333,18 +373,20 @@ private:
         }
 
         res.margin = res.prob - res.top2_prob;
-        res.escalate = (res.prob >= 0.20f && (res.prob < min_prob || res.margin < min_margin));
+        res.escalate = (res.prob < min_prob || res.margin < min_margin);
         res.used_native = false;
         return res;
     }
 
 #ifdef USE_LIGHTGBM
-    BoosterHandle tcp_booster_  = nullptr;
-    BoosterHandle udp_booster_  = nullptr;
-    int           tcp_classes_  = 0;
-    int           udp_classes_  = 0;
-    int           tcp_features_ = 0;
-    int           udp_features_ = 0;
+    mutable std::mutex tcp_mu_;
+    mutable std::mutex udp_mu_;
+    BoosterHandle      tcp_booster_  = nullptr;
+    BoosterHandle      udp_booster_  = nullptr;
+    int                tcp_classes_  = 0;
+    int                udp_classes_  = 0;
+    int                tcp_features_ = 0;
+    int                udp_features_ = 0;
 #endif
 };
 

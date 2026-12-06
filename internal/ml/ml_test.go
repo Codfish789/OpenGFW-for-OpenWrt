@@ -303,7 +303,12 @@ func TestBinaryWireRoundTripAndMockSidecarIPC(t *testing.T) {
 	}
 
 	// 3. On-Device Local Benign Prototype immediately overrides sidecar without retraining!
-	bridge.AddLocalBenignPrototype(req.EndpointHash, "enterprise-internal-app")
+	if err := bridge.AddLocalBenignPrototype(req.EndpointHash, "enterprise-internal-app"); err != nil {
+		t.Fatalf("AddLocalBenignPrototype failed: %v", err)
+	}
+	if err := bridge.AddLocalBenignPrototype(0, "invalid-zero"); err == nil {
+		t.Fatalf("AddLocalBenignPrototype(0) must return error")
+	}
 	gotBenign := bridge.InferRealtime(req)
 	if !gotBenign.Family.IsBenignFamily() || gotBenign.Status != pkgml.StatusClassified {
 		t.Fatalf("local benign prototype must override to benign family, got %+v", gotBenign)
@@ -388,5 +393,157 @@ func TestMLBridgeAndExtractorHardening(t *testing.T) {
 	}, cfg)
 	if pLowMargin.Status != pkgml.StatusAbstain || pLowMargin.Family != pkgml.FamilyUnknown {
 		t.Fatalf("expected StatusAbstain + FamilyUnknown on low_margin, got %+v", pLowMargin)
+	}
+
+	// 5. Long-lived flow MUST reach IsExhausted()==true after 60s once W2 emitted!
+	ext60 := NewFlowFeatureExtractor(m, nil, &pkganalyzer.SharedFlowState{}, t0)
+	for i := 1; i <= 20; i++ {
+		ext60.ObservePayload(pkganalyzer.DirClientToServer, bytes.Repeat([]byte{0x41}, 128), t0.Add(time.Duration(i)*100*time.Millisecond))
+	}
+	if ext60.IsExhausted() {
+		t.Fatalf("flow must not be exhausted right after W2 at 2s")
+	}
+	ext60.ObservePayload(pkganalyzer.DirClientToServer, bytes.Repeat([]byte{0x41}, 128), t0.Add(65*time.Second))
+	if !ext60.IsExhausted() {
+		t.Fatalf("long-lived flow MUST become IsExhausted() after 60s once W2 was emitted")
+	}
+
+	// 6. Dormant watch burst wakeup after >60s gets a fresh observation window and emits W_STREAM!
+	extWake := NewFlowFeatureExtractor(m, nil, &pkganalyzer.SharedFlowState{}, t0)
+	for i := 1; i <= 20; i++ {
+		extWake.ObservePayload(pkganalyzer.DirClientToServer, bytes.Repeat([]byte{0x42}, 128), t0.Add(time.Duration(i)*100*time.Millisecond))
+	}
+	extWake.RecordLowScore(0.01, true, 0.0, t0.Add(3*time.Second))
+	extWake.RecordLowScore(0.01, true, 0.0, t0.Add(4*time.Second))
+	if extWake.IsExhausted() {
+		t.Fatalf("dormant watch flow must not be exhausted while waiting")
+	}
+	// Burst >= 64KB at t+75s (>60s!) wakes dormant watch and triggers a fresh streaming window.
+	var wokeReady bool
+	for i := 0; i < 65; i++ {
+		if win, ready := extWake.ObservePayload(pkganalyzer.DirClientToServer, bytes.Repeat([]byte{0x55}, 1200), t0.Add(75*time.Second+time.Duration(i)*10*time.Millisecond)); ready && win == pkgml.WindowStream {
+			wokeReady = true
+		}
+	}
+	if !wokeReady {
+		t.Fatalf("dormant watch burst after 60s must wake up and emit WindowStream")
+	}
+	// And then cleanly exhausts after the 30s post-wakeup window!
+	extWake.ObservePayload(pkganalyzer.DirClientToServer, bytes.Repeat([]byte{0x55}, 128), t0.Add(110*time.Second))
+	if !extWake.IsExhausted() {
+		t.Fatalf("awakened dormant flow must exhaust after its 30s extended deadline")
+	}
+
+	// 7. p2p_fanout_score counts distinct /24 peer subnets (NOT same-/24 hosts), and
+	//    RecordEndpointSignalForStream feeds ep_rule_suspect_hits_5m!
+	hub := intel.NewHub(config.IntelConfig{}, nil)
+	srcIP := net.ParseIP("192.168.1.88")
+	// Contact 6 distinct IPs in the SAME /24 -> p2p_fanout_score must stay 0!
+	for i := 1; i <= 6; i++ {
+		dst := net.IPv4(198, 51, 100, byte(i))
+		_ = NewFlowFeatureExtractor(protocol.FlowMeta{
+			StreamID: int64(1000 + i), Proto: protocol.ProtoUDP, SrcIP: srcIP, DstIP: dst, SrcPort: 50000 + uint16(i), DstPort: 443,
+		}, hub, &pkganalyzer.SharedFlowState{}, t0)
+	}
+	sameSubExt := NewFlowFeatureExtractor(protocol.FlowMeta{
+		StreamID: 1099, Proto: protocol.ProtoUDP, SrcIP: srcIP, DstIP: net.IPv4(198, 51, 100, 99), SrcPort: 50099, DstPort: 443,
+	}, hub, &pkganalyzer.SharedFlowState{}, t0)
+	reqSame := sameSubExt.BuildRequest(pkgml.WindowEarly, 0, t0.Add(time.Second))
+	if reqSame.TabFeats[47] != 0 {
+		t.Fatalf("same-/24 hosts must NOT inflate p2p_fanout_score, got %.2f", reqSame.TabFeats[47])
+	}
+	// Contact 8 distinct /24 subnets -> p2p_fanout_score must reach 1.0!
+	for i := 1; i <= 8; i++ {
+		dst := net.IPv4(203, 0, byte(i), 10)
+		_ = NewFlowFeatureExtractor(protocol.FlowMeta{
+			StreamID: int64(2000 + i), Proto: protocol.ProtoUDP, SrcIP: srcIP, DstIP: dst, SrcPort: 51000 + uint16(i), DstPort: 443,
+		}, hub, &pkganalyzer.SharedFlowState{}, t0)
+	}
+	reqFan := sameSubExt.BuildRequest(pkgml.WindowEarly, 0, t0.Add(2*time.Second))
+	if reqFan.TabFeats[47] < 0.99 {
+		t.Fatalf("8+ distinct /24 subnets must saturate p2p_fanout_score to 1.0, got %.2f", reqFan.TabFeats[47])
+	}
+	// RecordEndpointSignalForStream must populate ep_rule_suspect_hits_5m!
+	hub.RecordEndpointSignalForStream(1099, srcIP, net.IPv4(198, 51, 100, 99), 443, "test_suspect", 30, t0.Add(3*time.Second))
+	reqSus := sameSubExt.BuildRequest(pkgml.WindowEarly, 0, t0.Add(4*time.Second))
+	if reqSus.TabFeats[45] < 1 {
+		t.Fatalf("expected ep_rule_suspect_hits_5m >= 1 after RecordEndpointSignalForStream, got %.1f", reqSus.TabFeats[45])
+	}
+}
+
+func TestRealtimeTimeoutDoesNotTripGlobalCircuitBreaker(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "slow_ogml.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Skipf("unix socket unavailable on this host: %v", err)
+	}
+	defer ln.Close()
+
+	// Mock sidecar that takes 30ms per request: exceeds 8ms realtime timeout, succeeds within 250ms streaming timeout!
+	var wireResp [pkgml.ResponseWireSize]byte
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var reqBuf [pkgml.RequestWireSize]byte
+				if _, err := io.ReadFull(conn, reqBuf[:]); err != nil {
+					return
+				}
+				time.Sleep(30 * time.Millisecond)
+				resp := make([]byte, pkgml.ResponseWireSize)
+				copy(resp, wireResp[:])
+				// Echo magic, version, size, stream_id and return Classified BenignWebTLS.
+				copy(resp[0:16], reqBuf[0:16])
+				resp[6] = byte(pkgml.ResponseWireSize & 0xff)
+				resp[7] = byte(pkgml.ResponseWireSize >> 8)
+				// prob=0.98f, top2=0.01f, family=1, status=1, active_tier=2, flags=0x06 (LGB+ONNX)
+				resp[16], resp[17], resp[18], resp[19] = 0xec, 0x51, 0x7a, 0x3f // ~0.978
+				resp[20], resp[21], resp[22], resp[23] = 0x0a, 0xd7, 0x23, 0x3c // ~0.01
+				resp[28] = byte(pkgml.FamilyBenignWebTLS)
+				resp[32] = 1 // wire StatusCode::Classified
+				resp[33] = byte(pkgml.WindowEarly)
+				resp[34] = 2
+				resp[35] = 0x06
+				_, _ = conn.Write(resp)
+			}(c)
+		}
+	}()
+
+	cfg := config.MLConfig{
+		Mode:               pkgml.ModeHybrid,
+		Shadow:             true,
+		ActiveTier:         pkgml.TierM2,
+		SidecarSocket:      sockPath,
+		RealtimeTimeout:    8 * time.Millisecond,
+		MinProb:            0.90,
+		MinMargin:          0.25,
+		OSRThreshold:       2.50,
+		QueueHighWatermark: 0.80,
+	}
+	b := NewBridge(cfg, nil)
+	req := pkgml.FlowRequest{StreamID: 9001, EndpointHash: 0x1234, Proto: 6, Window: pkgml.WindowEarly}
+
+	// Trigger 8 consecutive realtime 8ms timeouts (> breaker threshold 5).
+	for i := 0; i < 8; i++ {
+		p := b.InferRealtime(req)
+		if p.Status != pkgml.StatusAbstain || p.AbstainReason != "timeout" {
+			t.Fatalf("expected realtime timeout abstain, got %+v", p)
+		}
+	}
+	if b.sidecarCoolNS.Load() != 0 || b.sidecarFails.Load() != 0 {
+		t.Fatalf("realtime 8ms timeouts must NOT trip global sidecar circuit breaker (fails=%d cool=%d)",
+			b.sidecarFails.Load(), b.sidecarCoolNS.Load())
+	}
+
+	// Healthy 250ms streaming call MUST immediately hit the live sidecar (not cooldown fallback)!
+	streamReq := req
+	streamReq.Priority = 0
+	pStream := b.executeRequest(streamReq, 250*time.Millisecond)
+	if pStream.Status != pkgml.StatusClassified || pStream.Degraded {
+		t.Fatalf("streaming request must succeed against live sidecar after realtime timeouts, got %+v", pStream)
 	}
 }

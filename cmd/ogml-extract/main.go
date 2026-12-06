@@ -167,6 +167,13 @@ func main() {
 			os.Exit(1)
 		}
 		for _, f := range files {
+			remFlows := 0
+			if *maxFlows > 0 {
+				remFlows = *maxFlows - totalFlows
+				if remFlows <= 0 {
+					break
+				}
+			}
 			if *evalM0 {
 				nf, err := evaluateRealGoM0PCAP(f, extractOpts{
 					schemaHex:   schemaHex,
@@ -174,7 +181,7 @@ func main() {
 					stratum:     resolvedStratum,
 					sessionID:   *sessionID,
 					siteGroup:   *siteGroup,
-					maxFlows:    *maxFlows - totalFlows,
+					maxFlows:    remFlows,
 					writer:      writer,
 				})
 				if err != nil {
@@ -182,6 +189,9 @@ func main() {
 					continue
 				}
 				totalFlows += nf
+				if *maxFlows > 0 && totalFlows >= *maxFlows {
+					break
+				}
 				continue
 			}
 			nf, nw, err := extractPCAPFile(f, extractOpts{
@@ -190,7 +200,7 @@ func main() {
 				stratum:     resolvedStratum,
 				sessionID:   *sessionID,
 				siteGroup:   *siteGroup,
-				maxFlows:    *maxFlows - totalFlows,
+				maxFlows:    remFlows,
 				includeRaw:  *includeRaw,
 				writer:      writer,
 			})
@@ -387,9 +397,23 @@ type offlineFlow struct {
 	dnsUDP        pkganalyzer.UDPStream
 	quicUDP       pkganalyzer.UDPStream
 	lastSeen      time.Time
-	clientHelloTS time.Time
-	serverHelloTS time.Time
 	emittedAny    bool
+}
+
+func flushPendingDNS(shared *pkganalyzer.SharedFlowState, hub pkgintel.Hub) {
+	if shared == nil || len(shared.PendingDNSObservations) == 0 || hub == nil {
+		return
+	}
+	if scoped, ok := hub.(pkgintel.ScopedDNSRecorder); ok {
+		for _, obs := range shared.PendingDNSObservations {
+			scoped.RecordDNSObservation(obs)
+		}
+	} else {
+		for _, obs := range shared.PendingDNSObservations {
+			hub.RecordDNS(obs.Domain, obs.IPs, obs.TTL)
+		}
+	}
+	shared.PendingDNSObservations = shared.PendingDNSObservations[:0]
 }
 
 // normalizeLabDstIP maps RFC1918 lab WAN destinations (e.g. 172.30.2.x / 172.30.3.x in Docker
@@ -555,7 +579,7 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 				flowOrder = append(flowOrder, fl)
 			}
 			fl.lastSeen = ts
-			fl.shared.Timing.LastPacketTime = ts
+			fl.shared.SetLastPacketTime(ts)
 			dir := pkganalyzer.DirClientToServer
 			if sideA != fl.clientKeySide {
 				dir = pkganalyzer.DirServerToClient
@@ -581,21 +605,11 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 					if _, done := fl.dnsTCP.Feed(dir, false, false, 0, payload); done {
 						fl.dnsTCP = nil
 					}
+					flushPendingDNS(fl.shared, hub)
 				}
 				if fl.tlsTCP != nil {
-					if payload[0] == 0x16 {
-						if dir == pkganalyzer.DirClientToServer && fl.clientHelloTS.IsZero() {
-							fl.clientHelloTS = ts
-						} else if dir == pkganalyzer.DirServerToClient && fl.serverHelloTS.IsZero() && !fl.clientHelloTS.IsZero() && ts.After(fl.clientHelloTS) {
-							fl.serverHelloTS = ts
-						}
-					}
 					if _, done := fl.tlsTCP.Feed(dir, false, false, 0, payload); done {
 						fl.tlsTCP = nil
-					}
-					// Use exact PCAP capture-point clock for TLS HandshakeRTT instead of offline wall-clock.
-					if !fl.clientHelloTS.IsZero() && !fl.serverHelloTS.IsZero() && fl.serverHelloTS.After(fl.clientHelloTS) {
-						fl.shared.TLS.HandshakeRTT = fl.serverHelloTS.Sub(fl.clientHelloTS)
 					}
 				}
 				if fl.httpTCP != nil {
@@ -653,7 +667,7 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 				flowOrder = append(flowOrder, fl)
 			}
 			fl.lastSeen = ts
-			fl.shared.Timing.LastPacketTime = ts
+			fl.shared.SetLastPacketTime(ts)
 			dir := pkganalyzer.DirClientToServer
 			if sideA != fl.clientKeySide {
 				dir = pkganalyzer.DirServerToClient
@@ -666,6 +680,7 @@ func extractPCAPFile(path string, opts extractOpts) (int, int, error) {
 				if _, done := fl.dnsUDP.Feed(dir, payload); done {
 					fl.dnsUDP = nil
 				}
+				flushPendingDNS(fl.shared, hub)
 			}
 			// Skip pure DNS port-53 control flows from ML training records (still kept in hub DNS cache!).
 			if fl.meta.DstPort == 53 || fl.meta.SrcPort == 53 {
@@ -1046,8 +1061,8 @@ func evaluateRealGoM0PCAP(path string, opts extractOpts) (int, error) {
 		linkType = pr.LinkType()
 	}
 
-	// Strictly label-blind hub + real Layer-1 analyzers (excluding Stage-2.5 ML).
-	hub := intel.NewHub(config.IntelConfig{}, nil)
+	// Strictly label-blind lab-normalizing hub + real Layer-1 analyzers (excluding Stage-2.5 ML).
+	hub := &labNormalizingHub{Hub: intel.NewHub(config.IntelConfig{}, nil)}
 	var m0Analyzers []pkganalyzer.Analyzer
 	for _, a := range analyzers.DefaultRegistry() {
 		if a.Name() == "ml" {
@@ -1187,7 +1202,7 @@ func evaluateRealGoM0PCAP(path string, opts extractOpts) (int, error) {
 				flowOrder = append(flowOrder, fl)
 			}
 			fl.lastSeen = ts
-			fl.shared.Timing.LastPacketTime = ts
+			fl.shared.SetLastPacketTime(ts)
 			dir := pkganalyzer.DirClientToServer
 			if sideA != fl.clientKeySide {
 				dir = pkganalyzer.DirServerToClient
@@ -1210,6 +1225,7 @@ func evaluateRealGoM0PCAP(path string, opts extractOpts) (int, error) {
 					if done {
 						fl.tcpInsts[i].done = true
 					}
+					flushPendingDNS(fl.shared, hub)
 					mergeUpdate(fl, fl.tcpInsts[i].name, upd)
 				}
 			}
@@ -1262,7 +1278,7 @@ func evaluateRealGoM0PCAP(path string, opts extractOpts) (int, error) {
 				flowOrder = append(flowOrder, fl)
 			}
 			fl.lastSeen = ts
-			fl.shared.Timing.LastPacketTime = ts
+			fl.shared.SetLastPacketTime(ts)
 			dir := pkganalyzer.DirClientToServer
 			if sideA != fl.clientKeySide {
 				dir = pkganalyzer.DirServerToClient
@@ -1277,6 +1293,7 @@ func evaluateRealGoM0PCAP(path string, opts extractOpts) (int, error) {
 					if done {
 						fl.udpInsts[i].done = true
 					}
+					flushPendingDNS(fl.shared, hub)
 					mergeUpdate(fl, fl.udpInsts[i].name, upd)
 				}
 			}
