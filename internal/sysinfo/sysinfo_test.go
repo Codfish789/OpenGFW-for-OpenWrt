@@ -108,4 +108,46 @@ func TestRunDoctorWithMockProcAndSys(t *testing.T) {
 	if !foundFallbackOK || !foundNFQWarn || !foundOffloadWarn {
 		t.Fatalf("expected afpacket fallback & flow_offload doctor checks, got %+v", fbRep.Checks)
 	}
+
+	// mwan3 multi-WAN + NFQUEUE must emit a clear kernel safety warning; AF_PACKET must report OK.
+	mwan3Cfg := filepath.Join(dir, "mwan3")
+	_ = os.WriteFile(mwan3Cfg, []byte(
+		"config interface 'wan'\n\toption enabled '1'\n"+
+			"config interface 'wan2'\n\toption enabled '1'\n"+
+			"config rule 'default_rule_v4'\n\toption sticky '0'\n",
+	), 0o600)
+	procVer := filepath.Join(dir, "version")
+	_ = os.WriteFile(procVer, []byte("Linux version 6.18.66 (builder@openwrt) #0 SMP\n"), 0o600)
+
+	nfqMwanRep := RunDoctor(DoctorOptions{
+		Backend:         "nfqueue+nftables(fw4)",
+		SysModuleDir:    sysMod,
+		ProcModules:     procMod,
+		RPFilterPath:    rpFilter,
+		Mwan3ConfigPath: mwan3Cfg,
+		ProcVersionPath: procVer,
+	})
+	afMwanRep := RunDoctor(DoctorOptions{
+		Backend:         "afpacket(br-lan)+nftables(fw4)",
+		SysModuleDir:    sysMod,
+		ProcModules:     procMod,
+		RPFilterPath:    rpFilter,
+		Mwan3ConfigPath: mwan3Cfg,
+		ProcVersionPath: procVer,
+	})
+	foundMwanWarn := false
+	for _, c := range nfqMwanRep.Checks {
+		if c.Name == "mwan3_nfqueue_compat" && c.Status == StatusWarn {
+			foundMwanWarn = true
+		}
+	}
+	foundMwanOK := false
+	for _, c := range afMwanRep.Checks {
+		if c.Name == "mwan3_nfqueue_compat" && c.Status == StatusOK {
+			foundMwanOK = true
+		}
+	}
+	if !foundMwanWarn || !foundMwanOK {
+		t.Fatalf("expected mwan3_nfqueue_compat warn on NFQUEUE (%v) and ok on AF_PACKET (%v)", foundMwanWarn, foundMwanOK)
+	}
 }

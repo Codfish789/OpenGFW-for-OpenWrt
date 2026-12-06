@@ -4,6 +4,7 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"math/bits"
 
 	"github.com/mdlayher/netlink"
 )
@@ -51,4 +52,19 @@ func MergeConntrackMark(origMark, newMark, mask uint32) uint32 {
 		return newMark
 	}
 	return (origMark & ^mask) | (newMark & mask)
+}
+
+// NFQCommitBit selects the highest spare bit inside mask (not used by
+// acceptMark or dropMark) as a transient skb->mark signal from userspace
+// NFQUEUE verdicts to kernel post-queue chains (nftables / iptables).
+// This lets the kernel atomically read-modify-write ct->mark using bitmasking
+// instead of writing a full 32-bit CTA_MARK snapshot from userspace, completely
+// eliminating RMW races that could clobber third-party marks (e.g., mwan3).
+// Returns 0 if no spare bit is available inside mask.
+func NFQCommitBit(mask, acceptMark, dropMark uint32) uint32 {
+	avail := mask &^ (acceptMark | dropMark)
+	if avail == 0 {
+		return 0
+	}
+	return uint32(1) << (bits.Len32(avail) - 1)
 }

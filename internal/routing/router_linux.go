@@ -319,8 +319,9 @@ func (b *linuxBackend) ensureNftSets(t protocol.WANTarget) error {
 	}
 	type4, type6, _, _ := nftSetTypes(t.Granularity)
 	// Creates table, sets, and chain idempotently without flushing existing dynamic set entries.
-	// Priority mangle + 10 runs AFTER opengfw_dpi (mangle) and prerouting_post (mangle + 5),
-	// yet still BEFORE Linux L3 routing lookup (priority 0), preventing pre-DPI NFQUEUE bypass.
+	// Priority mangle + 10 runs AFTER mwan3 (-150), opengfw_dpi (mangle + 2 = -148), and
+	// prerouting_post (mangle + 5 = -145), yet still BEFORE Linux L3 routing lookup (priority 0),
+	// preventing pre-DPI NFQUEUE bypass.
 	script := fmt.Sprintf(`
 table inet %s {
   set %s {

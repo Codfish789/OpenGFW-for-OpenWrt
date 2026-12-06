@@ -40,3 +40,18 @@ func TestExtractConntrackMetaAndLosslessMarkMerge(t *testing.T) {
 		t.Fatalf("expected 0x00023f00, got 0x%08x", merged2)
 	}
 }
+
+func TestNFQCommitBitSelection(t *testing.T) {
+	// Default 0x00FF0000 mask with Accept=0x10000, Drop=0x20000 must pick bit 23 (0x00800000).
+	if got := NFQCommitBit(0x00FF0000, 0x00010000, 0x00020000); got != 0x00800000 {
+		t.Fatalf("expected commit bit 0x00800000, got 0x%08x", got)
+	}
+	// Narrow mask with zero spare bits must return 0 (triggers graceful legacy fallback).
+	if got := NFQCommitBit(0x00030000, 0x00010000, 0x00020000); got != 0 {
+		t.Fatalf("expected 0 for exhausted mask, got 0x%08x", got)
+	}
+	// Custom mask where high bit is already used by DropMark must pick next spare bit.
+	if got := NFQCommitBit(0x000F0000, 0x00010000, 0x00080000); got != 0x00040000 {
+		t.Fatalf("expected 0x00040000, got 0x%08x", got)
+	}
+}

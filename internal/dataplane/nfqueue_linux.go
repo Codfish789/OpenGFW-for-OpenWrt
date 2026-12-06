@@ -26,9 +26,12 @@ import (
 const (
 	nfqueueMaxPacketLen = 0xFFFF
 	iptChainMain        = "OPENGFW_DPI"
+	iptChainPost        = "OPENGFW_DPI_POST"
 	iptChainOut         = "OPENGFW_DPI_OUT"
+	iptChainOutPost     = "OPENGFW_DPI_OUT_POST"
 	iptChainFwd         = "OPENGFW_DPI_FWD"
 	iptChainDNS         = "OPENGFW_DNS_OUT"
+	iptChainDNSPost     = "OPENGFW_DNS_POST"
 )
 
 var (
@@ -56,8 +59,11 @@ type NFQueueIO struct {
 	logger          *slog.Logger
 	nfq             *nfqueue.Nfqueue
 	useNFT          bool
+	commitBit       uint32
 	rulesInstalled  bool
 	mu              sync.Mutex
+	verdictMu       sync.Mutex
+	closed          bool
 	protectedDialer *net.Dialer
 }
 
@@ -121,8 +127,17 @@ func NewNFQueueIO(cfg config.IOConfig, logger *slog.Logger) (*NFQueueIO, error) 
 		logger:          logger,
 		nfq:             nfq,
 		useNFT:          useNFT,
+		commitBit:       NFQCommitBit(cfg.MarkMask, cfg.AcceptMark, cfg.DropMark),
 		protectedDialer: dialer,
 	}, nil
+}
+
+// useKernelMarkCommit reports whether NFQUEUE verdicts should signal ct->mark
+// updates through the packet-exclusive skb->mark commit bit so kernel nftables /
+// iptables post-queue chains perform atomic bitmasked ct->mark updates instead
+// of userspace full-32-bit CTA_MARK overwrites.
+func (n *NFQueueIO) useKernelMarkCommit() bool {
+	return n.cfg.ManageFirewall && n.commitBit != 0
 }
 
 func (n *NFQueueIO) BackendName() string {
@@ -151,7 +166,11 @@ func (n *NFQueueIO) Register(ctx context.Context, cb PacketCallback) error {
 				return 0
 			}
 			if a.Payload == nil || len(*a.Payload) < 20 {
-				_ = n.nfq.SetVerdict(*a.PacketID, nfqueue.NfAccept)
+				n.verdictMu.Lock()
+				if !n.closed {
+					_ = n.nfq.SetVerdict(*a.PacketID, nfqueue.NfAccept)
+				}
+				n.verdictMu.Unlock()
 				return 0
 			}
 			var ctMeta ConntrackMeta
@@ -219,30 +238,61 @@ func (n *NFQueueIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecision
 	if !ok {
 		return errors.New("packet does not belong to NFQueueIO")
 	}
+	// Serialize netlink verdict submissions across worker goroutines to prevent
+	// concurrent nfqnl_recv_verdict contention on the same queue (also mitigating
+	// Linux 6.18/6.19 CVE-2026-43084) and synchronize cleanly with Close().
+	n.verdictMu.Lock()
+	defer n.verdictMu.Unlock()
+	if n.closed {
+		return net.ErrClosed
+	}
 	switch dec.Verdict {
 	case protocol.VerdictAccept:
 		return n.nfq.SetVerdict(np.id, nfqueue.NfAccept)
 	case protocol.VerdictAcceptModify:
 		return n.nfq.SetVerdictModPacket(np.id, nfqueue.NfAccept, dec.ModifiedPayload)
 	case protocol.VerdictAcceptStream:
+		if n.useKernelMarkCommit() {
+			// Signal kernel post-queue chain via this packet's exclusive skb->mark
+			// so live ct->mark is bitmask-updated without clobbering mwan3/QoS bits.
+			merged := MergeConntrackMark(np.origSkbMark, n.cfg.AcceptMark|n.commitBit, n.cfg.MarkMask)
+			return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+		}
 		merged := MergeConntrackMark(np.origCtMark, n.cfg.AcceptMark, n.cfg.MarkMask)
 		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(merged))
 	case protocol.VerdictDrop:
 		return n.nfq.SetVerdict(np.id, nfqueue.NfDrop)
 	case protocol.VerdictDropStream:
+		if n.useKernelMarkCommit() {
+			// Pass DropMark|commitBit to post-queue chain which atomically stamps
+			// ct->mark and drops non-TCP immediately (or hands TCP to forward_enforce RST).
+			merged := MergeConntrackMark(np.origSkbMark, n.cfg.DropMark|n.commitBit, n.cfg.MarkMask)
+			return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+		}
 		merged := MergeConntrackMark(np.origCtMark, n.cfg.DropMark, n.cfg.MarkMask)
 		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(merged))
 	case protocol.VerdictRoutePacket:
-		merged := MergeConntrackMark(np.origSkbMark, dec.RouteMark, n.cfg.MarkMask)
+		// Clear commitBit so post-queue chains leave ct->mark untouched for single-packet PBR.
+		merged := MergeConntrackMark(np.origSkbMark, dec.RouteMark&^n.commitBit, n.cfg.MarkMask)
 		return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
 	case protocol.VerdictRouteStream:
 		if dec.ResetTCP {
 			// Reset current TCP connection established on default WAN so client reconnects
 			// cleanly through the target WAN via the PREROUTING policy-routing set.
+			if n.useKernelMarkCommit() {
+				merged := MergeConntrackMark(np.origSkbMark, n.cfg.DropMark|n.commitBit, n.cfg.MarkMask)
+				return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+			}
 			merged := MergeConntrackMark(np.origCtMark, n.cfg.DropMark, n.cfg.MarkMask)
 			return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(merged))
 		}
-		// Preserve external conntrack mark bits while writing our target WAN route mark.
+		if n.useKernelMarkCommit() && (dec.RouteMark&n.commitBit) == 0 {
+			// Kernel post-queue chain commits RouteMark atomically into ct->mark and
+			// strips commitBit off skb->mark before L3 routing lookup (first-packet UDP PBR).
+			merged := MergeConntrackMark(np.origSkbMark, dec.RouteMark|n.commitBit, n.cfg.MarkMask)
+			return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+		}
+		// Fallback for custom masks without a spare commit bit or unmanaged firewall.
 		merged := MergeConntrackMark(np.origCtMark, dec.RouteMark, n.cfg.MarkMask)
 		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(merged))
 	default:
@@ -276,7 +326,16 @@ func (n *NFQueueIO) Close() error {
 		n.rulesInstalled = false
 	}
 	n.mu.Unlock()
-	return n.nfq.Close()
+
+	n.verdictMu.Lock()
+	if n.closed {
+		n.verdictMu.Unlock()
+		return nil
+	}
+	n.closed = true
+	err := n.nfq.Close()
+	n.verdictMu.Unlock()
+	return err
 }
 
 func (n *NFQueueIO) installFirewallRules() error {
@@ -300,13 +359,17 @@ func (n *NFQueueIO) removeFirewallRules() error {
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		for _, hook := range []string{"PREROUTING", "FORWARD", "INPUT"} {
 			_ = runNFQCmd(bin, "-t", "mangle", "-D", hook, "-j", iptChainMain)
+			_ = runNFQCmd(bin, "-t", "mangle", "-D", hook, "-j", iptChainPost)
 			_ = runNFQCmd(bin, "-t", "filter", "-D", hook, "-j", iptChainMain)
+			_ = runNFQCmd(bin, "-t", "filter", "-D", hook, "-j", iptChainPost)
 		}
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainOut)
+		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainOutPost)
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "FORWARD", "-j", iptChainFwd)
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainDNS)
+		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainDNSPost)
 
-		for _, ch := range []string{iptChainMain, iptChainOut, iptChainFwd, iptChainDNS} {
+		for _, ch := range []string{iptChainMain, iptChainPost, iptChainOut, iptChainOutPost, iptChainFwd, iptChainDNS, iptChainDNSPost} {
 			_ = runNFQCmd(bin, "-t", "mangle", "-F", ch)
 			_ = runNFQCmd(bin, "-t", "mangle", "-X", ch)
 			_ = runNFQCmd(bin, "-t", "filter", "-F", ch)
@@ -443,17 +506,85 @@ func (n *NFQueueIO) installIPTablesRules() error {
 		return runIPT(bin, "-t", table, "-A", chain, "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass")
 	}
 
+	populatePostChain := func(bin, table, chain string, allowDirectRST, deferTCPRST bool) error {
+		if n.commitBit == 0 {
+			return nil
+		}
+		if err := createChain(bin, table, chain); err != nil {
+			return err
+		}
+		accCommit := fmt.Sprintf("0x%x/0x%x", n.cfg.AcceptMark|n.commitBit, n.cfg.MarkMask)
+		drpCommit := fmt.Sprintf("0x%x/0x%x", n.cfg.DropMark|n.commitBit, n.cfg.MarkMask)
+		commitMatch := fmt.Sprintf("0x%x/0x%x", n.commitBit, n.commitBit)
+		clearMask := fmt.Sprintf("0x0/0x%x", n.cfg.MarkMask)
+		clearCommit := fmt.Sprintf("0x0/0x%x", n.commitBit)
+		valMaskHex := fmt.Sprintf("0x%x", n.cfg.MarkMask&^n.commitBit)
+
+		// VerdictAcceptStream: atomically stamp AcceptMark into ct->mark and strip OpenGFW bits off skb->mark.
+		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", accCommit, "-j", "CONNMARK", "--set-xmark", accMark); err != nil {
+			return err
+		}
+		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", accCommit, "-j", "MARK", "--set-xmark", clearMask); err != nil {
+			return err
+		}
+		// VerdictDropStream / VerdictRouteStream(ResetTCP): atomically stamp DropMark into ct->mark.
+		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", drpCommit, "-j", "CONNMARK", "--set-xmark", drpMark); err != nil {
+			return err
+		}
+		switch {
+		case allowDirectRST && n.cfg.RST:
+			if err := runIPT(bin, "-t", table, "-A", chain, "-p", "tcp", "-m", "mark", "--mark", drpCommit, "-j", "REJECT", "--reject-with", "tcp-reset"); err != nil {
+				return err
+			}
+			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", drpCommit, "-j", "DROP"); err != nil {
+				return err
+			}
+		case deferTCPRST && n.cfg.RST:
+			if err := runIPT(bin, "-t", table, "-A", chain, "!", "-p", "tcp", "-m", "mark", "--mark", drpCommit, "-j", "DROP"); err != nil {
+				return err
+			}
+			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", drpCommit, "-j", "MARK", "--set-xmark", clearMask); err != nil {
+				return err
+			}
+		default:
+			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", drpCommit, "-j", "DROP"); err != nil {
+				return err
+			}
+		}
+		// VerdictRouteStream: copy PBR bits (valMask) into ct->mark (clearing full mask) and strip commitBit.
+		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", commitMatch, "-j", "CONNMARK", "--save-mark", "--nfmask", valMaskHex, "--ctmask", maskHex); err != nil {
+			return err
+		}
+		return runIPT(bin, "-t", table, "-A", chain, "-m", "mark", "--mark", commitMatch, "-j", "MARK", "--set-xmark", clearCommit)
+	}
+
 	installFor := func(bin string) error {
 		switch n.cfg.HookMode {
 		case "local":
 			if err := populateChain(bin, "filter", iptChainMain, false, false); err != nil {
 				return err
 			}
+			if err := populatePostChain(bin, "filter", iptChainPost, false, false); err != nil {
+				return err
+			}
 			if err := populateChain(bin, "filter", iptChainOut, true, false); err != nil {
 				return err
 			}
+			if err := populatePostChain(bin, "filter", iptChainOutPost, false, false); err != nil {
+				return err
+			}
+			if n.commitBit != 0 {
+				if err := runIPT(bin, "-t", "filter", "-I", "INPUT", "1", "-j", iptChainPost); err != nil {
+					return err
+				}
+			}
 			if err := runIPT(bin, "-t", "filter", "-I", "INPUT", "1", "-j", iptChainMain); err != nil {
 				return err
+			}
+			if n.commitBit != 0 {
+				if err := runIPT(bin, "-t", "filter", "-I", "OUTPUT", "1", "-j", iptChainOutPost); err != nil {
+					return err
+				}
 			}
 			if err := runIPT(bin, "-t", "filter", "-I", "OUTPUT", "1", "-j", iptChainOut); err != nil {
 				return err
@@ -462,6 +593,14 @@ func (n *NFQueueIO) installIPTablesRules() error {
 			if err := populateChain(bin, "filter", iptChainMain, false, true); err != nil {
 				return err
 			}
+			if err := populatePostChain(bin, "filter", iptChainPost, true, false); err != nil {
+				return err
+			}
+			if n.commitBit != 0 {
+				if err := runIPT(bin, "-t", "filter", "-I", "FORWARD", "1", "-j", iptChainPost); err != nil {
+					return err
+				}
+			}
 			if err := runIPT(bin, "-t", "filter", "-I", "FORWARD", "1", "-j", iptChainMain); err != nil {
 				return err
 			}
@@ -469,8 +608,17 @@ func (n *NFQueueIO) installIPTablesRules() error {
 			if err := populateChain(bin, "mangle", iptChainMain, false, false); err != nil {
 				return err
 			}
-			if err := runIPT(bin, "-t", "mangle", "-I", "PREROUTING", "1", "-j", iptChainMain); err != nil {
+			if err := populatePostChain(bin, "mangle", iptChainPost, false, true); err != nil {
 				return err
+			}
+			// Append in mangle PREROUTING so mwan3_hook (inserted at head) ALWAYS runs before OPENGFW_DPI.
+			if err := runIPT(bin, "-t", "mangle", "-A", "PREROUTING", "-j", iptChainMain); err != nil {
+				return err
+			}
+			if n.commitBit != 0 {
+				if err := runIPT(bin, "-t", "mangle", "-A", "PREROUTING", "-j", iptChainPost); err != nil {
+					return err
+				}
 			}
 			// Enforce TCP RST & drop symmetry cleanly in filter FORWARD.
 			if err := createChain(bin, "filter", iptChainFwd); err != nil {
@@ -507,6 +655,14 @@ func (n *NFQueueIO) installIPTablesRules() error {
 			}
 			if err := runIPT(bin, "-t", "filter", "-A", iptChainDNS, "-p", "tcp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass"); err != nil {
 				return err
+			}
+			if err := populatePostChain(bin, "filter", iptChainDNSPost, false, false); err != nil {
+				return err
+			}
+			if n.commitBit != 0 {
+				if err := runIPT(bin, "-t", "filter", "-I", "OUTPUT", "1", "-j", iptChainDNSPost); err != nil {
+					return err
+				}
 			}
 			if err := runIPT(bin, "-t", "filter", "-I", "OUTPUT", "1", "-j", iptChainDNS); err != nil {
 				return err

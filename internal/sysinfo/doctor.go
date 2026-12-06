@@ -44,6 +44,8 @@ type DoctorOptions struct {
 	ProcModules        string // defaults to /proc/modules
 	RPFilterPath       string // defaults to /proc/sys/net/ipv4/conf/all/rp_filter
 	FirewallConfigPath string // defaults to /etc/config/firewall
+	Mwan3ConfigPath    string // defaults to /etc/config/mwan3
+	ProcVersionPath    string // defaults to /proc/version
 }
 
 // RunDoctor performs safe, strictly read-only environment checks on router kernel
@@ -60,6 +62,12 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 	}
 	if opts.FirewallConfigPath == "" {
 		opts.FirewallConfigPath = "/etc/config/firewall"
+	}
+	if opts.Mwan3ConfigPath == "" {
+		opts.Mwan3ConfigPath = "/etc/config/mwan3"
+	}
+	if opts.ProcVersionPath == "" {
+		opts.ProcVersionPath = "/proc/version"
 	}
 
 	rep := DoctorReport{
@@ -254,7 +262,90 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 		}
 	}
 
+	// 8. mwan3 multi-WAN + inline NFQUEUE kernel compatibility check.
+	// Holding unconfirmed ct entries in PREROUTING NFQUEUE amplifies conntrack clashes under
+	// multi-WAN masquerade; on Linux 6.18+ kernels, nf_nat_oif_changed() on an unconfirmed ct
+	// (and concurrent nfqnl_recv_verdict CVE-2026-43084) can trigger kernel panics.
+	if rawMwan3, err := os.ReadFile(opts.Mwan3ConfigPath); err == nil {
+		enabledIfaces, nonStickyRules := detectMwan3State(string(rawMwan3))
+		if enabledIfaces >= 2 {
+			kver := ""
+			if rawVer, vErr := os.ReadFile(opts.ProcVersionPath); vErr == nil {
+				kver = extractKernelRelease(string(rawVer))
+			}
+			if isAFPacket {
+				rep.Checks = append(rep.Checks, DiagnosticCheck{
+					Name:   "mwan3_nfqueue_compat",
+					Status: StatusOK,
+					Detail: "mwan3 multi-WAN detected; AF_PACKET mode avoids NFQUEUE inline reinjection and conntrack clash amplification",
+				})
+			} else {
+				detail := "mwan3 multi-WAN detected alongside inline NFQUEUE (PREROUTING queueing amplifies unconfirmed conntrack clashes under masquerade"
+				if kver != "" {
+					detail += "; kernel " + kver
+				}
+				if nonStickyRules > 0 {
+					detail += "; non-sticky rules (sticky=0) detected"
+				}
+				detail += "); enable mwan3 sticky=1 or set capture_mode='afpacket' on Linux 6.18/6.19 kernels to avoid upstream nf_nat_oif_changed / CVE-2026-43084 crashes"
+				rep.Checks = append(rep.Checks, DiagnosticCheck{
+					Name:   "mwan3_nfqueue_compat",
+					Status: StatusWarn,
+					Detail: detail,
+				})
+			}
+		}
+	}
+
 	return rep
+}
+
+func detectMwan3State(uciText string) (enabledIfaces int, nonStickyRules int) {
+	sectionType := ""
+	ifaceEnabled := false
+	ruleNonSticky := false
+	flush := func() {
+		if sectionType == "interface" && ifaceEnabled {
+			enabledIfaces++
+		}
+		if sectionType == "rule" && ruleNonSticky {
+			nonStickyRules++
+		}
+		ifaceEnabled = false
+		ruleNonSticky = false
+	}
+	for _, line := range strings.Split(uciText, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		fields := strings.Fields(s)
+		if len(fields) >= 2 && fields[0] == "config" {
+			flush()
+			sectionType = strings.Trim(fields[1], "'\"")
+			continue
+		}
+		if len(fields) >= 3 && fields[0] == "option" {
+			key := strings.Trim(fields[1], "'\"")
+			val := strings.Trim(fields[2], "'\"")
+			if sectionType == "interface" && key == "enabled" && val == "1" {
+				ifaceEnabled = true
+			}
+			if sectionType == "rule" && key == "sticky" && val == "0" {
+				ruleNonSticky = true
+			}
+		}
+	}
+	flush()
+	return enabledIfaces, nonStickyRules
+}
+
+func extractKernelRelease(procVersion string) string {
+	fields := strings.Fields(procVersion)
+	if len(fields) >= 3 && fields[0] == "Linux" && fields[1] == "version" {
+		return fields[2]
+	}
+	return ""
 }
 
 func detectFlowOffload(uciText string) (sw, hw bool) {

@@ -49,6 +49,13 @@ jobs:
       - name: Validate example config and ruleset
         run: go run ./cmd/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
 
+      - name: Kernel-validate NFQUEUE nftables ruleset via nft -c
+        run: |
+          if ! command -v nft >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq nftables
+          fi
+          sudo env PATH="$PATH" OPENGFW_TEST_NFT_CHECK=1 "$(command -v go)" test -v -count=1 -run=^TestBuildNFTScriptKernelNFTCheck$ ./internal/dataplane
+
       - name: Verify LuCI i18n .lmo artifacts match .po sources
         run: |
           go run ./cmd/po2lmo -po-dir openwrt/luci-app-opengfw/po -out-dir openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
