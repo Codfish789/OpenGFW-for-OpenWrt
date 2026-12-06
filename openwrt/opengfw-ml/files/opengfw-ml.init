@@ -10,6 +10,23 @@ OPENGFWD=/usr/bin/opengfwd
 ACTIVE_DIR=/var/run/opengfw-ml/active
 ACTIVE_JSON="${ACTIVE_DIR}/activated.json"
 BENIGN_LIST=/etc/opengfw/ml_local_benign.list
+FP_FILE=/var/run/opengfw-ml/config.fp
+
+confine_model_path() {
+	local p="$1"
+	local def="$2"
+	case "$p" in
+		*../*|*/..|*/../*|*..*) echo "$def"; return 0 ;;
+	esac
+	case "$p" in
+		/etc/opengfw/models/*) echo "$p" ;;
+		*) echo "$def" ;;
+	esac
+}
+
+ml_config_fingerprint() {
+	uci show opengfw.ml 2>/dev/null | sort | sha256sum 2>/dev/null | awk '{print $1}'
+}
 
 # Verify that a previously activated release is Ed25519-signed AND matches the currently
 # trusted public key SHA-256 (supports immediate key rotation / revocation!).
@@ -38,14 +55,18 @@ start_service() {
 	config_get ml_tier ml active_tier "auto"
 	config_get sock ml sidecar_socket "/var/run/opengfw-ml.sock"
 	case "$sock" in
-		/var/run/opengfw-ml*) ;;
+		/var/run/opengfw-ml.sock) ;;
+		/var/run/opengfw-ml/*.sock)
+			case "$sock" in
+				*..*|*/active/*|*/releases/*) sock="/var/run/opengfw-ml.sock" ;;
+			esac
+			;;
 		*) sock="/var/run/opengfw-ml.sock" ;;
-	esac
-	case "$sock" in
-		*..*) sock="/var/run/opengfw-ml.sock" ;;
 	esac
 	config_get model_bundle ml model_file "/etc/opengfw/models/opengfw_model.ogml2"
 	config_get pub_key ml public_key_file "/etc/opengfw/models/opengfw_ml_pub.pem"
+	model_bundle="$(confine_model_path "$model_bundle" "/etc/opengfw/models/opengfw_model.ogml2")"
+	pub_key="$(confine_model_path "$pub_key" "/etc/opengfw/models/opengfw_ml_pub.pem")"
 	config_get_bool verify_sig ml verify_signature 1
 	config_get escalate_policy ml escalate_policy ""
 	config_get min_prob ml min_prob "0.90"
@@ -98,6 +119,10 @@ start_service() {
 			config_get udp_lgb ml udp_lgb_model "/etc/opengfw/models/m1_udp.lgb"
 			config_get onnx_model ml onnx_model "/etc/opengfw/models/multimodal_int8.onnx"
 			config_get osr_centroids ml osr_centroids "/etc/opengfw/models/osr_centroids.tsv"
+			tcp_lgb="$(confine_model_path "$tcp_lgb" "/etc/opengfw/models/m1_tcp.lgb")"
+			udp_lgb="$(confine_model_path "$udp_lgb" "/etc/opengfw/models/m1_udp.lgb")"
+			onnx_model="$(confine_model_path "$onnx_model" "/etc/opengfw/models/multimodal_int8.onnx")"
+			osr_centroids="$(confine_model_path "$osr_centroids" "/etc/opengfw/models/osr_centroids.tsv")"
 		fi
 	fi
 
@@ -135,6 +160,7 @@ start_service() {
 	procd_set_param stderr 1
 	procd_set_param nice 5
 	procd_close_instance
+	ml_config_fingerprint > "$FP_FILE" 2>/dev/null || true
 }
 
 service_triggers() {
@@ -142,6 +168,20 @@ service_triggers() {
 }
 
 reload_service() {
+	local main_enabled ml_mode prev_fp cur_fp
+	config_load opengfw
+	config_get_bool main_enabled main enabled 0
+	config_get ml_mode ml mode "off"
+	if [ "$main_enabled" -ne 1 ] || [ "$ml_mode" = "off" ]; then
+		rm -f "$FP_FILE" 2>/dev/null || true
+		stop
+		return 0
+	fi
+	prev_fp="$(cat "$FP_FILE" 2>/dev/null || true)"
+	cur_fp="$(ml_config_fingerprint)"
+	if [ -n "$prev_fp" ] && [ "$prev_fp" = "$cur_fp" ] && pidof opengfw-ml >/dev/null 2>&1; then
+		return 0
+	fi
 	stop
 	start
 }

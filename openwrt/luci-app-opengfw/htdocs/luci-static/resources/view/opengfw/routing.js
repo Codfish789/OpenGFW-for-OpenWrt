@@ -112,12 +112,16 @@ return view.extend({
 	render: function(data) {
 		var initialRoutes = data[1] || [];
 
+		function safeOptLabel(s) {
+			return String(s || '').replace(/[<>&"']/g, '');
+		}
+
 		var wanTargets = [];
 		uci.sections('opengfw', 'wan_target', function(s) {
-			var nm = s.name || s['.name'];
+			var nm = safeOptLabel(s.name || s['.name']);
 			var lbl = nm;
-			if (s.gateway) lbl += ' (IP: ' + s.gateway + ')';
-			else if (s.interface) lbl += ' (WAN: ' + s.interface + ')';
+			if (s.gateway) lbl += ' (IP: ' + safeOptLabel(s.gateway) + ')';
+			else if (s.interface) lbl += ' (WAN: ' + safeOptLabel(s.interface) + ')';
 			wanTargets.push([nm, lbl]);
 		});
 		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
@@ -130,7 +134,7 @@ return view.extend({
 		];
 		var seenCats = { circumvention: true, accelerator: true, vpn: true, other: true };
 		uci.sections('opengfw', 'classifier_rule', function(s) {
-			var c = (s.category || '').trim();
+			var c = safeOptLabel((s.category || '').trim());
 			if (c && !seenCats[c]) {
 				seenCats[c] = true;
 				categories.push([c, c]);
@@ -174,6 +178,7 @@ return view.extend({
 		o.value('audit', _('Audit & Allow (Log Only)'));
 		o.value('off', _('Disabled (Off)'));
 		o.default = 'block';
+		o.rmempty = false;
 
 		o = cp.option(form.ListValue, 'route_target', _('Target Route (WAN / Next-Hop IP)'));
 		o.depends('action', 'route');
@@ -205,7 +210,8 @@ return view.extend({
 		s.anonymous = false;
 
 		o = s.option(form.Flag, 'enabled', _('Enabled'));
-		o.default = '1';
+		o.default = '0';
+		o.rmempty = false;
 		o.editable = true;
 
 		o = s.option(form.Value, 'name', _('Profile Name'));
@@ -224,12 +230,16 @@ return view.extend({
 		o = s.option(form.Value, 'gateway', _('Next-Hop Gateway IP (Side-Router / WAN GW)'));
 		o.placeholder = _('192.168.1.2 (Side-Router) or Auto');
 
+		o = s.option(form.Value, 'gateway6', _('Next-Hop IPv6 Gateway (Optional)'));
+		o.placeholder = _('fe80::1 / 2001:db8::1 (Optional)');
+		o.modalonly = true;
+
 		o = s.option(form.Value, 'table_id', _('Routing Table ID (1-252)'));
 		o.datatype = 'range(1,252)';
-		o.default = '201';
+		o.placeholder = _('Auto (201+)');
 
 		o = s.option(form.Value, 'mark', _('FWMark (Hex)'));
-		o.default = '0x00030000';
+		o.placeholder = _('Auto (0x00030000+)');
 
 		o = s.option(form.Value, 'ttl', _('Dynamic Route TTL'));
 		o.default = '30m';

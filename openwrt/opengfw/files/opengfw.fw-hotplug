@@ -10,18 +10,31 @@
 config_load opengfw
 config_get_bool enabled main enabled 0
 [ "$enabled" -eq 1 ] || exit 0
+config_get fw_backend main firewall_backend "auto"
+config_get capture_mode main capture_mode "auto"
 
 [ -x "/usr/libexec/opengfw/fw-helper.sh" ] && /usr/libexec/opengfw/fw-helper.sh apply >/dev/null 2>&1 || true
 
 if [ -S "/var/run/opengfw.sock" ] && [ -x "/usr/bin/opengfwd" ]; then
-	if command -v nft >/dev/null 2>&1; then
-		if ! nft list table inet opengfw_dpi >/dev/null 2>&1 && ! nft list table inet opengfw_block >/dev/null 2>&1; then
+	use_nft=0
+	if [ "$fw_backend" = "nftables" ] || { [ "$fw_backend" = "auto" ] && command -v nft >/dev/null 2>&1; }; then
+		use_nft=1
+	fi
+
+	if [ "$use_nft" -eq 1 ]; then
+		if [ "$capture_mode" = "afpacket" ]; then
+			if ! nft list table inet opengfw_block >/dev/null 2>&1; then
+				logger -t opengfw "firewall ${ACTION}: OpenGFW nftables block table cleared by firewall reload; restarting opengfw"
+				/etc/init.d/opengfw restart >/dev/null 2>&1 || true
+				exit 0
+			fi
+		elif ! nft list table inet opengfw_dpi >/dev/null 2>&1 && ! nft list table inet opengfw_block >/dev/null 2>&1; then
 			logger -t opengfw "firewall ${ACTION}: OpenGFW nftables dataplane tables cleared by firewall reload; restarting opengfw"
 			/etc/init.d/opengfw restart >/dev/null 2>&1 || true
 			exit 0
 		fi
 	elif command -v iptables >/dev/null 2>&1; then
-		if ! iptables -t mangle -L OGFW_DPI >/dev/null 2>&1; then
+		if ! iptables -t mangle -L OPENGFW_DPI >/dev/null 2>&1 && ! iptables -t filter -L OPENGFW_BLOCK >/dev/null 2>&1; then
 			logger -t opengfw "firewall ${ACTION}: OpenGFW iptables DPI chain cleared by firewall reload; restarting opengfw"
 			/etc/init.d/opengfw restart >/dev/null 2>&1 || true
 			exit 0

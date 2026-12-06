@@ -3,8 +3,7 @@
     "description": "Grant access to OpenGFW-for-OpenWrt configuration, multi-WAN routing, and live audit",
     "read": {
       "ubus": {
-        "opengfw": [ "status", "dashboard", "audit", "routes", "targets", "blocklist", "autolist", "clients", "doctor", "timeseries", "geo_status", "geo_lookup", "classifier", "export_bundle", "webhook_secret_status", "test_policy", "ml_status" ],
-        "network.interface": [ "dump" ]
+        "opengfw": [ "status", "dashboard", "audit", "routes", "targets", "blocklist", "autolist", "clients", "doctor", "timeseries", "geo_status", "geo_lookup", "classifier", "export_bundle", "webhook_secret_status", "test_policy", "ml_status" ]
       },
       "uci": [ "opengfw" ],
       "file": {

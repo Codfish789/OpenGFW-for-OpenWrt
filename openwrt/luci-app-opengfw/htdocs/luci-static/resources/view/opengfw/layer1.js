@@ -58,12 +58,15 @@ return view.extend({
 	},
 
 	render: function() {
+		function safeOptLabel(s) {
+			return String(s || '').replace(/[<>&"']/g, '');
+		}
 		var wanTargets = [];
 		uci.sections('opengfw', 'wan_target', function(s) {
-			var nm = s.name || s['.name'];
+			var nm = safeOptLabel(s.name || s['.name']);
 			var lbl = nm;
-			if (s.gateway) lbl += ' (IP: ' + s.gateway + ')';
-			else if (s.interface) lbl += ' (WAN: ' + s.interface + ')';
+			if (s.gateway) lbl += ' (IP: ' + safeOptLabel(s.gateway) + ')';
+			else if (s.interface) lbl += ' (WAN: ' + safeOptLabel(s.interface) + ')';
 			wanTargets.push([nm, lbl]);
 		});
 		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
@@ -89,6 +92,7 @@ return view.extend({
 			act.value('block', _('Block Connection'));
 			act.value('route', _('Route to WAN / Gateway IP'));
 			act.default = 'off';
+			act.rmempty = false;
 
 			var tgt = ps.option(form.ListValue, 'route_target', _('Target Route (WAN / Next-Hop IP)'));
 			tgt.depends('action', 'route');
@@ -96,7 +100,8 @@ return view.extend({
 
 			if (hasStrict) {
 				var st = ps.option(form.Flag, 'strict_suspect', _('Enable Suspect Heuristic in Strict Mode'));
-				st.default = '1';
+				st.default = '0';
+				st.rmempty = false;
 			}
 		});
 

@@ -8,6 +8,7 @@
 TABLE_NAME="opengfw_guard"
 IPT_NAT_CHAIN="OPENGFW_DNS_REDIR"
 IPT_FWD_CHAIN="OPENGFW_GUARD_FWD"
+FW_LOCK_FILE="/var/lock/opengfw-fw.lock"
 
 has_nft() {
 	command -v nft >/dev/null 2>&1
@@ -29,70 +30,64 @@ clear_ipt() {
 	done
 }
 
-is_valid_ipv4_cidr() {
-	printf '%s' "$1" | awk -F'/' '
-	BEGIN { ok = 1 }
-	{
-		if (NF > 2) { ok = 0; exit }
-		n = split($1, o, ".")
-		if (n != 4) { ok = 0; exit }
+# Single-process awk validator for IPv4 & IPv6 source CIDRs (avoids O(N) subshell forks on large whitelists).
+# Input lines: "<scope>\t<raw_token>" -> Output lines: "v4 <cidr>" or "v6 <cidr>".
+filter_whitelist_tokens() {
+	awk -F'\t' '
+	function valid_v4(s,    parts, np, o, no, i) {
+		np = split(s, parts, "/")
+		if (np > 2) return 0
+		no = split(parts[1], o, ".")
+		if (no != 4) return 0
 		for (i = 1; i <= 4; i++) {
-			if (o[i] !~ /^[0-9]{1,3}$/ || o[i] + 0 > 255) { ok = 0; exit }
+			if (o[i] !~ /^[0-9]{1,3}$/ || o[i] + 0 > 255) return 0
 		}
-		if (NF == 2 && ($2 !~ /^[0-9]{1,2}$/ || $2 + 0 > 32)) { ok = 0; exit }
+		if (np == 2 && (parts[2] !~ /^[0-9]{1,2}$/ || parts[2] + 0 > 32)) return 0
+		return 1
 	}
-	END { exit (ok ? 0 : 1) }'
-}
-
-is_valid_ipv6_cidr() {
-	printf '%s' "$1" | awk -F'/' '
-	BEGIN { ok = 1 }
-	{
-		if (NF > 2) { ok = 0; exit }
-		addr = $1
-		if (addr !~ /^[0-9a-fA-F:]+$/ || index(addr, ":") == 0 || index(addr, ":::") > 0) { ok = 0; exit }
-		if (NF == 2 && ($2 !~ /^[0-9]{1,3}$/ || $2 + 0 > 128)) { ok = 0; exit }
-		# Allow at most one "::" compression and validate 1..4 hex digits per group.
+	function valid_v6(s,    parts, np, addr, tmp, cc, g, ng, i, nonempty) {
+		np = split(s, parts, "/")
+		if (np > 2) return 0
+		addr = parts[1]
+		if (addr !~ /^[0-9a-fA-F:]+$/ || index(addr, ":") == 0 || index(addr, ":::") > 0) return 0
+		# Reject leading/trailing single colon (e.g. ":1" or "1:") that is not "::"
+		if ((substr(addr, 1, 1) == ":" && substr(addr, 1, 2) != "::") ||
+		    (substr(addr, length(addr), 1) == ":" && substr(addr, length(addr) - 1, 2) != "::")) return 0
+		if (np == 2 && (parts[2] !~ /^[0-9]{1,3}$/ || parts[2] + 0 > 128)) return 0
 		tmp = addr
 		cc = gsub(/::/, "::", tmp)
-		if (cc > 1) { ok = 0; exit }
-		n = split(addr, g, ":")
+		if (cc > 1) return 0
+		ng = split(addr, g, ":")
 		nonempty = 0
-		for (i = 1; i <= n; i++) {
+		for (i = 1; i <= ng; i++) {
 			if (g[i] == "") continue
-			if (g[i] !~ /^[0-9a-fA-F]{1,4}$/) { ok = 0; exit }
+			if (g[i] !~ /^[0-9a-fA-F]{1,4}$/) return 0
 			nonempty++
 		}
-		if (cc == 0 && nonempty != 8) { ok = 0; exit }
-		if (cc == 1 && nonempty > 7) { ok = 0; exit }
+		if (cc == 0 && nonempty != 8) return 0
+		if (cc == 1 && nonempty > 7) return 0
+		return 1
 	}
-	END { exit (ok ? 0 : 1) }'
-}
-
-add_whitelist_src_token() {
-	local raw="$1"
-	local scope="${2:-auto}"
-	case "$raw" in
-		src:*) raw="${raw#src:}"; scope="src" ;;
-		dst:*|domain:*) return 0 ;;
-	esac
-	case "$scope" in
-		auto|src) ;;
-		*) return 0 ;;
-	esac
-	case "$raw" in
-		*[!0-9a-fA-F.:/]*) return 0 ;;
-		*.*)
-			if is_valid_ipv4_cidr "$raw"; then
-				WL_SRC_V4="${WL_SRC_V4} ${raw}"
-			fi
-			;;
-		*:*)
-			if is_valid_ipv6_cidr "$raw"; then
-				WL_SRC_V6="${WL_SRC_V6} ${raw}"
-			fi
-			;;
-	esac
+	{
+		scope = $1
+		raw = $2
+		sub(/#.*/, "", raw)
+		gsub(/[ \t\r\n]/, "", raw)
+		if (raw == "") next
+		if (raw ~ /^src:/) {
+			sub(/^src:/, "", raw)
+			scope = "src"
+		} else if (raw ~ /^(dst|domain|full):/) {
+			next
+		}
+		if (scope != "auto" && scope != "src") next
+		if (raw ~ /[^0-9a-fA-F.:\/]/) next
+		if (index(raw, ".") > 0 && valid_v4(raw)) {
+			if (!(raw in seen4)) { seen4[raw] = 1; print "v4 " raw }
+		} else if (index(raw, ":") > 0 && valid_v6(raw)) {
+			if (!(raw in seen6)) { seen6[raw] = 1; print "v6 " raw }
+		}
+	}'
 }
 
 collect_whitelist_src() {
@@ -102,26 +97,20 @@ collect_whitelist_src() {
 	[ "$enabled" -eq 1 ] || return 0
 	config_get entry "$cfg" entry ""
 	config_get scope "$cfg" scope "auto"
-	add_whitelist_src_token "$entry" "$scope"
+	[ -n "$entry" ] && printf '%s\t%s\n' "$scope" "$entry" >> "$WL_RAW_TMP"
 }
 
 collect_whitelist_file() {
 	local wf="$1"
 	case "$wf" in
-		/etc/opengfw/*) ;;
+		/etc/opengfw/*.txt) ;;
 		*) return 0 ;;
 	esac
 	case "$wf" in
 		*..*) return 0 ;;
 	esac
-	[ -f "$wf" ] || return 0
-	local line tok
-	while IFS= read -r line || [ -n "$line" ]; do
-		tok="${line%%#*}"
-		tok="$(printf '%s' "$tok" | tr -d ' \t\r')"
-		[ -n "$tok" ] || continue
-		add_whitelist_src_token "$tok" "auto"
-	done < "$wf"
+	[ -f "$wf" ] && [ ! -L "$wf" ] || return 0
+	awk '{print "auto\t" $0}' "$wf" >> "$WL_RAW_TMP" 2>/dev/null || true
 }
 
 flush_audit_kernel_sets() {
@@ -148,10 +137,15 @@ flush_audit_kernel_sets() {
 }
 
 apply_rules() {
-	local mode fw_backend force_dns block_dot block_quic lan_ifaces wl_file iface ip nft_err
-	WL_SRC_V4=""
-	WL_SRC_V6=""
+	local enabled mode fw_backend force_dns block_dot block_quic lan_ifaces wl_file iface ip nft_err
+	local wl_v4_csv="" wl_v6_csv="" wl_v4_list="" wl_v6_list="" fam val
 	config_load opengfw
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		clear_nft
+		clear_ipt
+		return 0
+	fi
 	config_get mode main mode "smart"
 	if [ -n "${OPENGFW_MODE_OVERRIDE:-}" ]; then
 		case "$OPENGFW_MODE_OVERRIDE" in
@@ -164,8 +158,23 @@ apply_rules() {
 	config_get_bool block_quic main block_quic_fallback 0
 	config_get lan_ifaces main lan_interfaces "br-lan"
 	config_get wl_file main whitelist_file "/etc/opengfw/whitelist.txt"
+
+	WL_RAW_TMP="$(mktemp /tmp/opengfw-fw-wl.XXXXXX)" || return 1
 	config_foreach collect_whitelist_src whitelist
 	collect_whitelist_file "$wl_file"
+	while read -r fam val; do
+		[ -n "$val" ] || continue
+		if [ "$fam" = "v4" ]; then
+			wl_v4_list="${wl_v4_list} ${val}"
+			[ -n "$wl_v4_csv" ] && wl_v4_csv="${wl_v4_csv}, ${val}" || wl_v4_csv="${val}"
+		elif [ "$fam" = "v6" ]; then
+			wl_v6_list="${wl_v6_list} ${val}"
+			[ -n "$wl_v6_csv" ] && wl_v6_csv="${wl_v6_csv}, ${val}" || wl_v6_csv="${val}"
+		fi
+	done <<EOF
+$(filter_whitelist_tokens < "$WL_RAW_TMP")
+EOF
+	rm -f "$WL_RAW_TMP"
 
 	# Normalize comma/whitespace separated LAN interface list safely with globbing disabled.
 	lan_ifaces="$(printf '%s' "$lan_ifaces" | tr ',' ' ')"
@@ -197,15 +206,27 @@ apply_rules() {
 		nft_err="$(
 			{
 				echo "table inet ${TABLE_NAME} {"
+				if [ -n "$wl_v4_csv" ]; then
+					echo "  set wl_src_v4 {"
+					echo "    type ipv4_addr"
+					echo "    flags interval"
+					echo "    auto-merge"
+					echo "    elements = { ${wl_v4_csv} }"
+					echo "  }"
+				fi
+				if [ -n "$wl_v6_csv" ]; then
+					echo "  set wl_src_v6 {"
+					echo "    type ipv6_addr"
+					echo "    flags interval"
+					echo "    auto-merge"
+					echo "    elements = { ${wl_v6_csv} }"
+					echo "  }"
+				fi
 				if [ "$force_dns" -eq 1 ]; then
 					echo "  chain prerouting_dns {"
 					echo "    type nat hook prerouting priority dstnat; policy accept;"
-					for ip in $WL_SRC_V4; do
-						echo "    ip saddr ${ip} return"
-					done
-					for ip in $WL_SRC_V6; do
-						echo "    ip6 saddr ${ip} return"
-					done
+					[ -n "$wl_v4_csv" ] && echo "    ip saddr @wl_src_v4 return"
+					[ -n "$wl_v6_csv" ] && echo "    ip6 saddr @wl_src_v6 return"
 					for iface in $lan_ifaces; do
 						case "$iface" in
 							""|*[!a-zA-Z0-9_.-]*) continue ;;
@@ -218,12 +239,8 @@ apply_rules() {
 				if [ "$block_dot" -eq 1 ] || [ "$block_quic" -eq 1 ]; then
 					echo "  chain forward_guard {"
 					echo "    type filter hook forward priority filter - 10; policy accept;"
-					for ip in $WL_SRC_V4; do
-						echo "    ip saddr ${ip} accept"
-					done
-					for ip in $WL_SRC_V6; do
-						echo "    ip6 saddr ${ip} accept"
-					done
+					[ -n "$wl_v4_csv" ] && echo "    ip saddr @wl_src_v4 accept"
+					[ -n "$wl_v6_csv" ] && echo "    ip6 saddr @wl_src_v6 accept"
 					if [ "$block_dot" -eq 1 ]; then
 						echo "    tcp dport 853 counter reject with tcp reset"
 						echo "    udp dport 853 counter drop"
@@ -248,11 +265,11 @@ apply_rules() {
 				command -v "$bin" >/dev/null 2>&1 || continue
 				"$bin" -t nat -N "$IPT_NAT_CHAIN" 2>/dev/null || true
 				if [ "$bin" = "iptables" ]; then
-					for ip in $WL_SRC_V4; do
+					for ip in $wl_v4_list; do
 						"$bin" -t nat -A "$IPT_NAT_CHAIN" -s "$ip" -j RETURN
 					done
 				else
-					for ip in $WL_SRC_V6; do
+					for ip in $wl_v6_list; do
 						"$bin" -t nat -A "$IPT_NAT_CHAIN" -s "$ip" -j RETURN
 					done
 				fi
@@ -271,11 +288,11 @@ apply_rules() {
 				command -v "$bin" >/dev/null 2>&1 || continue
 				"$bin" -t filter -N "$IPT_FWD_CHAIN" 2>/dev/null || true
 				if [ "$bin" = "iptables" ]; then
-					for ip in $WL_SRC_V4; do
+					for ip in $wl_v4_list; do
 						"$bin" -t filter -A "$IPT_FWD_CHAIN" -s "$ip" -j RETURN
 					done
 				else
-					for ip in $WL_SRC_V6; do
+					for ip in $wl_v6_list; do
 						"$bin" -t filter -A "$IPT_FWD_CHAIN" -s "$ip" -j RETURN
 					done
 				fi
@@ -293,8 +310,25 @@ apply_rules() {
 	fi
 }
 
+run_locked() {
+	mkdir -p /var/lock
+	if command -v flock >/dev/null 2>&1; then
+		(
+			local tries=0
+			while ! flock -n 9 2>/dev/null; do
+				tries=$((tries + 1))
+				[ "$tries" -ge 15 ] && exit 1
+				sleep 1
+			done
+			"$@"
+		) 9>"$FW_LOCK_FILE"
+		return $?
+	fi
+	"$@"
+}
+
 case "$1" in
-	apply) apply_rules ;;
-	clear) clear_nft; clear_ipt ;;
+	apply) run_locked apply_rules ;;
+	clear) run_locked clear_nft; run_locked clear_ipt ;;
 	*) echo "Usage: $0 {apply|clear}" >&2; exit 2 ;;
 esac

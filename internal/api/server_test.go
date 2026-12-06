@@ -122,6 +122,22 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	}
 
 	// 8. Dynamic 1-click blocklist add / list / remove + status telemetry check.
+	// First verify audit mode rejects manual dynamic blocks (P2-9 non-interference invariant).
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/blocklist/add", bytes.NewBufferString(`{"ip":"203.0.113.50","reason":"audit-click"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on blocklist/add while in audit mode, got %d body=%s", w.Code, w.Body.String())
+	}
+	// Switch back to smart mode and verify blocklist/add succeeds.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/mode", bytes.NewBufferString(`{"mode":"smart"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 restoring smart mode, got %d body=%s", w.Code, w.Body.String())
+	}
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/blocklist/add", bytes.NewBufferString(`{"ip":"203.0.113.50","reason":"audit-click"}`))
 	req.Header.Set("Authorization", "Bearer secret-token")
 	w = httptest.NewRecorder()

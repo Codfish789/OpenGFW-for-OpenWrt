@@ -677,9 +677,11 @@ func cmdRun(args []string) error {
 // (e.g., both `opengfwd ctl -limit 50 audit` and `opengfwd ctl audit -limit 50`).
 func reorderCtlArgs(args []string) []string {
 	var flags, pos []string
+	sawEnd := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
+			sawEnd = true
 			pos = append(pos, args[i+1:]...)
 			break
 		}
@@ -693,6 +695,16 @@ func reorderCtlArgs(args []string) []string {
 		} else {
 			pos = append(pos, a)
 		}
+	}
+	needSep := sawEnd
+	for _, p := range pos {
+		if strings.HasPrefix(p, "-") {
+			needSep = true
+			break
+		}
+	}
+	if needSep && len(pos) > 0 {
+		return append(append(flags, "--"), pos...)
 	}
 	return append(flags, pos...)
 }

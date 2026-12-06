@@ -77,9 +77,9 @@ return view.extend({
 	},
 
 	render: function(data) {
-		var defaultTarget = 'wan2';
+		var defaultTarget = '';
 		uci.sections('opengfw', 'wan_target', function(s) {
-			if (s.enabled === '1') defaultTarget = s.name || s['.name'];
+			if (s.enabled === '1' && !defaultTarget) defaultTarget = s.name || s['.name'];
 		});
 
 		var state = { protocol: '', category: '', action: '', query: '' };
@@ -186,21 +186,25 @@ return view.extend({
 										}
 									});
 								}
-							}, [ '- ' + _('Blacklist') ]),
-							E('button', {
-								'class': 'cbi-button cbi-button-action',
-								'style': 'margin-right:4px;',
-								'click': function() {
-									return callRouteAdd(defaultTarget, ev.dst_ip).then(function(res) {
-										if (res && res.error) {
-											ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
-										} else {
-											ui.addNotification(null, E('p', {}, [ _('Diverted %s to WAN target %s').format(String(ev.dst_ip || ''), String(defaultTarget)) ]));
-										}
-									});
-								}
-							}, [ _('Route -> ') + String(defaultTarget) ])
+							}, [ '- ' + _('Blacklist') ])
 						);
+						if (defaultTarget) {
+							quickBtns.push(
+								E('button', {
+									'class': 'cbi-button cbi-button-action',
+									'style': 'margin-right:4px;',
+									'click': function() {
+										return callRouteAdd(defaultTarget, ev.dst_ip).then(function(res) {
+											if (res && res.error) {
+												ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+											} else {
+												ui.addNotification(null, E('p', {}, [ _('Diverted %s to WAN target %s').format(String(ev.dst_ip || ''), String(defaultTarget)) ]));
+											}
+										});
+									}
+								}, [ _('Route -> ') + String(defaultTarget) ])
+							);
+						}
 					}
 					quickBtns.push(
 						E('button', {
@@ -330,7 +334,8 @@ return view.extend({
 					E('option', { 'value': 'fet' }, 'TCP FET'),
 					E('option', { 'value': 'udp_fet' }, 'UDP FET'),
 					E('option', { 'value': 'trojan' }, 'Trojan'),
-					E('option', { 'value': 'wireguard' }, 'WireGuard / AmneziaWG / WARP'),
+					E('option', { 'value': 'amneziawg' }, 'AmneziaWG'),
+					E('option', { 'value': 'wireguard' }, 'WireGuard / WARP'),
 					E('option', { 'value': 'openvpn' }, 'OpenVPN'),
 					E('option', { 'value': 'softether' }, 'SoftEther'),
 					E('option', { 'value': 'sstp' }, 'SSTP'),
@@ -339,6 +344,7 @@ return view.extend({
 					E('option', { 'value': 'zerotier' }, 'ZeroTier'),
 					E('option', { 'value': 'ipsec' }, 'IPsec / L2TP / ESP / GRE'),
 					E('option', { 'value': 'socks' }, 'SOCKS'),
+					E('option', { 'value': 'http_connect' }, 'HTTP CONNECT'),
 					E('option', { 'value': 'ssh' }, 'SSH'),
 					E('option', { 'value': 'ml_proxy' }, _('ML Proxy')),
 					E('option', { 'value': 'ml_vpn' }, _('ML Enterprise VPN')),

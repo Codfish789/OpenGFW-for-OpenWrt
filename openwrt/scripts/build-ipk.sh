@@ -17,8 +17,19 @@ trap 'if [ -n "${WORK_TMP:-}" ]; then rm -rf "$WORK_TMP"; fi' EXIT
 
 TAR_OWNER_FLAGS=""
 if tar --help 2>&1 | grep -q -- '--numeric-owner'; then
-	TAR_OWNER_FLAGS="--numeric-owner --owner=0 --group=0"
+	TAR_OWNER_FLAGS="--numeric-owner"
 fi
+if tar --help 2>&1 | grep -q -- '--owner=' && tar --help 2>&1 | grep -q -- '--group='; then
+	TAR_OWNER_FLAGS="${TAR_OWNER_FLAGS} --owner=0 --group=0"
+fi
+
+validate_version() {
+	local v="$1"
+	if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+		echo "error: invalid package version: '$v'" >&2
+		exit 1
+	fi
+}
 
 pack_tar_gz() {
 	local src_dir="$1"
@@ -47,6 +58,7 @@ build_opengfw_ipk() {
 	local out_dir="$3"
 	local raw_ver="${4:-0.8.0}"
 	local ver="${raw_ver#v}"
+	validate_version "$ver"
 
 	[ -f "$bin_path" ] || { echo "error: binary not found: $bin_path" >&2; exit 1; }
 	mkdir -p "$out_dir"
@@ -114,7 +126,6 @@ EOF
 /etc/opengfw/blacklist.txt
 /etc/opengfw/webhook.url
 /etc/opengfw/webhook.secret
-/etc/opengfw/ml_local_benign.list
 EOF
 
 	cat > "${ctrl}/postinst" <<'EOF'
@@ -147,6 +158,7 @@ build_luci_ipk() {
 	local out_dir="$1"
 	local raw_ver="${2:-0.8.0}"
 	local ver="${raw_ver#v}"
+	validate_version "$ver"
 
 	mkdir -p "$out_dir"
 	local abs_out
@@ -257,6 +269,7 @@ build_opengfw_ml_ipk() {
 	local out_dir="$3"
 	local raw_ver="${4:-0.8.0}"
 	local ver="${raw_ver#v}"
+	validate_version "$ver"
 
 	[ -f "$bin_path" ] || { echo "error: opengfw-ml binary not found: $bin_path" >&2; exit 1; }
 	mkdir -p "$out_dir"

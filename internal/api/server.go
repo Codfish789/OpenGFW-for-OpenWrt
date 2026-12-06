@@ -79,7 +79,9 @@ type Server struct {
 	logger   *slog.Logger
 	servers  []*http.Server
 	sockPath string
+	sockInfo os.FileInfo
 	modeMu   sync.Mutex
+	mlMu     sync.Mutex
 }
 
 // NewServer prepares the control API server.
@@ -171,7 +173,7 @@ func (s *Server) tcpSecurityMiddleware(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin browser requests not permitted"})
 			return
 		}
-		if r.Method == http.MethodPost && r.ContentLength > 0 {
+		if r.Method == http.MethodPost && r.ContentLength != 0 {
 			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 			if !strings.HasPrefix(ct, "application/json") {
 				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type: application/json required"})
@@ -206,17 +208,51 @@ func (s *Server) Start() error {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		_ = os.Remove(s.cfg.UnixSocket)
-		ln, err := net.Listen("unix", s.cfg.UnixSocket)
-		if err != nil {
-			return err
-		}
-		if err := os.Chmod(s.cfg.UnixSocket, 0o600); err != nil {
-			_ = ln.Close()
+		if fi, err := os.Lstat(s.cfg.UnixSocket); err == nil && (fi.Mode()&os.ModeSocket) != 0 {
 			_ = os.Remove(s.cfg.UnixSocket)
-			return err
+		}
+		// Bind inside a private 0700 staging directory, chmod 0600, then atomically rename
+		// into place so there is no window where the socket is world-accessible.
+		var ln net.Listener
+		if stageDir, mkErr := os.MkdirTemp(dir, ".opengfw-sock-*"); mkErr == nil {
+			_ = os.Chmod(stageDir, 0o700)
+			stagePath := filepath.Join(stageDir, "api.sock")
+			if stagedLn, lErr := net.Listen("unix", stagePath); lErr == nil {
+				if ul, ok := stagedLn.(*net.UnixListener); ok {
+					ul.SetUnlinkOnClose(false)
+				}
+				if cErr := os.Chmod(stagePath, 0o600); cErr == nil {
+					if rErr := os.Rename(stagePath, s.cfg.UnixSocket); rErr == nil {
+						ln = stagedLn
+					} else {
+						_ = stagedLn.Close()
+						_ = os.Remove(stagePath)
+					}
+				} else {
+					_ = stagedLn.Close()
+					_ = os.Remove(stagePath)
+				}
+			}
+			_ = os.RemoveAll(stageDir)
+		}
+		if ln == nil {
+			_ = os.Remove(s.cfg.UnixSocket)
+			var err error
+			ln, err = net.Listen("unix", s.cfg.UnixSocket)
+			if err != nil {
+				return err
+			}
+			if ul, ok := ln.(*net.UnixListener); ok {
+				ul.SetUnlinkOnClose(false)
+			}
+			if err := os.Chmod(s.cfg.UnixSocket, 0o600); err != nil {
+				_ = ln.Close()
+				_ = os.Remove(s.cfg.UnixSocket)
+				return err
+			}
 		}
 		s.sockPath = s.cfg.UnixSocket
+		s.sockInfo, _ = os.Lstat(s.sockPath)
 		srv := &http.Server{
 			Handler:           handler,
 			ReadHeaderTimeout: 5 * time.Second,
@@ -257,13 +293,20 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Shutdown gracefully stops all API listeners and removes the Unix socket.
+// Shutdown gracefully stops all API listeners and removes the Unix socket only if it
+// still refers to the same inode created by this server instance.
 func (s *Server) Shutdown(ctx context.Context) error {
 	for _, srv := range s.servers {
 		_ = srv.Shutdown(ctx)
 	}
 	if s.sockPath != "" {
-		_ = os.Remove(s.sockPath)
+		if cur, err := os.Lstat(s.sockPath); err == nil {
+			if s.sockInfo == nil || os.SameFile(s.sockInfo, cur) {
+				_ = os.Remove(s.sockPath)
+			}
+		}
+		s.sockPath = ""
+		s.sockInfo = nil
 	}
 	return nil
 }
@@ -284,6 +327,9 @@ func (s *Server) buildStatusPayload() map[string]any {
 	if s.ctrl.Router != nil {
 		targets = s.ctrl.Router.Targets()
 		activeCount = len(s.ctrl.Router.ActiveRoutes())
+	}
+	if targets == nil {
+		targets = []protocol.WANTarget{}
 	}
 	var dnsCacheSize int
 	var inWarmup bool
@@ -470,6 +516,9 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 	if s.ctrl.Audit != nil {
 		events = s.ctrl.Audit.Recent(limit, filter)
 	}
+	if events == nil {
+		events = []pkgaudit.Event{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
@@ -514,12 +563,20 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var epoch uint64
+	var setModeWarn string
 	if s.ctrl.SetModeFunc != nil {
 		var err error
 		epoch, err = s.ctrl.SetModeFunc(req.Mode)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
+			// If entering audit mode succeeded in-memory but ctnetlink flush returned a non-fatal
+			// warning (e.g. missing nf_conntrack_netlink), still invoke OnModeChange(ModeAudit)
+			// so opengfw_guard is never left active while reporting the warning.
+			if req.Mode == protocol.ModeAudit && s.ctrl.Policy != nil && s.ctrl.Policy() != nil && s.ctrl.Policy().Mode() == protocol.ModeAudit {
+				setModeWarn = err.Error()
+			} else {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 	} else {
 		if s.ctrl.Policy == nil || s.ctrl.Policy() == nil {
@@ -536,22 +593,30 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 			// When transitioning OUT of audit fails at firewall layer, roll back engine mode
 			// so DPI and firewall guard state stay consistent. When transitioning INTO audit,
 			// keep audit mode active (fail-safe non-interference) while reporting the error.
+			actualMode := req.Mode
 			if req.Mode != protocol.ModeAudit && prevMode.Valid() && prevMode != req.Mode {
+				actualMode = prevMode
 				if s.ctrl.SetModeFunc != nil {
-					_, _ = s.ctrl.SetModeFunc(prevMode)
+					if rbEpoch, rbErr := s.ctrl.SetModeFunc(prevMode); rbErr == nil {
+						epoch = rbEpoch
+					}
 				} else if s.ctrl.Policy != nil && s.ctrl.Policy() != nil {
 					_ = s.ctrl.Policy().SetMode(prevMode)
 				}
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{
 				"error":      err.Error(),
-				"mode":       req.Mode,
+				"mode":       actualMode,
 				"mode_epoch": epoch,
 			})
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": req.Mode, "mode_epoch": epoch})
+	resp := map[string]any{"status": "ok", "mode": req.Mode, "mode_epoch": epoch}
+	if setModeWarn != "" {
+		resp["warning"] = setModeWarn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
@@ -575,6 +640,9 @@ func (s *Server) handleRoutingTargets(w http.ResponseWriter, _ *http.Request) {
 	if s.ctrl.Router != nil {
 		targets = s.ctrl.Router.Targets()
 	}
+	if targets == nil {
+		targets = []protocol.WANTarget{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"targets": targets})
 }
 
@@ -582,6 +650,9 @@ func (s *Server) handleRoutingActive(w http.ResponseWriter, _ *http.Request) {
 	var routes []pkgrouting.RouteEntry
 	if s.ctrl.Router != nil {
 		routes = s.ctrl.Router.ActiveRoutes()
+	}
+	if routes == nil {
+		routes = []pkgrouting.RouteEntry{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"routes": routes})
 }
@@ -600,18 +671,50 @@ func (s *Server) handleRoutingSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
 }
 
+func sanitizeShortNote(raw string, fallback string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 128 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return fallback
+	}
+	return b.String()
+}
+
+func (s *Server) isAuditMode() bool {
+	if s.ctrl.Policy != nil {
+		if p := s.ctrl.Policy(); p != nil {
+			return p.Mode() == protocol.ModeAudit
+		}
+	}
+	return false
+}
+
 func (s *Server) handleRoutingAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
 	var req struct {
-		Target string `json:"target"`
-		DstIP  string `json:"dst_ip"`
-		Reason string `json:"reason"`
+		Target  string `json:"target"`
+		SrcIP   string `json:"src_ip"`
+		DstIP   string `json:"dst_ip"`
+		DstPort int    `json:"dst_port"`
+		Reason  string `json:"reason"`
 	}
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.isAuditMode() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "refusing to add dynamic policy route while in audit mode"})
 		return
 	}
 	ip := net.ParseIP(strings.TrimSpace(req.DstIP))
@@ -624,15 +727,29 @@ func (s *Server) handleRoutingAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "refusing to policy-route private or local destination IP"})
 		return
 	}
+	var srcIP net.IP
+	if strings.TrimSpace(req.SrcIP) != "" {
+		srcIP = net.ParseIP(strings.TrimSpace(req.SrcIP))
+		if srcIP == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid src_ip"})
+			return
+		}
+	}
+	if req.DstPort < 0 || req.DstPort > 65535 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid dst_port"})
+		return
+	}
 	if s.ctrl.Router == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "routing disabled"})
 		return
 	}
-	ruleName := req.Reason
-	if ruleName == "" {
-		ruleName = "manual-ui-route"
+	ruleName := sanitizeShortNote(req.Reason, "manual-ui-route")
+	meta := protocol.FlowMeta{
+		SrcIP:   srcIP,
+		DstIP:   ip,
+		DstPort: uint16(req.DstPort),
 	}
-	mark, _, err := s.ctrl.Router.RouteFlow(req.Target, protocol.FlowMeta{DstIP: ip}, ruleName)
+	mark, _, err := s.ctrl.Router.RouteFlow(req.Target, meta, ruleName)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -694,6 +811,10 @@ func (s *Server) handleBlocklistAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if s.isAuditMode() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "refusing to add dynamic block while in audit mode"})
+		return
+	}
 	ip := net.ParseIP(strings.TrimSpace(req.IP))
 	if ip == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ip"})
@@ -712,7 +833,8 @@ func (s *Server) handleBlocklistAdd(w http.ResponseWriter, r *http.Request) {
 		}
 		ttl = time.Duration(req.TTLSeconds) * time.Second
 	}
-	if err := s.ctrl.Intel.BlockIP(ip, strings.TrimSpace(req.Reason), ttl); err != nil {
+	reason := sanitizeShortNote(req.Reason, "manual-block")
+	if err := s.ctrl.Intel.BlockIP(ip, reason, ttl); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -806,6 +928,9 @@ func (s *Server) handleAutoListRemove(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleClients(w http.ResponseWriter, _ *http.Request) {
 	clients := sysinfo.DiscoverLANClients(nil, "")
+	if clients == nil {
+		clients = []sysinfo.LANClient{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
 }
 
@@ -1018,17 +1143,29 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		if dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.Domain), ".")); dom != "" && s.ctrl.Intel.IsWhitelistedDomain(dom) {
-			if st, _ := pkgintel.VerifySNIForClient(s.ctrl.Intel, dom, dstIP, srcIP); st == pkgintel.SNIConsistent {
+		if dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.Domain), ".")); dom != "" {
+			if s.ctrl.Intel.IsWhitelistedDomain(dom) {
+				st, detail := pkgintel.VerifySNIForClient(s.ctrl.Intel, dom, dstIP, srcIP)
+				if st == pkgintel.SNIConsistent && (detail == "dns_cache_match" || detail == "upstream_exact" || detail == "private_ip") {
+					resp["matched"] = true
+					resp["action"] = "allow"
+					resp["rule_name"] = "global-whitelist-domain"
+					resp["detected_protocol"] = "whitelist"
+					resp["detail"] = "domain=" + dom
+					writeJSON(w, http.StatusOK, resp)
+					return
+				}
+				resp["whitelist_domain_unbound"] = true
+			}
+			if s.ctrl.Intel.IsBlacklistedDomain(dom) {
 				resp["matched"] = true
-				resp["action"] = "allow"
-				resp["rule_name"] = "global-whitelist-domain"
-				resp["detected_protocol"] = "whitelist"
+				resp["action"] = "block"
+				resp["rule_name"] = "global-blacklist-domain"
+				resp["detected_protocol"] = "blacklist"
 				resp["detail"] = "domain=" + dom
 				writeJSON(w, http.StatusOK, resp)
 				return
 			}
-			resp["whitelist_domain_unbound"] = true
 		}
 	}
 
@@ -1153,6 +1290,9 @@ func (s *Server) handleMLConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	s.mlMu.Lock()
+	defer s.mlMu.Unlock()
+
 	cfg := s.ctrl.ML.Config()
 	if req.Mode != nil {
 		m := pkgml.Mode(strings.ToLower(strings.TrimSpace(*req.Mode)))
@@ -1222,7 +1362,7 @@ func (s *Server) handleMLPrototypeAdd(w http.ResponseWriter, r *http.Request) {
 		EndpointHash string `json:"endpoint_hash"`
 		Note         string `json:"note"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
@@ -1243,10 +1383,7 @@ func (s *Server) handleMLPrototypeAdd(w http.ResponseWriter, r *http.Request) {
 		}
 		h = ml.HashEndpoint(src, dst)
 	}
-	note := strings.TrimSpace(req.Note)
-	if note == "" {
-		note = "luci-local-benign"
-	}
+	note := sanitizeShortNote(req.Note, "luci-local-benign")
 	s.ctrl.ML.AddLocalBenignPrototype(h, note)
 	tel := s.ctrl.ML.Telemetry()
 	writeJSON(w, http.StatusOK, map[string]any{

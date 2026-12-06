@@ -6,6 +6,48 @@
 
 PROG="/usr/bin/opengfwd"
 SOCK="/var/run/opengfw.sock"
+RPC_LOCK="/var/lock/opengfw-rpc.lock"
+IN_TMP=""
+
+cleanup_tmp() {
+	[ -n "${IN_TMP:-}" ] && rm -f "$IN_TMP" 2>/dev/null || true
+}
+trap cleanup_tmp EXIT
+
+with_rpc_lock() {
+	mkdir -p /var/lock
+	if command -v flock >/dev/null 2>&1; then
+		(
+			tries=0
+			while ! flock -n 9 2>/dev/null; do
+				tries=$((tries + 1))
+				[ "$tries" -ge 15 ] && { echo '{"error":"busy, try again"}'; exit 0; }
+				sleep 1
+			done
+			"$@"
+		) 9>"$RPC_LOCK"
+	else
+		"$@"
+	fi
+}
+
+is_router_or_catchall_blacklist() {
+	raw_lc="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+	bare="${raw_lc#dst:}"
+	bare="${bare#src:}"
+	case "$bare" in
+		domain:*|full:*) return 1 ;;
+		*/0|0.0.0.0|0.0.0.0/*|::|::/*|127.*|::1|::1/*) return 0 ;;
+	esac
+	ip_part="${bare%%/*}"
+	if [ "$ip_part" = "127.0.0.1" ] || [ "$ip_part" = "::1" ] || [ "$ip_part" = "0.0.0.0" ] || [ "$ip_part" = "::" ]; then
+		return 0
+	fi
+	if ip addr show 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { split($2, a, "/"); print tolower(a[1]) }' | grep -Fxq -- "$ip_part"; then
+		return 0
+	fi
+	return 1
+}
 
 is_running() {
 	[ -S "$SOCK" ] || return 1
@@ -148,7 +190,7 @@ EOF
 				case "$kind" in whitelist|blacklist) ;; *) kind="blacklist" ;; esac
 				case "$scope" in src|dst) ;; *) scope="dst" ;; esac
 				if is_running && is_safe_token "$ip"; then
-					"$PROG" ctl -s "$SOCK" autolist-del "$kind" "$scope" "$ip" 2>/dev/null || echo '{"error":"failed"}'
+					"$PROG" ctl -s "$SOCK" -- autolist-del "$kind" "$scope" "$ip" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi
@@ -292,107 +334,164 @@ EOF
 				json_load "$input"
 				json_get_var secret secret ""
 				secret="$(printf '%s' "$secret" | tr -d '\r\n')"
-				mkdir -p /etc/opengfw
-				if [ -z "$secret" ]; then
-					rm -f /etc/opengfw/webhook.secret
-				else
-					tmp_f="$(mktemp /etc/opengfw/webhook.secret.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
-					(umask 077 && printf '%s\n' "$secret" > "$tmp_f" && chmod 0600 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/webhook.secret) || { rm -f "$tmp_f"; echo '{"error":"write failed"}'; exit 0; }
-				fi
-				# Scrub any legacy UCI webhook_secret so read-only UCI ACLs can never read it.
-				uci -q delete opengfw.main.webhook_secret 2>/dev/null || true
-				uci -q commit opengfw 2>/dev/null || true
-				if /etc/init.d/opengfw reload >/dev/null 2>&1; then
-					echo '{"status":"saved"}'
-				else
-					echo '{"status":"saved","warning":"reload failed"}'
-				fi
+				do_set_wh_secret() {
+					mkdir -p /etc/opengfw /var/etc/opengfw
+					chmod 0700 /var/etc/opengfw
+					bak="/var/etc/opengfw/webhook.secret.bak"
+					had_orig=0
+					if [ -f /etc/opengfw/webhook.secret ]; then
+						had_orig=1
+						(umask 077 && cp -f /etc/opengfw/webhook.secret "$bak" && chmod 0600 "$bak") 2>/dev/null || true
+					else
+						rm -f "$bak" 2>/dev/null || true
+					fi
+					if [ -z "$secret" ]; then
+						rm -f /etc/opengfw/webhook.secret
+					else
+						tmp_f="$(mktemp /etc/opengfw/webhook.secret.XXXXXX)" || { echo '{"error":"mktemp failed"}'; return 0; }
+						if ! (umask 077 && printf '%s\n' "$secret" > "$tmp_f" && chmod 0600 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/webhook.secret); then
+							rm -f "$tmp_f"
+							echo '{"error":"write failed"}'
+							return 0
+						fi
+					fi
+					if /etc/init.d/opengfw validate >/dev/null 2>&1; then
+						uci -q delete opengfw.main.webhook_secret 2>/dev/null || true
+						uci -q commit opengfw 2>/dev/null || true
+						if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+							echo '{"status":"saved"}'
+						else
+							echo '{"status":"saved","warning":"reload failed"}'
+						fi
+					else
+						if [ "$had_orig" -eq 1 ] && [ -f "$bak" ]; then
+							(umask 077 && cp -f "$bak" /etc/opengfw/webhook.secret && chmod 0600 /etc/opengfw/webhook.secret) 2>/dev/null || true
+						elif [ "$had_orig" -eq 0 ]; then
+							rm -f /etc/opengfw/webhook.secret 2>/dev/null || true
+						fi
+						echo '{"error":"validation failed; rolled back webhook secret"}'
+					fi
+				}
+				with_rpc_lock do_set_wh_secret
 				;;
 			set_webhook_url)
 				read -r input
 				json_load "$input"
 				json_get_var url url ""
 				url="$(printf '%s' "$url" | tr -d '\r\n\t')"
-				mkdir -p /etc/opengfw
-				if [ -z "$url" ]; then
-					rm -f /etc/opengfw/webhook.url
-				else
+				if [ -n "$url" ]; then
 					case "$url" in
-						http://*|https://*)
-							tmp_f="$(mktemp /etc/opengfw/webhook.url.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
-							(umask 077 && printf '%s\n' "$url" > "$tmp_f" && chmod 0600 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/webhook.url) || { rm -f "$tmp_f"; echo '{"error":"write failed"}'; exit 0; }
-							;;
+						http://*|https://*) ;;
 						*)
 							echo '{"error":"webhook_url must start with http:// or https://"}'
 							exit 0
 							;;
 					esac
 				fi
-				# Scrub any legacy UCI webhook_url so read-only UCI ACLs can never read URL tokens.
-				uci -q delete opengfw.main.webhook_url 2>/dev/null || true
-				uci -q commit opengfw 2>/dev/null || true
-				if /etc/init.d/opengfw reload >/dev/null 2>&1; then
-					echo '{"status":"saved"}'
-				else
-					echo '{"status":"saved","warning":"reload failed"}'
-				fi
+				do_set_wh_url() {
+					mkdir -p /etc/opengfw /var/etc/opengfw
+					chmod 0700 /var/etc/opengfw
+					bak="/var/etc/opengfw/webhook.url.bak"
+					had_orig=0
+					if [ -f /etc/opengfw/webhook.url ]; then
+						had_orig=1
+						(umask 077 && cp -f /etc/opengfw/webhook.url "$bak" && chmod 0600 "$bak") 2>/dev/null || true
+					else
+						rm -f "$bak" 2>/dev/null || true
+					fi
+					if [ -z "$url" ]; then
+						rm -f /etc/opengfw/webhook.url
+					else
+						tmp_f="$(mktemp /etc/opengfw/webhook.url.XXXXXX)" || { echo '{"error":"mktemp failed"}'; return 0; }
+						if ! (umask 077 && printf '%s\n' "$url" > "$tmp_f" && chmod 0600 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/webhook.url); then
+							rm -f "$tmp_f"
+							echo '{"error":"write failed"}'
+							return 0
+						fi
+					fi
+					if /etc/init.d/opengfw validate >/dev/null 2>&1; then
+						uci -q delete opengfw.main.webhook_url 2>/dev/null || true
+						uci -q commit opengfw 2>/dev/null || true
+						if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+							echo '{"status":"saved"}'
+						else
+							echo '{"status":"saved","warning":"reload failed"}'
+						fi
+					else
+						if [ "$had_orig" -eq 1 ] && [ -f "$bak" ]; then
+							(umask 077 && cp -f "$bak" /etc/opengfw/webhook.url && chmod 0600 /etc/opengfw/webhook.url) 2>/dev/null || true
+						elif [ "$had_orig" -eq 0 ]; then
+							rm -f /etc/opengfw/webhook.url 2>/dev/null || true
+						fi
+						echo '{"error":"validation failed (invalid or disallowed webhook URL); rolled back"}'
+					fi
+				}
+				with_rpc_lock do_set_wh_url
 				;;
 			save_access_list)
-				in_tmp="$(mktemp /tmp/opengfw-rpc-in.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
-				cat > "$in_tmp"
-				in_len="$(wc -c < "$in_tmp" 2>/dev/null || echo 0)"
+				IN_TMP="$(mktemp /tmp/opengfw-rpc-in.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
+				head -c 700001 > "$IN_TMP"
+				in_len="$(wc -c < "$IN_TMP" 2>/dev/null || echo 0)"
 				if [ "${in_len:-0}" -gt 700000 ]; then
-					rm -f "$in_tmp"
 					echo '{"error":"request exceeds 512 KB flash safety cap"}'
 					exit 0
 				fi
-				if ! json_load_file "$in_tmp" 2>/dev/null; then
-					rm -f "$in_tmp"
+				if ! json_load_file "$IN_TMP" 2>/dev/null; then
 					echo '{"error":"invalid JSON payload"}'
 					exit 0
 				fi
-				rm -f "$in_tmp"
+				rm -f "$IN_TMP"
+				IN_TMP=""
 				json_get_var kind kind "whitelist"
 				json_get_var content content ""
-				content_len="$(printf '%s' "$content" | wc -c)"
-				if [ "${content_len:-0}" -gt 524288 ]; then
-					echo '{"error":"content exceeds 512 KB flash safety cap"}'
-					exit 0
-				fi
-				case "$kind" in
-					whitelist|blacklist)
-						target="/etc/opengfw/${kind}.txt"
-						bak="/var/etc/opengfw/${kind}.txt.bak"
-						mkdir -p /var/etc/opengfw /etc/opengfw
-						chmod 0700 /var/etc/opengfw
-						had_orig=0
-						if [ -f "$target" ]; then
-							had_orig=1
-							cp -f "$target" "$bak" 2>/dev/null || true
-						else
-							rm -f "$bak" 2>/dev/null || true
-						fi
-						tmp_f="$(mktemp "${target}.XXXXXX")" || { echo '{"error":"mktemp failed"}'; exit 0; }
-						if ! { printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" "$target"; }; then
-							rm -f "$tmp_f"
-							echo '{"error":"failed to write access list to flash"}'
-							exit 0
-						fi
-						if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
-							echo "{\"status\":\"saved\",\"kind\":\"${kind}\"}"
-						else
-							if [ "$had_orig" -eq 1 ] && [ -f "$bak" ]; then
-								cp -f "$bak" "$target" 2>/dev/null || true
-							elif [ "$had_orig" -eq 0 ]; then
-								rm -f "$target" 2>/dev/null || true
+				do_save_access_list() {
+					case "$kind" in
+						whitelist|blacklist)
+							target="/etc/opengfw/${kind}.txt"
+							bak="/var/etc/opengfw/${kind}.txt.bak"
+							mkdir -p /var/etc/opengfw /etc/opengfw
+							chmod 0700 /var/etc/opengfw
+							tmp_f="$(mktemp "${target}.XXXXXX")" || { echo '{"error":"mktemp failed"}'; return 0; }
+							if ! { printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f"; }; then
+								rm -f "$tmp_f"
+								echo '{"error":"failed to stage access list"}'
+								return 0
 							fi
-							echo '{"error":"validation failed; automatically rolled back access list"}'
-						fi
-						;;
-					*)
-						echo '{"error":"invalid list kind"}'
-						;;
-				esac
+							content_len="$(wc -c < "$tmp_f" 2>/dev/null || echo 0)"
+							if [ "${content_len:-0}" -gt 524288 ]; then
+								rm -f "$tmp_f"
+								echo '{"error":"content exceeds 512 KB flash safety cap"}'
+								return 0
+							fi
+							had_orig=0
+							if [ -f "$target" ]; then
+								had_orig=1
+								cp -f "$target" "$bak" 2>/dev/null || true
+							else
+								rm -f "$bak" 2>/dev/null || true
+							fi
+							if ! mv -f "$tmp_f" "$target"; then
+								rm -f "$tmp_f"
+								echo '{"error":"failed to write access list to flash"}'
+								return 0
+							fi
+							if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
+								echo "{\"status\":\"saved\",\"kind\":\"${kind}\"}"
+							else
+								if [ "$had_orig" -eq 1 ] && [ -f "$bak" ]; then
+									cp -f "$bak" "$target" 2>/dev/null || true
+								elif [ "$had_orig" -eq 0 ]; then
+									rm -f "$target" 2>/dev/null || true
+								fi
+								echo '{"error":"validation failed; automatically rolled back access list"}'
+							fi
+							;;
+						*)
+							echo '{"error":"invalid list kind"}'
+							;;
+					esac
+				}
+				with_rpc_lock do_save_access_list
 				;;
 			add_access_entry)
 				read -r input
@@ -404,93 +503,107 @@ EOF
 				entry="$(printf '%s' "$entry" | tr -cd 'a-zA-Z0-9_.:/*-')"
 				note="$(printf '%s' "$note" | tr -cd 'a-zA-Z0-9_.:/ -')"
 				case "$scope" in auto|src|dst|domain) ;; *) scope="auto" ;; esac
-				case "$kind" in
-					whitelist|blacklist)
-						bare_entry="${entry#dst:}"
-						bare_entry="${bare_entry#src:}"
-						if [ -z "$entry" ]; then
-							echo '{"error":"empty entry"}'
-						elif [ "$kind" = "blacklist" ] && { [ "$bare_entry" = "127.0.0.1" ] || [ "$bare_entry" = "::1" ] || ip addr show 2>/dev/null | awk '$1 == "inet" || $1 == "inet6" { split($2, a, "/"); print a[1] }' | grep -Fxq -- "$bare_entry"; }; then
-							echo '{"error":"refusing to blacklist router or loopback IP"}'
-						else
-							sid="$(uci add opengfw "$kind")"
-							uci set "opengfw.${sid}.enabled=1"
-							uci set "opengfw.${sid}.entry=${entry}"
-							uci set "opengfw.${sid}.scope=${scope}"
-							[ -n "$note" ] && uci set "opengfw.${sid}.note=${note}"
-							uci commit opengfw
-							if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
-								echo "{\"status\":\"added\",\"kind\":\"${kind}\",\"entry\":\"${entry}\"}"
+				do_add_access_entry() {
+					case "$kind" in
+						whitelist|blacklist)
+							if [ -z "$entry" ]; then
+								echo '{"error":"empty entry"}'
+							elif [ "$kind" = "blacklist" ] && is_router_or_catchall_blacklist "$entry"; then
+								echo '{"error":"refusing to blacklist router, loopback, or catch-all IP/CIDR"}'
 							else
-								uci delete "opengfw.${sid}" 2>/dev/null || true
-								uci commit opengfw 2>/dev/null || true
-								echo '{"error":"validation failed; entry rejected"}'
+								sid="$(uci add opengfw "$kind")"
+								uci set "opengfw.${sid}.enabled=1"
+								uci set "opengfw.${sid}.entry=${entry}"
+								uci set "opengfw.${sid}.scope=${scope}"
+								[ -n "$note" ] && uci set "opengfw.${sid}.note=${note}"
+								uci commit opengfw
+								chmod 0600 /etc/config/opengfw 2>/dev/null || true
+								if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
+									echo "{\"status\":\"added\",\"kind\":\"${kind}\",\"entry\":\"${entry}\"}"
+								else
+									uci delete "opengfw.${sid}" 2>/dev/null || true
+									uci commit opengfw 2>/dev/null || true
+									chmod 0600 /etc/config/opengfw 2>/dev/null || true
+									echo '{"error":"validation failed; entry rejected"}'
+								fi
 							fi
-						fi
-						;;
-					*)
-						echo '{"error":"invalid list kind"}'
-						;;
-				esac
+							;;
+						*)
+							echo '{"error":"invalid list kind"}'
+							;;
+					esac
+				}
+				with_rpc_lock do_add_access_entry
 				;;
 			import_custom_rules)
-				in_tmp="$(mktemp /tmp/opengfw-rpc-in.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
-				cat > "$in_tmp"
-				in_len="$(wc -c < "$in_tmp" 2>/dev/null || echo 0)"
+				IN_TMP="$(mktemp /tmp/opengfw-rpc-in.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
+				head -c 700001 > "$IN_TMP"
+				in_len="$(wc -c < "$IN_TMP" 2>/dev/null || echo 0)"
 				if [ "${in_len:-0}" -gt 700000 ]; then
-					rm -f "$in_tmp"
 					echo '{"error":"custom rules exceed 512 KB flash safety cap"}'
 					exit 0
 				fi
-				if ! json_load_file "$in_tmp" 2>/dev/null; then
-					rm -f "$in_tmp"
+				if ! json_load_file "$IN_TMP" 2>/dev/null; then
 					echo '{"error":"invalid JSON payload"}'
 					exit 0
 				fi
-				rm -f "$in_tmp"
+				rm -f "$IN_TMP"
+				IN_TMP=""
 				json_get_var content content ""
-				content_len="$(printf '%s' "$content" | wc -c)"
-				if [ "${content_len:-0}" -gt 524288 ]; then
-					echo '{"error":"custom rules exceed 512 KB flash safety cap"}'
-					exit 0
-				fi
-				mkdir -p /var/etc/opengfw /etc/opengfw
-				chmod 0700 /var/etc/opengfw
-				had_orig=0
-				if [ -f /etc/opengfw/custom-rules.yaml ]; then
-					had_orig=1
-					cp -f /etc/opengfw/custom-rules.yaml /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
-				else
-					rm -f /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
-				fi
-				tmp_f="$(mktemp /etc/opengfw/custom-rules.yaml.XXXXXX)" || { echo '{"error":"mktemp failed"}'; exit 0; }
-				if ! { printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f" && mv -f "$tmp_f" /etc/opengfw/custom-rules.yaml; }; then
-					rm -f "$tmp_f"
-					echo '{"error":"failed to write custom rules to flash"}'
-					exit 0
-				fi
-				if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
-					echo '{"status":"imported_and_reloaded"}'
-				else
-					if [ "$had_orig" -eq 1 ] && [ -f /var/etc/opengfw/custom-rules.yaml.bak ]; then
-						cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml 2>/dev/null || true
-					elif [ "$had_orig" -eq 0 ]; then
-						rm -f /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+				do_import_custom_rules() {
+					mkdir -p /var/etc/opengfw /etc/opengfw
+					chmod 0700 /var/etc/opengfw
+					tmp_f="$(mktemp /etc/opengfw/custom-rules.yaml.XXXXXX)" || { echo '{"error":"mktemp failed"}'; return 0; }
+					if ! { printf '%s\n' "$content" > "$tmp_f" && chmod 0644 "$tmp_f"; }; then
+						rm -f "$tmp_f"
+						echo '{"error":"failed to stage custom rules"}'
+						return 0
 					fi
-					echo '{"error":"validation failed; automatically rolled back to previous rules"}'
-				fi
+					content_len="$(wc -c < "$tmp_f" 2>/dev/null || echo 0)"
+					if [ "${content_len:-0}" -gt 524288 ]; then
+						rm -f "$tmp_f"
+						echo '{"error":"custom rules exceed 512 KB flash safety cap"}'
+						return 0
+					fi
+					had_orig=0
+					if [ -f /etc/opengfw/custom-rules.yaml ]; then
+						had_orig=1
+						cp -f /etc/opengfw/custom-rules.yaml /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
+					else
+						rm -f /var/etc/opengfw/custom-rules.yaml.bak 2>/dev/null || true
+					fi
+					if ! mv -f "$tmp_f" /etc/opengfw/custom-rules.yaml; then
+						rm -f "$tmp_f"
+						echo '{"error":"failed to write custom rules to flash"}'
+						return 0
+					fi
+					if /etc/init.d/opengfw validate >/dev/null 2>&1 && /etc/init.d/opengfw reload >/dev/null 2>&1; then
+						echo '{"status":"imported_and_reloaded"}'
+					else
+						if [ "$had_orig" -eq 1 ] && [ -f /var/etc/opengfw/custom-rules.yaml.bak ]; then
+							cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+						elif [ "$had_orig" -eq 0 ]; then
+							rm -f /etc/opengfw/custom-rules.yaml 2>/dev/null || true
+						fi
+						echo '{"error":"validation failed; automatically rolled back to previous rules"}'
+					fi
+				}
+				with_rpc_lock do_import_custom_rules
 				;;
 			rollback_custom_rules)
-				if [ -f /var/etc/opengfw/custom-rules.yaml.bak ]; then
-					cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml
-					if /etc/init.d/opengfw reload >/dev/null 2>&1; then
-						echo '{"status":"rolled_back"}'
+				do_rollback_custom_rules() {
+					if [ -f /var/etc/opengfw/custom-rules.yaml.bak ]; then
+						cp -f /var/etc/opengfw/custom-rules.yaml.bak /etc/opengfw/custom-rules.yaml
+						if /etc/init.d/opengfw reload >/dev/null 2>&1; then
+							echo '{"status":"rolled_back"}'
+						else
+							echo '{"error":"rollback written but service reload failed"}'
+						fi
 					else
-						echo '{"error":"rollback written but service reload failed"}'
+						echo '{"error":"no backup snapshot available in RAM"}'
 					fi
-				else
-					echo '{"error":"no backup snapshot available in RAM"}'
-				fi
+				}
+				with_rpc_lock do_rollback_custom_rules
 				;;
 			test_policy)
 				read -r input
@@ -517,35 +630,17 @@ EOF
 				read -r input
 				json_load "$input"
 				json_get_var mode mode "smart"
-				case "$mode" in
-					smart|audit|strict)
-						prev_mode="$(uci -q get opengfw.main.mode 2>/dev/null || true)"
-						uci set opengfw.main=global 2>/dev/null || true
-						uci set "opengfw.main.mode=${mode}" 2>/dev/null || true
-						uci commit opengfw 2>/dev/null || true
-						chmod 0600 /etc/config/opengfw 2>/dev/null || true
-						# Regenerate & validate /var/etc/opengfw/{config,rules}.yaml so firewall hotplug
-						# `opengfwd ctl reload`, subpage saves, and restarts never revert to the old mode.
-						if ! /etc/init.d/opengfw validate >/dev/null 2>&1; then
-							if [ -n "$prev_mode" ]; then
-								uci set "opengfw.main.mode=${prev_mode}" 2>/dev/null || true
-							else
-								uci -q delete opengfw.main.mode 2>/dev/null || true
-							fi
+				do_set_mode() {
+					case "$mode" in
+						smart|audit|strict)
+							prev_mode="$(uci -q get opengfw.main.mode 2>/dev/null || true)"
+							uci set opengfw.main=global 2>/dev/null || true
+							uci set "opengfw.main.mode=${mode}" 2>/dev/null || true
 							uci commit opengfw 2>/dev/null || true
 							chmod 0600 /etc/config/opengfw 2>/dev/null || true
-							echo '{"error":"failed to generate runtime config"}'
-							exit 0
-						fi
-						if is_running; then
-							live_mode="$("$PROG" ctl -s "$SOCK" status 2>/dev/null | sed -n 's/.*"mode":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-							if "$PROG" ctl -s "$SOCK" mode "$mode" >/dev/null 2>&1; then
-								# Entering or leaving strict changes strict-suspect rules emitted into rules.yaml.
-								if [ "$prev_mode" = "strict" ] || [ "$live_mode" = "strict" ] || [ "$mode" = "strict" ]; then
-									"$PROG" ctl -s "$SOCK" reload >/dev/null 2>&1 || true
-								fi
-								echo "{\"status\":\"ok\",\"mode\":\"${mode}\",\"persisted\":true}"
-							else
+							# Regenerate & validate /var/etc/opengfw/{config,rules}.yaml so firewall hotplug
+							# `opengfwd ctl reload`, subpage saves, and restarts never revert to the old mode.
+							if ! /etc/init.d/opengfw validate >/dev/null 2>&1; then
 								if [ -n "$prev_mode" ]; then
 									uci set "opengfw.main.mode=${prev_mode}" 2>/dev/null || true
 								else
@@ -553,18 +648,46 @@ EOF
 								fi
 								uci commit opengfw 2>/dev/null || true
 								chmod 0600 /etc/config/opengfw 2>/dev/null || true
-								/etc/init.d/opengfw validate >/dev/null 2>&1 || true
-								echo '{"error":"failed to apply runtime mode"}'
+								echo '{"error":"failed to generate runtime config"}'
+								return 0
 							fi
-						else
-							[ -x /usr/libexec/opengfw/fw-helper.sh ] && /usr/libexec/opengfw/fw-helper.sh apply >/dev/null 2>&1 || true
-							echo "{\"status\":\"ok\",\"mode\":\"${mode}\",\"persisted\":true,\"running\":false}"
-						fi
-						;;
-					*)
-						echo '{"error":"invalid mode"}'
-						;;
-				esac
+							if is_running; then
+								live_mode=""
+								st_raw="$("$PROG" ctl -s "$SOCK" status 2>/dev/null || true)"
+								if [ -n "$st_raw" ] && json_load "$st_raw" 2>/dev/null; then
+									json_get_var live_mode mode ""
+								fi
+								if "$PROG" ctl -s "$SOCK" -- mode "$mode" >/dev/null 2>&1; then
+									# Entering or leaving strict changes strict-suspect rules emitted into rules.yaml.
+									if [ "$prev_mode" = "strict" ] || [ "$live_mode" = "strict" ] || [ "$mode" = "strict" ]; then
+										"$PROG" ctl -s "$SOCK" reload >/dev/null 2>&1 || true
+									fi
+									echo "{\"status\":\"ok\",\"mode\":\"${mode}\",\"persisted\":true}"
+								else
+									if [ -n "$prev_mode" ]; then
+										uci set "opengfw.main.mode=${prev_mode}" 2>/dev/null || true
+									else
+										uci -q delete opengfw.main.mode 2>/dev/null || true
+									fi
+									uci commit opengfw 2>/dev/null || true
+									chmod 0600 /etc/config/opengfw 2>/dev/null || true
+									/etc/init.d/opengfw validate >/dev/null 2>&1 || true
+									echo '{"error":"failed to apply runtime mode"}'
+								fi
+							else
+								# Do NOT install opengfw_guard firewall rules while daemon is stopped!
+								if [ "$mode" = "audit" ] && [ -x /usr/libexec/opengfw/fw-helper.sh ]; then
+									/usr/libexec/opengfw/fw-helper.sh clear >/dev/null 2>&1 || true
+								fi
+								echo "{\"status\":\"ok\",\"mode\":\"${mode}\",\"persisted\":true,\"running\":false}"
+							fi
+							;;
+						*)
+							echo '{"error":"invalid mode"}'
+							;;
+					esac
+				}
+				with_rpc_lock do_set_mode
 				;;
 			clear_audit)
 				if is_running; then
@@ -586,7 +709,7 @@ EOF
 				json_get_var target target ""
 				json_get_var dst_ip dst_ip ""
 				if is_running && is_safe_token "$target" && is_safe_token "$dst_ip"; then
-					"$PROG" ctl -s "$SOCK" route-add "$target" "$dst_ip" 2>/dev/null || echo '{"error":"failed"}'
+					"$PROG" ctl -s "$SOCK" -- route-add "$target" "$dst_ip" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi
@@ -597,7 +720,7 @@ EOF
 				json_get_var target target ""
 				json_get_var key key ""
 				if is_running && is_safe_token "$target" && is_safe_route_key "$key"; then
-					"$PROG" ctl -s "$SOCK" route-del "$target" "$key" 2>/dev/null || echo '{"error":"failed"}'
+					"$PROG" ctl -s "$SOCK" -- route-del "$target" "$key" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi
@@ -610,7 +733,7 @@ EOF
 				reason="$(printf '%s' "$reason" | tr -cd 'a-zA-Z0-9_.: -')"
 				[ -n "$reason" ] || reason="luci-audit-block"
 				if is_running && is_safe_token "$ip"; then
-					"$PROG" ctl -s "$SOCK" block-add "$ip" "$reason" 2>/dev/null || echo '{"error":"failed"}'
+					"$PROG" ctl -s "$SOCK" -- block-add "$ip" "$reason" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi
@@ -620,7 +743,7 @@ EOF
 				json_load "$input"
 				json_get_var ip ip ""
 				if is_running && is_safe_token "$ip"; then
-					"$PROG" ctl -s "$SOCK" block-del "$ip" 2>/dev/null || echo '{"error":"failed"}'
+					"$PROG" ctl -s "$SOCK" -- block-del "$ip" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi
@@ -647,34 +770,49 @@ EOF
 					shadow_bool="false"
 					shadow_uci="0"
 				fi
-				prev_mode="$(uci -q get opengfw.ml.mode 2>/dev/null || true)"
-				prev_shadow="$(uci -q get opengfw.ml.shadow 2>/dev/null || true)"
-				prev_tier="$(uci -q get opengfw.ml.active_tier 2>/dev/null || true)"
-				uci set opengfw.ml=ml 2>/dev/null || true
-				uci set "opengfw.ml.mode=${mode}" 2>/dev/null || true
-				uci set "opengfw.ml.shadow=${shadow_uci}" 2>/dev/null || true
-				uci set "opengfw.ml.active_tier=${tier}" 2>/dev/null || true
-				uci commit opengfw 2>/dev/null || true
-				chmod 0600 /etc/config/opengfw 2>/dev/null || true
-				# Keep /var/etc/opengfw/config.yaml in sync so firewall hotplug `ctl reload` never reverts ML config.
-				if ! /etc/init.d/opengfw validate >/dev/null 2>&1; then
-					[ -n "$prev_mode" ] && uci set "opengfw.ml.mode=${prev_mode}" 2>/dev/null || true
-					[ -n "$prev_shadow" ] && uci set "opengfw.ml.shadow=${prev_shadow}" 2>/dev/null || true
-					[ -n "$prev_tier" ] && uci set "opengfw.ml.active_tier=${prev_tier}" 2>/dev/null || true
+				do_ml_set_config() {
+					rollback_ml_uci() {
+						if [ -n "$prev_mode" ]; then uci set "opengfw.ml.mode=${prev_mode}" 2>/dev/null || true; else uci -q delete opengfw.ml.mode 2>/dev/null || true; fi
+						if [ -n "$prev_shadow" ]; then uci set "opengfw.ml.shadow=${prev_shadow}" 2>/dev/null || true; else uci -q delete opengfw.ml.shadow 2>/dev/null || true; fi
+						if [ -n "$prev_tier" ]; then uci set "opengfw.ml.active_tier=${prev_tier}" 2>/dev/null || true; else uci -q delete opengfw.ml.active_tier 2>/dev/null || true; fi
+						uci commit opengfw 2>/dev/null || true
+						chmod 0600 /etc/config/opengfw 2>/dev/null || true
+					}
+					prev_mode="$(uci -q get opengfw.ml.mode 2>/dev/null || true)"
+					prev_shadow="$(uci -q get opengfw.ml.shadow 2>/dev/null || true)"
+					prev_tier="$(uci -q get opengfw.ml.active_tier 2>/dev/null || true)"
+					uci set opengfw.ml=ml 2>/dev/null || true
+					uci set "opengfw.ml.mode=${mode}" 2>/dev/null || true
+					uci set "opengfw.ml.shadow=${shadow_uci}" 2>/dev/null || true
+					uci set "opengfw.ml.active_tier=${tier}" 2>/dev/null || true
 					uci commit opengfw 2>/dev/null || true
 					chmod 0600 /etc/config/opengfw 2>/dev/null || true
-					echo '{"error":"failed to generate runtime config"}'
-					exit 0
-				fi
-				# Only restart sidecar when mode or tier actually changed (shadow toggles live in opengfwd).
-				if [ -x /etc/init.d/opengfw-ml ] && { [ "$prev_mode" != "$mode" ] || [ "$prev_tier" != "$tier" ]; }; then
-					/etc/init.d/opengfw-ml restart >/dev/null 2>&1 || true
-				fi
-				if is_running; then
-					"$PROG" ctl -s "$SOCK" ml-config "$mode" "$shadow_bool" "$tier" 2>/dev/null || echo '{"error":"failed"}'
-				else
-					echo "{\"ok\":true,\"mode\":\"${mode}\",\"shadow\":${shadow_bool},\"active_tier\":\"${tier}\"}"
-				fi
+					# Keep /var/etc/opengfw/config.yaml in sync so firewall hotplug `ctl reload` never reverts ML config.
+					if ! /etc/init.d/opengfw validate >/dev/null 2>&1; then
+						rollback_ml_uci
+						echo '{"error":"failed to generate runtime config"}'
+						return 0
+					fi
+					if is_running; then
+						if ! res="$("$PROG" ctl -s "$SOCK" -- ml-config "$mode" "$shadow_bool" "$tier" 2>/dev/null)"; then
+							rollback_ml_uci
+							/etc/init.d/opengfw validate >/dev/null 2>&1 || true
+							echo '{"error":"failed to apply runtime ml config"}'
+							return 0
+						fi
+						# Only restart sidecar when mode or tier actually changed (shadow toggles live in opengfwd).
+						if [ -x /etc/init.d/opengfw-ml ] && { [ "$prev_mode" != "$mode" ] || [ "$prev_tier" != "$tier" ]; }; then
+							/etc/init.d/opengfw-ml restart >/dev/null 2>&1 || true
+						fi
+						printf '%s\n' "$res"
+					else
+						if [ -x /etc/init.d/opengfw-ml ] && { [ "$prev_mode" != "$mode" ] || [ "$prev_tier" != "$tier" ]; }; then
+							/etc/init.d/opengfw-ml reload >/dev/null 2>&1 || true
+						fi
+						echo "{\"ok\":true,\"mode\":\"${mode}\",\"shadow\":${shadow_bool},\"active_tier\":\"${tier}\"}"
+					fi
+				}
+				with_rpc_lock do_ml_set_config
 				;;
 			ml_add_prototype)
 				read -r input
@@ -685,7 +823,7 @@ EOF
 				note="$(printf '%s' "$note" | tr -cd 'a-zA-Z0-9_.: -')"
 				[ -n "$note" ] || note="luci-local-benign"
 				if is_running && is_safe_token "$src_ip" && is_safe_token "$dst_ip"; then
-					"$PROG" ctl -s "$SOCK" ml-proto-add "$src_ip" "$dst_ip" "$note" 2>/dev/null || echo '{"error":"failed"}'
+					"$PROG" ctl -s "$SOCK" -- ml-proto-add "$src_ip" "$dst_ip" "$note" 2>/dev/null || echo '{"error":"failed"}'
 				else
 					echo '{"error":"invalid args or stopped"}'
 				fi
@@ -697,6 +835,9 @@ EOF
 				case "$cmd" in
 					start|stop|restart|reload)
 						if /etc/init.d/opengfw "$cmd" >/dev/null 2>&1; then
+							if [ -x /etc/init.d/opengfw-ml ]; then
+								/etc/init.d/opengfw-ml "$cmd" >/dev/null 2>&1 || true
+							fi
 							echo "{\"status\":\"ok\",\"cmd\":\"${cmd}\"}"
 						else
 							echo "{\"error\":\"service ${cmd} failed\"}"

@@ -13,14 +13,21 @@ log()  { printf '[opengfw-install] %s\n' "$*"; }
 warn() { printf '[opengfw-install] WARN: %s\n' "$*" >&2; }
 die()  { printf '[opengfw-install] ERROR: %s\n' "$*" >&2; exit 1; }
 
-# Pure BusyBox POSIX file installer (does not require GNU coreutils `install`).
+# Pure BusyBox POSIX atomic file installer (avoids ETXTBSY when upgrading live binaries).
 install_file() {
 	local mode="$1"
 	local src="$2"
 	local dst="$3"
-	mkdir -p "$(dirname "$dst")"
-	cp -f "$src" "$dst"
-	chmod "$mode" "$dst"
+	local dir tmp
+	dir="$(dirname "$dst")"
+	mkdir -p "$dir"
+	tmp="$(mktemp "${dst}.new.XXXXXX")"
+	(
+		umask 077
+		cp -f "$src" "$tmp"
+		chmod "$mode" "$tmp"
+		mv -f "$tmp" "$dst"
+	) || { rm -f "$tmp"; return 1; }
 }
 
 [ "$(id -u)" -eq 0 ] || die "must run as root on router"
@@ -65,17 +72,17 @@ install_deps() {
 		kmods="$kmods iptables-mod-nfqueue ipset"
 	fi
 
-	log "Ensuring userspace & optional kernel dependencies via ${mgr}: ip-full ${kmods}"
+	log "Ensuring userspace & optional kernel dependencies via ${mgr}: ip-full ca-bundle ${kmods}"
 	case "$mgr" in
 		apk)
 			apk update >/dev/null 2>&1 || true
-			apk add ip-full || warn "Could not install ip-full automatically."
+			apk add ip-full ca-bundle || warn "Could not install ip-full/ca-bundle automatically."
 			# shellcheck disable=SC2086
 			apk add $kmods || warn "Some kmod packages could not be installed from remote feed (AF_PACKET + nftables fallback will be used automatically)."
 			;;
 		opkg)
 			opkg update >/dev/null 2>&1 || true
-			opkg install ip-full || warn "Could not install ip-full automatically."
+			opkg install ip-full ca-bundle || warn "Could not install ip-full/ca-bundle automatically."
 			# shellcheck disable=SC2086
 			opkg install $kmods || warn "Some kmod packages could not be installed from remote feed (AF_PACKET + nftables fallback will be used automatically)."
 			;;

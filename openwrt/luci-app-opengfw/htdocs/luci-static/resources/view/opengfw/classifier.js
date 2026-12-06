@@ -25,12 +25,6 @@ var callGeoLookup = rpc.declare({
 	expect: {}
 });
 
-var callClassifier = rpc.declare({
-	object: 'opengfw',
-	method: 'classifier',
-	expect: { rules: [], required_analyzers: [] }
-});
-
 function formatSizeMB(bytes) {
 	if (!bytes || bytes <= 0) return '-';
 	return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
@@ -142,8 +136,7 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('opengfw'),
-			callGeoStatus().catch(function() { return {}; }),
-			callClassifier().catch(function() { return { rules: [], required_analyzers: [] }; })
+			callGeoStatus().catch(function() { return {}; })
 		]);
 	},
 
@@ -206,7 +199,7 @@ return view.extend({
 		var header = E('div', {}, [
 			E('h2', {}, _('Layer 2: Programmable Traffic Classifier & GeoIP')),
 			E('div', { 'class': 'cbi-map-descr', 'style': 'margin-bottom:8px;' },
-				_('Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, other). Enable, disable, edit, reorder, or add custom categories freely.')),
+				_('Layer 2 classifies Layer-1 detected protocols together with GeoIP region/category, GeoSite, domain, and CIDR rules into categories (default: circumvention, accelerator, vpn, other). Enable, disable, edit, reorder, or add custom categories freely.')),
 			renderLayerStepper('classifier')
 		]);
 
@@ -214,7 +207,7 @@ return view.extend({
 		var m = new form.Map('opengfw');
 
 		var cs = m.section(form.GridSection, 'classifier_rule', _('Layer 2 Classification Rules (Evaluated in Order)'),
-			_('By default, "circumvention" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, WireGuard/AmneziaWG/WARP) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (IPsec/ESP/GRE, OpenVPN, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier, SOCKS, HTTP CONNECT, SSH) are placed in "other".'));
+			_('By default, "circumvention" matches mainstream proxy/circumvention protocols (VLESS/XUDP, REALITY, Hysteria 2, TUIC/Juicity/MASQUE, AnyTLS, XHTTP, Mieru, Trojan, simple-obfs, Tor, MTProto, DNS Tunnel, FET, UDP-FET, AmneziaWG) and whitelists domestic CN IPs via GeoIP Exclude = cn. Enterprise/mesh VPNs (WireGuard, OpenVPN, IPsec/ESP/GRE, SoftEther, SSTP, AnyConnect, Tailscale, ZeroTier) belong to "vpn", and utility tunnels (SSH, SOCKS, HTTP CONNECT) belong to "other".'));
 		cs.addremove = true;
 		cs.anonymous = false;
 		cs.sortable = true;

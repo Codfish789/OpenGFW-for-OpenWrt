@@ -1,10 +1,43 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Sync multi-WAN policy routing tables whenever a network interface comes up or renews.
+# Sync multi-WAN policy routing tables whenever a relevant network interface changes state.
 
-[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+case "${ACTION:-}" in
+	ifup|ifupdate|ifdown) ;;
+	*) exit 0 ;;
+esac
+
+case "${INTERFACE:-}" in
+	""|loopback|lo) exit 0 ;;
+esac
+
 [ -S "/var/run/opengfw.sock" ] || exit 0
 [ -x "/usr/bin/opengfwd" ] || exit 0
 
-logger -t opengfw "interface ${INTERFACE} (${ACTION}): syncing multi-WAN policy routing tables"
-/usr/bin/opengfwd ctl sync-wan >/dev/null 2>&1 || true
+. /lib/functions.sh
+config_load opengfw
+config_get_bool enabled main enabled 0
+[ "$enabled" -eq 1 ] || exit 0
+config_get_bool routing_enabled main routing_enabled 1
+[ "$routing_enabled" -eq 1 ] || exit 0
+
+HAS_ACTIVE_TARGET=0
+check_target() {
+	local en
+	config_get_bool en "$1" enabled 0
+	[ "$en" -eq 1 ] && HAS_ACTIVE_TARGET=1
+}
+config_foreach check_target wan_target
+[ "$HAS_ACTIVE_TARGET" -eq 1 ] || exit 0
+
+mkdir -p /var/lock
+if command -v flock >/dev/null 2>&1; then
+	(
+		flock -n 9 2>/dev/null || exit 0
+		logger -t opengfw "interface ${INTERFACE} (${ACTION}): syncing multi-WAN policy routing tables"
+		/usr/bin/opengfwd ctl sync-wan >/dev/null 2>&1 || true
+	) 9>/var/lock/opengfw-hotplug.lock
+else
+	logger -t opengfw "interface ${INTERFACE} (${ACTION}): syncing multi-WAN policy routing tables"
+	/usr/bin/opengfwd ctl sync-wan >/dev/null 2>&1 || true
+fi

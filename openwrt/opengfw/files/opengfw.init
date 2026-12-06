@@ -475,9 +475,10 @@ EOF
 }
 
 emit_shield_rule() {
-	local id="$1"
-	local expr_main="$2"
-	local expr_strict="$3"
+	local pass="$1"
+	local id="$2"
+	local expr_main="$3"
+	local expr_strict="$4"
 	local action target strict_suspect
 
 	config_get action "$id" action "off"
@@ -491,56 +492,96 @@ emit_shield_rule() {
 		*) action="off" ;;
 	esac
 
-	if [ "$action" = "off" ]; then
-		# Even when Layer-1 shield overrides are 'off' (default delegating to Layer-2/3),
-		# emit strict_only suspect rules when strict_suspect=1 so global ModeStrict is effective!
-		if [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
-			cat >> "$RULES_FILE" <<EOF
-- name: "shield-${id}-strict"
-  protocol: "${id}"
-  strict_only: true
-  action: "block"
-  log: true
-  expr: '${expr_strict}'
-EOF
-		fi
-		return 0
-	fi
-
 	local yaml_action="$action"
 	if [ "$action" = "audit" ]; then
 		yaml_action=""
 	fi
-
 	local shield_log="true"
 	if [ "$yaml_action" = "allow" ]; then
 		shield_log="false"
 	fi
 
-	cat >> "$RULES_FILE" <<EOF
+	# Pass 1 ("override"): emit active Layer-1 per-protocol overrides BEFORE Layer-2 category_policy
+	# so user overrides in LuCI Layer-1 actually take precedence over Layer-2 category rules.
+	if [ "$pass" = "override" ]; then
+		[ "$action" = "off" ] && return 0
+		cat >> "$RULES_FILE" <<EOF
 - name: "shield-${id}"
   protocol: "${id}"
 EOF
-	[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
-	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
-	cat >> "$RULES_FILE" <<EOF
+		[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
+		[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+		cat >> "$RULES_FILE" <<EOF
   log: ${shield_log}
   expr: '${expr_main}'
 EOF
+		return 0
+	fi
 
-	if [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
+	# Pass 2 ("strict"): emit strict_only suspect heuristics AFTER Layer-2 category_policy.
+	if [ "$pass" = "strict" ] && [ -n "$expr_strict" ] && [ "$strict_suspect" -eq 1 ]; then
+		local strict_act="$yaml_action"
+		if [ "$action" = "off" ]; then
+			strict_act="block"
+		fi
 		cat >> "$RULES_FILE" <<EOF
 - name: "shield-${id}-strict"
   protocol: "${id}"
   strict_only: true
 EOF
-		[ -n "$yaml_action" ] && echo "  action: \"${yaml_action}\"" >> "$RULES_FILE"
-		[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+		[ -n "$strict_act" ] && echo "  action: \"${strict_act}\"" >> "$RULES_FILE"
+		[ "$strict_act" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
 		cat >> "$RULES_FILE" <<EOF
   log: true
   expr: '${expr_strict}'
 EOF
 	fi
+}
+
+emit_all_shields() {
+	local pass="$1"
+	emit_shield_rule "$pass" "game_accel" "game_accel.detected == true" ""
+	emit_shield_rule "$pass" "vless" "vless.detected == true" "vless.suspect == true"
+	emit_shield_rule "$pass" "reality" "reality.detected == true" "reality.suspect == true"
+	emit_shield_rule "$pass" "tuic" "tuic.detected == true" "tuic.suspect == true"
+	emit_shield_rule "$pass" "hysteria2" "hysteria2.detected == true" "hysteria2.suspect == true"
+	emit_shield_rule "$pass" "anytls" "anytls.detected == true" "anytls.suspect == true"
+	emit_shield_rule "$pass" "xhttp" "http?.is_xhttp == true || http?.is_naive_proxy == true" ""
+	emit_shield_rule "$pass" "mieru" "mieru.detected == true" "mieru.suspect == true"
+	emit_shield_rule "$pass" "obfs" "obfs?.detected == true || http?.is_obfs_http == true" ""
+	emit_shield_rule "$pass" "tor" "tor.detected == true" ""
+	emit_shield_rule "$pass" "mtproto" "mtproto.detected == true" ""
+	emit_shield_rule "$pass" "dns_tunnel" "dns.tunnel_detected == true" "dns.tunnel_suspect == true"
+	emit_shield_rule "$pass" "fet" "fet.yes == true" ""
+	emit_shield_rule "$pass" "udp_fet" "udp_fet.yes == true" "udp_fet.suspect == true"
+	emit_shield_rule "$pass" "trojan" "trojan.detected == true" ""
+	emit_shield_rule "$pass" "wireguard" "wireguard.detected == true" ""
+	emit_shield_rule "$pass" "openvpn" "openvpn.detected == true" ""
+	emit_shield_rule "$pass" "ipsec" "ipsec.detected == true" ""
+	emit_shield_rule "$pass" "socks" "socks.detected == true" ""
+	emit_shield_rule "$pass" "http_connect" "http.is_connect == true" ""
+	emit_shield_rule "$pass" "ssh" "ssh.detected == true" ""
+}
+
+confine_path() {
+	local val="$1"
+	local prefix="$2"
+	local suffix="$3"
+	local fallback="$4"
+	case "$val" in
+		*../*|*/..|*/../*|*..*)
+			echo "$fallback"
+			return 0
+			;;
+	esac
+	case "$val" in
+		"${prefix}"*"${suffix}")
+			echo "$val"
+			;;
+		*)
+			echo "$fallback"
+			;;
+	esac
 }
 
 emit_yaml_csv_list() {
@@ -688,13 +729,13 @@ _generate_runtime_configs_locked() {
 		*) custom_rules="/etc/opengfw/custom-rules.yaml" ;;
 	esac
 	bypass_ports="$(sanitize_val "$bypass_ports")"
-	geoip_file="$(sanitize_val "$geoip_file")"
-	geosite_file="$(sanitize_val "$geosite_file")"
+	geoip_file="$(confine_path "$(sanitize_val "$geoip_file")" "/etc/opengfw/" ".dat" "/etc/opengfw/geoip.dat")"
+	geosite_file="$(confine_path "$(sanitize_val "$geosite_file")" "/etc/opengfw/" ".dat" "/etc/opengfw/geosite.dat")"
 	geo_update_interval="$(sanitize_val "$geo_update_interval")"
 	geoip_url="$(sanitize_val "$geoip_url")"
 	geosite_url="$(sanitize_val "$geosite_url")"
-	whitelist_file="$(sanitize_val "$whitelist_file")"
-	blacklist_file="$(sanitize_val "$blacklist_file")"
+	whitelist_file="$(confine_path "$(sanitize_val "$whitelist_file")" "/etc/opengfw/" ".txt" "/etc/opengfw/whitelist.txt")"
+	blacklist_file="$(confine_path "$(sanitize_val "$blacklist_file")" "/etc/opengfw/" ".txt" "/etc/opengfw/blacklist.txt")"
 	# Preserve legitimate special characters (e.g. ';', quotes) in migrated webhook secrets/URLs;
 	# only strip CR/LF control characters.
 	webhook_url="$(printf '%s' "$webhook_url" | tr -d '\r\n\t')"
@@ -702,28 +743,31 @@ _generate_runtime_configs_locked() {
 	syslog_addr="$(sanitize_val "$syslog_addr")"
 
 	# Migrate any legacy UCI webhook_url and webhook_secret into root-only /etc/opengfw/
-	# files (0600) and scrub them from /etc/config/opengfw so read-only LuCI roles can
-	# never read URL tokens or HMAC secrets via UCI or config exports.
+	# files (0600) and scrub them from /etc/config/opengfw ONLY after the file write succeeds.
 	local scrubbed_uci=0
 	if [ -n "$webhook_url" ]; then
 		local wh_u_tmp
-		wh_u_tmp="$(mktemp "${webhook_url_file}.XXXXXX")" && {
-			printf '%s\n' "$webhook_url" > "$wh_u_tmp"
-			chmod 0600 "$wh_u_tmp"
-			mv -f "$wh_u_tmp" "$webhook_url_file"
-		}
-		uci -q delete opengfw.main.webhook_url 2>/dev/null || true
-		scrubbed_uci=1
+		if wh_u_tmp="$(mktemp "${webhook_url_file}.XXXXXX")" &&
+			printf '%s\n' "$webhook_url" > "$wh_u_tmp" &&
+			chmod 0600 "$wh_u_tmp" &&
+			mv -f "$wh_u_tmp" "$webhook_url_file"; then
+			uci -q delete opengfw.main.webhook_url 2>/dev/null || true
+			scrubbed_uci=1
+		else
+			[ -n "${wh_u_tmp:-}" ] && rm -f "$wh_u_tmp" 2>/dev/null || true
+		fi
 	fi
 	if [ -n "$webhook_secret" ]; then
 		local wh_s_tmp
-		wh_s_tmp="$(mktemp "${webhook_secret_file}.XXXXXX")" && {
-			printf '%s\n' "$webhook_secret" > "$wh_s_tmp"
-			chmod 0600 "$wh_s_tmp"
-			mv -f "$wh_s_tmp" "$webhook_secret_file"
-		}
-		uci -q delete opengfw.main.webhook_secret 2>/dev/null || true
-		scrubbed_uci=1
+		if wh_s_tmp="$(mktemp "${webhook_secret_file}.XXXXXX")" &&
+			printf '%s\n' "$webhook_secret" > "$wh_s_tmp" &&
+			chmod 0600 "$wh_s_tmp" &&
+			mv -f "$wh_s_tmp" "$webhook_secret_file"; then
+			uci -q delete opengfw.main.webhook_secret 2>/dev/null || true
+			scrubbed_uci=1
+		else
+			[ -n "${wh_s_tmp:-}" ] && rm -f "$wh_s_tmp" 2>/dev/null || true
+		fi
 	fi
 	if [ "$scrubbed_uci" -eq 1 ]; then
 		uci -q commit opengfw 2>/dev/null || true
@@ -838,12 +882,25 @@ EOF
 	config_get ml_osr ml osr_threshold "2.50"
 	config_get ml_qwm ml queue_high_watermark "0.75"
 	ml_mode="$(sanitize_val "$ml_mode")"
+	case "$ml_mode" in off|streaming|realtime|hybrid) ;; *) ml_mode="off" ;; esac
 	ml_tier="$(sanitize_val "$ml_tier")"
+	case "$ml_tier" in auto|m1|m2|m3|m4|M1|M2|M3|M4) ;; *) ml_tier="auto" ;; esac
 	ml_escalate="$(sanitize_val "$ml_escalate")"
+	case "$ml_escalate" in gray_only|mid_and_gray|never) ;; *) ml_escalate="gray_only" ;; esac
 	ml_block_scope="$(sanitize_val "$ml_block_scope")"
+	case "$ml_block_scope" in flow|ip) ;; *) ml_block_scope="flow" ;; esac
 	ml_sock="$(sanitize_val "$ml_sock")"
-	ml_model="$(sanitize_val "$ml_model")"
-	ml_pubkey="$(sanitize_val "$ml_pubkey")"
+	case "$ml_sock" in
+		/var/run/opengfw-ml.sock) ;;
+		/var/run/opengfw-ml/*.sock)
+			case "$ml_sock" in
+				*..*|*/active/*|*/releases/*) ml_sock="/var/run/opengfw-ml.sock" ;;
+			esac
+			;;
+		*) ml_sock="/var/run/opengfw-ml.sock" ;;
+	esac
+	ml_model="$(confine_path "$(sanitize_val "$ml_model")" "/etc/opengfw/models/" "" "/etc/opengfw/models/opengfw_model.ogml2")"
+	ml_pubkey="$(confine_path "$(sanitize_val "$ml_pubkey")" "/etc/opengfw/models/" "" "/etc/opengfw/models/opengfw_ml_pub.pem")"
 	ml_rt_timeout="$(sanitize_val "$ml_rt_timeout")"
 	ml_er_rate="$(sanitize_float "$ml_er_rate" "0.05")"
 	ml_min_prob="$(sanitize_float "$ml_min_prob" "0.90")"
@@ -911,6 +968,10 @@ EOF
 	config_foreach append_device_rule device_policy
 	config_foreach append_domain_rule domain_rule
 
+	# Layer 1 Per-Protocol Direct Overrides (evaluated BEFORE Layer-2 category policies so
+	# explicit overrides configured on LuCI Layer-1 are never shadowed by category_policy).
+	emit_all_shields "override"
+
 	# Layer 2 Classification -> Layer 3 Default Routing / Enforcement (supports default + user-defined categories)
 	CAT_POLICY_COUNT=0
 	config_foreach append_category_policy category_policy
@@ -921,28 +982,8 @@ EOF
 		emit_category_rule "other" "audit" "wan2"
 	fi
 
-	# Layer 1 Per-Protocol Shield Rules (granular overrides & Strict-mode suspect heuristics)
-	emit_shield_rule "game_accel" "game_accel.detected == true" ""
-	emit_shield_rule "vless" "vless.detected == true" "vless.suspect == true"
-	emit_shield_rule "reality" "reality.detected == true" "reality.suspect == true"
-	emit_shield_rule "tuic" "tuic.detected == true" "tuic.suspect == true"
-	emit_shield_rule "hysteria2" "hysteria2.detected == true" "hysteria2.suspect == true"
-	emit_shield_rule "anytls" "anytls.detected == true" "anytls.suspect == true"
-	emit_shield_rule "xhttp" "http?.is_xhttp == true || http?.is_naive_proxy == true" ""
-	emit_shield_rule "mieru" "mieru.detected == true" "mieru.suspect == true"
-	emit_shield_rule "obfs" "obfs?.detected == true || http?.is_obfs_http == true" ""
-	emit_shield_rule "tor" "tor.detected == true" ""
-	emit_shield_rule "mtproto" "mtproto.detected == true" ""
-	emit_shield_rule "dns_tunnel" "dns.tunnel_detected == true" "dns.tunnel_suspect == true"
-	emit_shield_rule "fet" "fet.yes == true" ""
-	emit_shield_rule "udp_fet" "udp_fet.yes == true" "udp_fet.suspect == true"
-	emit_shield_rule "trojan" "trojan.detected == true" ""
-	emit_shield_rule "wireguard" "wireguard.detected == true" ""
-	emit_shield_rule "openvpn" "openvpn.detected == true" ""
-	emit_shield_rule "ipsec" "ipsec.detected == true" ""
-	emit_shield_rule "socks" "socks.detected == true" ""
-	emit_shield_rule "http_connect" "http.is_connect == true" ""
-	emit_shield_rule "ssh" "ssh.detected == true" ""
+	# Layer 1 Strict-Mode Suspect Heuristics (strict_only: true)
+	emit_all_shields "strict"
 
 	if [ -f "$custom_rules" ] && grep -q '^[[:space:]]*-' "$custom_rules" 2>/dev/null; then
 		echo "" >> "$RULES_FILE"
@@ -1003,6 +1044,15 @@ start_service() {
 
 stop_service() {
 	[ -x "$FW_HELPER" ] && "$FW_HELPER" clear
+	# Clean up orphaned OpenGFW kernel tables & stale control socket if opengfwd exited abruptly.
+	if ! pidof opengfwd >/dev/null 2>&1; then
+		if command -v nft >/dev/null 2>&1; then
+			for tbl in opengfw_dpi opengfw_block opengfw_pbr; do
+				nft delete table inet "$tbl" 2>/dev/null || true
+			done
+		fi
+		[ -S "/var/run/opengfw.sock" ] && rm -f "/var/run/opengfw.sock" 2>/dev/null || true
+	fi
 }
 
 reload_service() {

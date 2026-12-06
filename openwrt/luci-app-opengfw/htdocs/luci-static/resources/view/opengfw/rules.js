@@ -76,9 +76,20 @@ var callServiceAction = rpc.declare({
 
 return view.extend({
 	load: function() {
+		function readCustomRulesSafe() {
+			return fs.read_direct(CUSTOM_RULES_PATH).then(function(txt) {
+				return { ok: true, text: txt || '', err: '' };
+			}).catch(function(err) {
+				var msg = String((err && err.message) || err || '');
+				if (/not found|ENOENT|No such file/i.test(msg)) {
+					return { ok: true, text: '', err: '' };
+				}
+				return { ok: false, text: '', err: msg || _('Failed to read custom rules file') };
+			});
+		}
 		return Promise.all([
 			uci.load('opengfw'),
-			fs.read(CUSTOM_RULES_PATH).catch(function() { return ''; }),
+			readCustomRulesSafe(),
 			callClients().catch(function() { return []; }),
 			callGeoStatus().catch(function() { return {}; }),
 			callWebhookSecretStatus().catch(function() { return { configured: false }; })
@@ -86,17 +97,21 @@ return view.extend({
 	},
 
 	render: function(data) {
-		var customYaml = data[1] || '';
+		var customFile = data[1] || { ok: true, text: '', err: '' };
+		var customYaml = customFile.text || '';
 		var clients = Array.isArray(data[2]) ? data[2] : [];
 		var geoStats = data[3] || {};
 		var webhookSecretConfigured = !!(data[4] && data[4].configured);
 		var webhookUrlConfigured = !!(data[4] && data[4].url_configured);
+		function safeOptLabel(s) {
+			return String(s || '').replace(/[<>&"']/g, '');
+		}
 		var wanTargets = [];
 		uci.sections('opengfw', 'wan_target', function(s) {
-			var nm = s.name || s['.name'];
+			var nm = safeOptLabel(s.name || s['.name']);
 			var lbl = nm;
-			if (s.gateway) lbl += ' (IP: ' + s.gateway + ')';
-			else if (s.interface) lbl += ' (WAN: ' + s.interface + ')';
+			if (s.gateway) lbl += ' (IP: ' + safeOptLabel(s.gateway) + ')';
+			else if (s.interface) lbl += ' (WAN: ' + safeOptLabel(s.interface) + ')';
 			wanTargets.push([nm, lbl]);
 		});
 		if (wanTargets.length === 0) wanTargets.push(['wan2', 'wan2']);
@@ -167,10 +182,34 @@ return view.extend({
 		o.cfgvalue = function() { return ''; };
 		o.write = function(section_id, val) {
 			if (val && val.length > 0) {
-				return callSetWebhookUrl(val);
+				return callSetWebhookUrl(val).then(function(res) {
+					if (res && res.error) {
+						ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+						throw new Error(String(res.error));
+					}
+					if (res && res.warning) {
+						ui.addNotification(null, E('p', {}, [ String(res.warning) ]), 'warning');
+					}
+				});
 			}
 		};
 		o.remove = function() {};
+
+		if (webhookUrlConfigured) {
+			var clrUrl = g.option(form.Button, '_clear_webhook_url', _('Clear Saved Webhook URL'));
+			clrUrl.depends('notify_enabled', '1');
+			clrUrl.inputstyle = 'reset';
+			clrUrl.inputtitle = _('Clear Webhook URL');
+			clrUrl.onclick = function() {
+				return callSetWebhookUrl('').then(function(res) {
+					if (res && res.error) {
+						ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+					} else {
+						ui.addNotification(null, E('p', {}, [ _('Cleared saved Webhook URL.') ]));
+					}
+				});
+			};
+		}
 
 		o = g.option(form.Value, '_webhook_secret_writeonly', _('Webhook HMAC-SHA256 Secret (Optional)'),
 			_('Stored strictly in root-only /etc/opengfw/webhook.secret (0600), never exposed via UCI or read-only exports. Leave blank to keep current secret.'));
@@ -180,10 +219,34 @@ return view.extend({
 		o.cfgvalue = function() { return ''; };
 		o.write = function(section_id, val) {
 			if (val && val.length > 0) {
-				return callSetWebhookSecret(val);
+				return callSetWebhookSecret(val).then(function(res) {
+					if (res && res.error) {
+						ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+						throw new Error(String(res.error));
+					}
+					if (res && res.warning) {
+						ui.addNotification(null, E('p', {}, [ String(res.warning) ]), 'warning');
+					}
+				});
 			}
 		};
 		o.remove = function() {};
+
+		if (webhookSecretConfigured) {
+			var clrSec = g.option(form.Button, '_clear_webhook_secret', _('Clear Saved Webhook Secret'));
+			clrSec.depends('notify_enabled', '1');
+			clrSec.inputstyle = 'reset';
+			clrSec.inputtitle = _('Clear Webhook Secret');
+			clrSec.onclick = function() {
+				return callSetWebhookSecret('').then(function(res) {
+					if (res && res.error) {
+						ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
+					} else {
+						ui.addNotification(null, E('p', {}, [ _('Cleared saved Webhook Secret.') ]));
+					}
+				});
+			};
+		}
 
 		o = g.option(form.Value, 'syslog_addr', _('Remote Syslog SIEM Server (UDP host:514)'));
 		o.depends('notify_enabled', '1');
@@ -204,7 +267,8 @@ return view.extend({
 		o.default = 'any';
 		o.placeholder = 'any, 192.168.1.50 or 192.168.1.0/24';
 		clients.forEach(function(c) {
-			var lbl = c.ip + (c.hostname ? ' (' + c.hostname + ')' : '') + (c.online ? ' [' + _('Online') + ']' : '');
+			var safeHost = safeOptLabel(c.hostname);
+			var lbl = String(c.ip || '') + (safeHost ? ' (' + safeHost + ')' : '') + (c.online ? ' [' + _('Online') + ']' : '');
 			o.value(c.ip, lbl);
 		});
 
@@ -216,7 +280,7 @@ return view.extend({
 		o.value('other', _('Other Tunnel (other)'));
 		var seenCats = { all: true, circumvention: true, accelerator: true, vpn: true, other: true };
 		uci.sections('opengfw', 'classifier_rule', function(s) {
-			var c = (s.category || '').trim();
+			var c = safeOptLabel((s.category || '').trim());
 			if (c && !seenCats[c]) {
 				seenCats[c] = true;
 				o.value(c, c);
@@ -373,12 +437,17 @@ return view.extend({
 				E('select', { 'id': 'sim-hint', 'class': 'cbi-input-select', 'style': 'width:155px;' }, [
 					E('option', { 'value': '' }, _('No Proto Hint')),
 					E('option', { 'value': 'game_accel' }, _('Game Accelerator')),
+					E('option', { 'value': 'vless' }, 'VLESS / XUDP / Vision'),
 					E('option', { 'value': 'reality' }, 'VLESS+REALITY'),
 					E('option', { 'value': 'hysteria2' }, 'Hysteria 2'),
 					E('option', { 'value': 'tuic' }, 'TUIC v5'),
 					E('option', { 'value': 'anytls' }, 'AnyTLS'),
 					E('option', { 'value': 'xhttp' }, 'XHTTP'),
 					E('option', { 'value': 'mieru' }, 'Mieru'),
+					E('option', { 'value': 'obfs' }, 'simple-obfs / Snell'),
+					E('option', { 'value': 'tor' }, 'Tor'),
+					E('option', { 'value': 'mtproto' }, 'MTProto Proxy'),
+					E('option', { 'value': 'dns_tunnel' }, 'DNS Tunnel'),
 					E('option', { 'value': 'fet' }, 'TCP FET'),
 					E('option', { 'value': 'udp_fet' }, 'UDP FET'),
 					E('option', { 'value': 'trojan' }, 'Trojan'),
@@ -458,16 +527,20 @@ return view.extend({
 		var yamlArea = E('textarea', {
 			'id': 'opengfw-custom-yaml',
 			'rows': '12',
+			'disabled': !customFile.ok ? 'disabled' : null,
 			'style': 'width:100%; font-family:monospace; font-size:13px;'
 		}, [ String(customYaml || '') ]);
 
 		var yamlBox = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [ _('Custom YAML Rules') + ' (' + CUSTOM_RULES_PATH + ')' ]),
+			!customFile.ok ? E('div', { 'style': 'color:#c62828; font-size:12px; margin-bottom:6px;' }, [ _('Failed to load custom rules (save disabled to prevent data loss): ') + String(customFile.err) ]) : '',
 			yamlArea,
 			E('div', { 'style': 'margin-top:8px; display:flex; gap:8px; flex-wrap:wrap;' }, [
 				E('button', {
 					'class': 'cbi-button cbi-button-save',
+					'disabled': !customFile.ok ? 'disabled' : null,
 					'click': function() {
+						if (!customFile.ok) return;
 						var text = document.getElementById('opengfw-custom-yaml').value;
 						return callImportCustomRules(text).then(function(res) {
 							if (res && res.error) {

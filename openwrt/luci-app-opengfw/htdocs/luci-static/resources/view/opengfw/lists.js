@@ -110,10 +110,21 @@ function renderSummary(geo, dynEntries, autoEntries) {
 
 return view.extend({
 	load: function() {
+		function readFileSafe(path) {
+			return fs.read_direct(path).then(function(txt) {
+				return { ok: true, text: txt || '', err: '' };
+			}).catch(function(err) {
+				var msg = String((err && err.message) || err || '');
+				if (/not found|ENOENT|No such file/i.test(msg)) {
+					return { ok: true, text: '', err: '' };
+				}
+				return { ok: false, text: '', err: msg || _('Failed to read file') };
+			});
+		}
 		return Promise.all([
 			uci.load('opengfw'),
-			fs.read(WHITELIST_PATH).catch(function() { return ''; }),
-			fs.read(BLACKLIST_PATH).catch(function() { return ''; }),
+			readFileSafe(WHITELIST_PATH),
+			readFileSafe(BLACKLIST_PATH),
 			callClients().catch(function() { return []; }),
 			callGeoStatus().catch(function() { return {}; }),
 			callBlocklist().catch(function() { return []; }),
@@ -122,12 +133,19 @@ return view.extend({
 	},
 
 	render: function(data) {
-		var wlText = data[1] || '';
-		var blText = data[2] || '';
+		var wlFile = data[1] || { ok: true, text: '', err: '' };
+		var blFile = data[2] || { ok: true, text: '', err: '' };
+		var wlText = wlFile.text || '';
+		var blText = blFile.text || '';
 		var clients = Array.isArray(data[3]) ? data[3] : [];
 		var geoStats = data[4] || {};
 		var dynEntries = Array.isArray(data[5]) ? data[5] : [];
 		var autoEntries = Array.isArray(data[6]) ? data[6] : [];
+
+		function reloadUCICache() {
+			uci.unload('opengfw');
+			return uci.load('opengfw').catch(function() {});
+		}
 
 		function renderAutoTable(entries) {
 			var rows = [
@@ -171,6 +189,7 @@ return view.extend({
 												? _('Added %s to persistent Whitelist and reloaded.').format(String(item.ip || ''))
 												: _('Added %s to persistent Blacklist and reloaded.').format(String(item.ip || ''));
 											ui.addNotification(null, E('p', {}, [ msg ]));
+											reloadUCICache();
 											refreshLive();
 										}
 									});
@@ -227,6 +246,7 @@ return view.extend({
 											ui.addNotification(null, E('p', {}, [ String(res.error) ]), 'error');
 										} else {
 											ui.addNotification(null, E('p', {}, [ _('Added %s to persistent Blacklist and reloaded.').format(String(item.ip || '')) ]));
+											reloadUCICache();
 											refreshLive();
 										}
 									});
@@ -317,6 +337,7 @@ return view.extend({
 								document.getElementById('qa-entry').value = '';
 								document.getElementById('qa-note').value = '';
 								ui.addNotification(null, E('p', {}, [ _('Added %s to persistent Whitelist and reloaded.').format(entry) ]));
+								reloadUCICache();
 								refreshLive();
 							}
 						});
@@ -336,6 +357,7 @@ return view.extend({
 								document.getElementById('qa-entry').value = '';
 								document.getElementById('qa-note').value = '';
 								ui.addNotification(null, E('p', {}, [ _('Added %s to persistent Blacklist and reloaded.').format(entry) ]));
+								reloadUCICache();
 								refreshLive();
 							}
 						});
@@ -361,7 +383,8 @@ return view.extend({
 			o.rmempty = false;
 			if (withClients) {
 				clients.forEach(function(c) {
-					var lbl = c.ip + (c.hostname ? ' (' + c.hostname + ')' : '') + (c.online ? ' [' + _('Online') + ']' : '');
+					var safeHost = String(c.hostname || '').replace(/[<>&"']/g, '');
+					var lbl = String(c.ip || '') + (safeHost ? ' (' + safeHost + ')' : '') + (c.online ? ' [' + _('Online') + ']' : '');
 					o.value(c.ip, lbl);
 				});
 			}
@@ -389,15 +412,19 @@ return view.extend({
 			E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px;' }, [
 				E('div', {}, [
 					E('h4', { 'style': 'margin:4px 0 6px; color:#2e7d32;' }, _('Whitelist File') + ' (' + WHITELIST_PATH + ')'),
+					!wlFile.ok ? E('div', { 'style': 'color:#c62828; font-size:12px; margin-bottom:6px;' }, [ _('Failed to load file (save disabled to prevent data loss): ') + String(wlFile.err) ]) : '',
 					E('textarea', {
 						'id': 'opengfw-whitelist-txt',
 						'rows': '10',
+						'disabled': !wlFile.ok ? 'disabled' : null,
 						'style': 'width:100%; font-family:monospace; font-size:13px;'
 					}, [ String(wlText || '') ]),
 					E('div', { 'style': 'margin-top:6px;' }, [
 						E('button', {
 							'class': 'cbi-button cbi-button-positive',
+							'disabled': !wlFile.ok ? 'disabled' : null,
 							'click': function() {
+								if (!wlFile.ok) return;
 								var content = document.getElementById('opengfw-whitelist-txt').value;
 								return callSaveAccessList('whitelist', content).then(function(res) {
 									if (res && res.error) {
@@ -413,15 +440,19 @@ return view.extend({
 				]),
 				E('div', {}, [
 					E('h4', { 'style': 'margin:4px 0 6px; color:#c62828;' }, [ _('Blacklist File') + ' (' + BLACKLIST_PATH + ')' ]),
+					!blFile.ok ? E('div', { 'style': 'color:#c62828; font-size:12px; margin-bottom:6px;' }, [ _('Failed to load file (save disabled to prevent data loss): ') + String(blFile.err) ]) : '',
 					E('textarea', {
 						'id': 'opengfw-blacklist-txt',
 						'rows': '10',
+						'disabled': !blFile.ok ? 'disabled' : null,
 						'style': 'width:100%; font-family:monospace; font-size:13px;'
 					}, [ String(blText || '') ]),
 					E('div', { 'style': 'margin-top:6px;' }, [
 						E('button', {
 							'class': 'cbi-button cbi-button-negative',
+							'disabled': !blFile.ok ? 'disabled' : null,
 							'click': function() {
+								if (!blFile.ok) return;
 								var content = document.getElementById('opengfw-blacklist-txt').value;
 								return callSaveAccessList('blacklist', content).then(function(res) {
 									if (res && res.error) {
