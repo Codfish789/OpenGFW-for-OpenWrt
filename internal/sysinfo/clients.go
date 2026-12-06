@@ -60,6 +60,22 @@ func DiscoverLANClients(dhcpPaths []string, arpPath string) []LANClient {
 	return out
 }
 
+func sanitizeHostname(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "*" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw) && b.Len() < 63; i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 func parseDHCPLeasesFile(path string, dst map[string]*LANClient) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -69,9 +85,6 @@ func parseDHCPLeasesFile(path string, dst map[string]*LANClient) {
 
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		if len(dst) >= maxDiscoveredClients {
-			return
-		}
 		// dnsmasq format: <expiry> <mac> <ip> <hostname> [client-id]
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 4 {
@@ -83,12 +96,12 @@ func parseDHCPLeasesFile(path string, dst map[string]*LANClient) {
 			continue
 		}
 		ipStr := ip.String()
-		host := strings.TrimSpace(fields[3])
-		if host == "*" {
-			host = ""
-		}
+		host := sanitizeHostname(fields[3])
 		c, ok := dst[ipStr]
 		if !ok {
+			if len(dst) >= maxDiscoveredClients {
+				continue
+			}
 			c = &LANClient{IP: ipStr}
 			dst[ipStr] = c
 		}
@@ -118,9 +131,6 @@ func parseARPTableFile(path string, dst map[string]*LANClient) {
 				continue
 			}
 		}
-		if len(dst) >= maxDiscoveredClients {
-			return
-		}
 		// /proc/net/arp format: IP HWtype Flags HWaddress Mask Device
 		fields := strings.Fields(line)
 		if len(fields) < 6 {
@@ -140,6 +150,9 @@ func parseARPTableFile(path string, dst map[string]*LANClient) {
 		ipStr := ip.String()
 		c, ok := dst[ipStr]
 		if !ok {
+			if len(dst) >= maxDiscoveredClients {
+				continue
+			}
 			c = &LANClient{IP: ipStr}
 			dst[ipStr] = c
 		}

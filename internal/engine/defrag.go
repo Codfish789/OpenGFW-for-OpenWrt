@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"sort"
@@ -11,6 +12,14 @@ import (
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+)
+
+type defragStatus uint8
+
+const (
+	defragPending defragStatus = iota
+	defragComplete
+	defragMalformed
 )
 
 const (
@@ -121,13 +130,8 @@ func isIPFragmentRaw(raw []byte) bool {
 		off := 40
 		for hops := 0; hops < 16; hops++ {
 			switch next {
-			case 44: // IPv6 Fragment Header
-				if len(raw) < off+8 {
-					return false
-				}
-				fragField := binary.BigEndian.Uint16(raw[off+2 : off+4])
-				// Fragment offset (top 13 bits) or M flag (bit 0).
-				return (fragField & 0xFFF9) != 0
+			case 44: // IPv6 Fragment Header (including RFC 6946 atomic fragments with offset=0, M=0)
+				return true
 			case 0, 43, 60, 135: // Hop-by-Hop, Routing, DestOpts, Mobility
 				if len(raw) < off+2 {
 					return false
@@ -205,8 +209,15 @@ func (r *ipFragReassembler) Sweep(now time.Time) {
 // once all fragments have arrived without overlaps. Returns (nil, false) if still waiting
 // for remaining fragments or if the fragment is malformed/overlapping.
 func (r *ipFragReassembler) ReassembleRaw(raw []byte, now time.Time) ([]byte, bool) {
+	out, st := r.ReassembleRawStatus(raw, now)
+	return out, st == defragComplete
+}
+
+// ReassembleRawStatus distinguishes pending legitimate fragments from RFC 5722 overlapping
+// or malformed fragments so inline dataplanes can drop evasion attacks rather than failing open.
+func (r *ipFragReassembler) ReassembleRawStatus(raw []byte, now time.Time) ([]byte, defragStatus) {
 	if len(raw) < 20 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	switch raw[0] >> 4 {
 	case 4:
@@ -214,31 +225,31 @@ func (r *ipFragReassembler) ReassembleRaw(raw []byte, now time.Time) ([]byte, bo
 	case 6:
 		return r.reassembleIPv6(raw, now)
 	default:
-		return nil, false
+		return nil, defragMalformed
 	}
 }
 
-func (r *ipFragReassembler) reassembleIPv4(raw []byte, now time.Time) ([]byte, bool) {
+func (r *ipFragReassembler) reassembleIPv4(raw []byte, now time.Time) ([]byte, defragStatus) {
 	ihl := int(raw[0]&0x0F) * 4
 	if ihl < 20 || len(raw) < ihl {
-		return nil, false
+		return nil, defragMalformed
 	}
 	totalLen := int(binary.BigEndian.Uint16(raw[2:4]))
 	if totalLen < ihl || totalLen > len(raw) {
-		return nil, false
+		return nil, defragMalformed
 	}
 	fragField := binary.BigEndian.Uint16(raw[6:8])
 	moreFrags := (fragField & 0x2000) != 0
 	fragOffset := int(fragField&0x1FFF) * 8
 	payload := raw[ihl:totalLen]
 	if len(payload) == 0 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	if moreFrags && (len(payload)%8) != 0 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	if fragOffset+len(payload) > defragMaxDatagramSize {
-		return nil, false
+		return nil, defragMalformed
 	}
 
 	var key fragKey
@@ -252,16 +263,16 @@ func (r *ipFragReassembler) reassembleIPv4(raw []byte, now time.Time) ([]byte, b
 	if fragOffset == 0 {
 		firstHdr = append([]byte(nil), raw[:ihl]...)
 	}
-	assembled, ok := r.insertPiece(key, fragOffset, payload, moreFrags, firstHdr, raw[9], 0, now)
-	if !ok {
-		return nil, false
+	assembled, status := r.insertPiece(key, fragOffset, payload, moreFrags, firstHdr, raw[9], 0, now)
+	if status != defragComplete {
+		return nil, status
 	}
 	if len(assembled.firstHeader) < 20 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	outLen := len(assembled.firstHeader) + len(assembled.payload)
 	if outLen > 65535 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	out := make([]byte, outLen)
 	copy(out, assembled.firstHeader)
@@ -270,16 +281,16 @@ func (r *ipFragReassembler) reassembleIPv4(raw []byte, now time.Time) ([]byte, b
 	out[6] &= 0x40 // preserve DF only; clear MF and fragment offset
 	out[7] = 0
 	binary.BigEndian.PutUint16(out[10:12], computeIPv4HeaderChecksum(out[:len(assembled.firstHeader)]))
-	return out, true
+	return out, defragComplete
 }
 
-func (r *ipFragReassembler) reassembleIPv6(raw []byte, now time.Time) ([]byte, bool) {
+func (r *ipFragReassembler) reassembleIPv6(raw []byte, now time.Time) ([]byte, defragStatus) {
 	if len(raw) < 40 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	pLen := int(binary.BigEndian.Uint16(raw[4:6]))
-	if 40+pLen > len(raw) {
-		return nil, false
+	if pLen == 0 || 40+pLen > len(raw) {
+		return nil, defragMalformed
 	}
 	raw = raw[:40+pLen]
 
@@ -294,30 +305,30 @@ func (r *ipFragReassembler) reassembleIPv6(raw []byte, now time.Time) ([]byte, b
 		switch next {
 		case 0, 43, 60, 135:
 			if len(raw) < off+2 {
-				return nil, false
+				return nil, defragMalformed
 			}
 			hdrLen := (int(raw[off+1]) + 1) * 8
 			if len(raw) < off+hdrLen {
-				return nil, false
+				return nil, defragMalformed
 			}
 			next = raw[off]
 			off += hdrLen
 		case 51:
 			if len(raw) < off+2 {
-				return nil, false
+				return nil, defragMalformed
 			}
 			hdrLen := (int(raw[off+1]) + 2) * 4
 			if len(raw) < off+hdrLen {
-				return nil, false
+				return nil, defragMalformed
 			}
 			next = raw[off]
 			off += hdrLen
 		default:
-			return nil, false
+			return nil, defragMalformed
 		}
 	}
 	if !foundFrag || len(raw) < off+8 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	innerNext := raw[off]
 	fragField := binary.BigEndian.Uint16(raw[off+2 : off+4])
@@ -326,13 +337,27 @@ func (r *ipFragReassembler) reassembleIPv6(raw []byte, now time.Time) ([]byte, b
 	fragID := binary.BigEndian.Uint32(raw[off+4 : off+8])
 	payload := raw[off+8:]
 	if len(payload) == 0 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	if moreFrags && (len(payload)%8) != 0 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	if fragOffset+len(payload) > defragMaxDatagramSize {
-		return nil, false
+		return nil, defragMalformed
+	}
+
+	// RFC 6946 atomic fragment (offset=0, M=0): strip Fragment Header directly without table state.
+	if fragOffset == 0 && !moreFrags {
+		if len(payload) > 65535 {
+			return nil, defragMalformed
+		}
+		out := make([]byte, 40+len(payload))
+		copy(out[:40], raw[:40])
+		binary.BigEndian.PutUint16(out[4:6], uint16(len(payload)))
+		out[6] = innerNext
+		out[7] = raw[7]
+		copy(out[40:], payload)
+		return out, defragComplete
 	}
 
 	var key fragKey
@@ -346,12 +371,12 @@ func (r *ipFragReassembler) reassembleIPv6(raw []byte, now time.Time) ([]byte, b
 	if fragOffset == 0 {
 		firstHdr = append([]byte(nil), raw[:40]...)
 	}
-	assembled, ok := r.insertPiece(key, fragOffset, payload, moreFrags, firstHdr, innerNext, raw[7], now)
-	if !ok {
-		return nil, false
+	assembled, status := r.insertPiece(key, fragOffset, payload, moreFrags, firstHdr, innerNext, raw[7], now)
+	if status != defragComplete {
+		return nil, status
 	}
 	if len(assembled.firstHeader) != 40 || len(assembled.payload) > 65535 {
-		return nil, false
+		return nil, defragMalformed
 	}
 	out := make([]byte, 40+len(assembled.payload))
 	copy(out[:40], assembled.firstHeader)
@@ -359,7 +384,7 @@ func (r *ipFragReassembler) reassembleIPv6(raw []byte, now time.Time) ([]byte, b
 	out[6] = assembled.nextHeader
 	out[7] = assembled.hopLimit
 	copy(out[40:], assembled.payload)
-	return out, true
+	return out, defragComplete
 }
 
 type assembledResult struct {
@@ -378,7 +403,7 @@ func (r *ipFragReassembler) insertPiece(
 	nextHdr uint8,
 	hopLimit uint8,
 	now time.Time,
-) (assembledResult, bool) {
+) (assembledResult, defragStatus) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -414,20 +439,25 @@ func (r *ipFragReassembler) insertPiece(
 	}
 	if len(asm.pieces) >= defragMaxFragsPerFlow {
 		delete(r.flows, key)
-		return assembledResult{}, false
+		return assembledResult{}, defragMalformed
 	}
 
 	pieceEnd := offset + len(payload)
-	// RFC 5722: reject overlapping fragments cleanly to defeat fragment-overlap DPI evasion.
+	// RFC 5722: reject overlapping fragments (and content-divergent duplicates) cleanly
+	// to defeat fragment-overlap DPI evasion.
 	for _, p := range asm.pieces {
 		pEnd := p.offset + len(p.data)
 		if offset == p.offset && len(payload) == len(p.data) {
-			// Exact duplicate retransmission — ignore without failing.
-			return assembledResult{}, false
+			if bytes.Equal(payload, p.data) {
+				// Exact byte-identical retransmission — ignore without failing.
+				return assembledResult{}, defragPending
+			}
+			delete(r.flows, key)
+			return assembledResult{}, defragMalformed
 		}
 		if offset < pEnd && p.offset < pieceEnd {
 			delete(r.flows, key)
-			return assembledResult{}, false
+			return assembledResult{}, defragMalformed
 		}
 	}
 
@@ -443,12 +473,12 @@ func (r *ipFragReassembler) insertPiece(
 	if !moreFrags {
 		if asm.totalLen >= 0 && asm.totalLen != pieceEnd {
 			delete(r.flows, key)
-			return assembledResult{}, false
+			return assembledResult{}, defragMalformed
 		}
 		asm.totalLen = pieceEnd
 	}
 	if asm.totalLen < 0 || len(asm.firstHeader) == 0 {
-		return assembledResult{}, false
+		return assembledResult{}, defragPending
 	}
 
 	// Check if pieces cover [0, asm.totalLen) contiguously.
@@ -456,12 +486,12 @@ func (r *ipFragReassembler) insertPiece(
 	cursor := 0
 	for _, p := range asm.pieces {
 		if p.offset != cursor {
-			return assembledResult{}, false
+			return assembledResult{}, defragPending
 		}
 		cursor += len(p.data)
 	}
 	if cursor != asm.totalLen {
-		return assembledResult{}, false
+		return assembledResult{}, defragPending
 	}
 
 	out := make([]byte, asm.totalLen)
@@ -475,7 +505,7 @@ func (r *ipFragReassembler) insertPiece(
 		payload:     out,
 	}
 	delete(r.flows, key)
-	return res, true
+	return res, defragComplete
 }
 
 // ipKeyString formats a canonical IP map key for O(1) blast-radius counting.

@@ -20,11 +20,12 @@ type nftSetOperator interface {
 }
 
 type blockedFlowRecord struct {
-	setName    string
-	keyBytes   []byte
-	cliDelete  string
-	remoteKey  string
-	expiresAt  time.Time
+	setName         string
+	keyBytes        []byte
+	cliDelete       string
+	remoteKey       string
+	refreshAt       time.Time
+	kernelExpiresAt time.Time
 }
 
 // afFlowEnforcer enforces AF_PACKET verdicts strictly within the requested scope:
@@ -49,6 +50,7 @@ type afFlowEnforcer struct {
 	blockedIPs     map[string]time.Time
 	blockedFlows   map[CanonicalFlowKey]blockedFlowRecord
 	flowsByRemote  map[string]map[CanonicalFlowKey]struct{}
+	rerouteSeen    map[CanonicalFlowKey]time.Time
 	onBlock        func(net.IP, time.Duration)
 }
 
@@ -65,6 +67,7 @@ func newAFFlowEnforcer(useNFT, rst bool, localNets []*net.IPNet, op nftSetOperat
 		blockedIPs:    make(map[string]time.Time, 256),
 		blockedFlows:  make(map[CanonicalFlowKey]blockedFlowRecord, 512),
 		flowsByRemote: make(map[string]map[CanonicalFlowKey]struct{}, 256),
+		rerouteSeen:   make(map[CanonicalFlowKey]time.Time, 64),
 	}
 }
 
@@ -178,12 +181,40 @@ func (e *afFlowEnforcer) EnforceRerouteReset(meta ParsedPacketMeta) error {
 	if !ok {
 		return fmt.Errorf("%w: invalid 4-tuple for reroute reset", ErrUnsupportedEnforcementScope)
 	}
+	now := time.Now()
+	fk, okKey := CanonicalFlowKeyFromEndpoints(clientIP, remoteIP, 6, clientPort, remotePort)
+	if okKey {
+		e.mu.Lock()
+		if exp, seen := e.rerouteSeen[fk]; seen && now.Before(exp) {
+			e.mu.Unlock()
+			return nil
+		}
+		e.mu.Unlock()
+	}
 	setName := "reroute_rst_v4"
 	if isV6 {
 		setName = "reroute_rst_v6"
 	}
 	cliElem := fmt.Sprintf("{ %s . %s . %d . %d timeout 3s }", clientIP.String(), remoteIP.String(), clientPort, remotePort)
-	return e.op.MutateElement(setName, keyBytes, cliElem, 3*time.Second, true)
+	if err := e.op.MutateElement(setName, keyBytes, cliElem, 3*time.Second, true); err != nil {
+		return err
+	}
+	if okKey {
+		e.mu.Lock()
+		if len(e.rerouteSeen) >= 2048 {
+			for k, exp := range e.rerouteSeen {
+				if now.After(exp) {
+					delete(e.rerouteSeen, k)
+				}
+			}
+			if len(e.rerouteSeen) >= 2048 {
+				clear(e.rerouteSeen)
+			}
+		}
+		e.rerouteSeen[fk] = now.Add(2 * time.Second)
+		e.mu.Unlock()
+	}
+	return nil
 }
 
 // BlockFlow5Tuple enforces a strict 5-tuple block in blocked_flow_v4/v6.
@@ -218,7 +249,7 @@ func (e *afFlowEnforcer) BlockFlow5Tuple(srcIP, dstIP net.IP, proto uint8, srcPo
 	now := time.Now()
 
 	e.mu.Lock()
-	if rec, exists := e.blockedFlows[flowKey]; exists && now.Before(rec.expiresAt) {
+	if rec, exists := e.blockedFlows[flowKey]; exists && now.Before(rec.refreshAt) {
 		e.mu.Unlock()
 		return nil
 	}
@@ -254,11 +285,12 @@ func (e *afFlowEnforcer) BlockFlow5Tuple(srcIP, dstIP net.IP, proto uint8, srcPo
 	e.mu.Lock()
 	evicted := e.pruneLocked(now)
 	e.blockedFlows[flowKey] = blockedFlowRecord{
-		setName:   setName,
-		keyBytes:  keyBytes,
-		cliDelete: cliDel,
-		remoteKey: remStr,
-		expiresAt: now.Add(ttl / 2),
+		setName:         setName,
+		keyBytes:        keyBytes,
+		cliDelete:       cliDel,
+		remoteKey:       remStr,
+		refreshAt:       now.Add(ttl / 2),
+		kernelExpiresAt: now.Add(ttl),
 	}
 	if e.flowsByRemote[remStr] == nil {
 		e.flowsByRemote[remStr] = make(map[CanonicalFlowKey]struct{}, 2)
@@ -385,6 +417,7 @@ func (e *afFlowEnforcer) FlushAll() {
 	clear(e.blockedIPs)
 	clear(e.blockedFlows)
 	clear(e.flowsByRemote)
+	clear(e.rerouteSeen)
 	e.mu.Unlock()
 }
 
@@ -397,6 +430,7 @@ func (e *afFlowEnforcer) FlushAllWithBarrier(kernelFlush func() error) error {
 	clear(e.blockedIPs)
 	clear(e.blockedFlows)
 	clear(e.flowsByRemote)
+	clear(e.rerouteSeen)
 	e.mu.Unlock()
 	if kernelFlush != nil {
 		return kernelFlush()
@@ -425,7 +459,7 @@ func (e *afFlowEnforcer) pruneLocked(now time.Time) []blockedFlowRecord {
 	}
 	if len(e.blockedFlows) >= 4096 {
 		for fk, rec := range e.blockedFlows {
-			if now.After(rec.expiresAt) {
+			if now.After(rec.kernelExpiresAt) {
 				delete(e.blockedFlows, fk)
 				if m := e.flowsByRemote[rec.remoteKey]; m != nil {
 					delete(m, fk)

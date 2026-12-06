@@ -203,9 +203,11 @@ type runtimeController struct {
 	activatedPath string
 
 	curCfg        *config.Config
+	diskMode      protocol.Mode
 	curClassifier *classifier.Engine
 	curPolicy     pkgpolicy.Engine
 
+	pktIO        dataplane.PacketIO
 	hub          *intel.Hub
 	pbr          *routing.Manager
 	mlBridge     *ml.Bridge
@@ -240,16 +242,22 @@ func (rc *runtimeController) SetMode(mode protocol.Mode) (uint64, error) {
 		return 0, fmt.Errorf("policy engine unavailable")
 	}
 	epoch, err := rc.eng.SetMode(mode)
-	if err != nil {
-		return epoch, err
+	// Always synchronize curCfg.Mode with the live engine policy mode even if post-switch
+	// audit flushing returned a non-fatal warning (e.g. missing nf_conntrack_netlink).
+	liveMode := mode
+	if pol := rc.Policy(); pol != nil {
+		liveMode = pol.Mode()
 	}
 	rc.polMu.Lock()
 	if rc.curCfg != nil {
 		cfgCopy := *rc.curCfg
-		cfgCopy.Mode = mode
+		cfgCopy.Mode = liveMode
 		rc.curCfg = &cfgCopy
 	}
 	rc.polMu.Unlock()
+	if err != nil {
+		return epoch, err
+	}
 	return epoch, nil
 }
 
@@ -264,8 +272,24 @@ func (rc *runtimeController) Reload() error {
 	if err != nil {
 		return err
 	}
+	// Preserve a live runtime mode override (e.g. switched via LuCI / API) across reloads
+	// such as hotplug/list refreshes when the on-disk config mode did not change.
+	rc.polMu.RLock()
+	prevDiskMode := rc.diskMode
+	var liveMode protocol.Mode
+	if rc.curPolicy != nil {
+		liveMode = rc.curPolicy.Mode()
+	} else if rc.curCfg != nil {
+		liveMode = rc.curCfg.Mode
+	}
+	rc.polMu.RUnlock()
+	loadedDiskMode := newCfg.Mode
+	if prevDiskMode != "" && liveMode != "" && loadedDiskMode == prevDiskMode && liveMode != prevDiskMode {
+		newCfg.Mode = liveMode
+	}
+
 	if newCfg.Routing.Enabled {
-		if err := routing.ValidateTargets(newCfg.Routing.Targets); err != nil {
+		if err := routing.ValidateTargetsWithConfig(newCfg.Routing.Targets, newCfg.Routing.MarkMask, newCfg.Routing.AcceptMark, newCfg.Routing.DropMark); err != nil {
 			return fmt.Errorf("validate routing targets: %w", err)
 		}
 	}
@@ -295,10 +319,15 @@ func (rc *runtimeController) Reload() error {
 		return fmt.Errorf("compile policy: %w", err)
 	}
 
-	// Candidate snapshot is 100% valid — apply kernel PBR first (last fallible step).
+	// Candidate snapshot is 100% valid — apply kernel PBR and NFQUEUE route-mark table first.
 	if rc.pbr != nil {
 		if err := rc.pbr.ApplyConfig(newCfg.Routing); err != nil {
 			return fmt.Errorf("apply routing config: %w", err)
+		}
+	}
+	if syncer, ok := rc.pktIO.(dataplane.RouteMarkSyncer); ok {
+		if err := syncer.SyncRouteMarks(newCfg.IO.RouteMarks); err != nil && rc.logger != nil {
+			rc.logger.Warn("failed to sync NFQUEUE nftables route marks after reload", slog.Any("err", err))
 		}
 	}
 
@@ -316,6 +345,7 @@ func (rc *runtimeController) Reload() error {
 
 	rc.polMu.Lock()
 	rc.curCfg = newCfg
+	rc.diskMode = loadedDiskMode
 	rc.curClassifier = newCls
 	rc.curPolicy = newPol
 	rc.polMu.Unlock()
@@ -539,8 +569,10 @@ func cmdRun(args []string) error {
 		rulesPath:     *rulesPath,
 		activatedPath: activatedBundlePath,
 		curCfg:        cfg,
+		diskMode:      cfg.Mode,
 		curClassifier: curClassifier,
 		curPolicy:     curPolicy,
+		pktIO:         pktIO,
 		hub:           hub,
 		pbr:           pbr,
 		mlBridge:      mlBridge,
@@ -551,19 +583,24 @@ func cmdRun(args []string) error {
 	}
 	reloadFn := rtCtrl.Reload
 
-	type dynamicBlockSyncer interface {
-		BlockIPNow(net.IP, time.Duration)
-		UnblockIPNow(net.IP) bool
-		SetBlockNotifier(func(net.IP, time.Duration))
-	}
 	var onBlockIP func(net.IP, time.Duration)
 	var onUnblockIP func(net.IP) bool
-	if bs, ok := pktIO.(dynamicBlockSyncer); ok {
-		bs.SetBlockNotifier(func(ip net.IP, ttl time.Duration) {
+	if bn, ok := pktIO.(interface {
+		SetBlockNotifier(func(net.IP, time.Duration))
+	}); ok {
+		bn.SetBlockNotifier(func(ip net.IP, ttl time.Duration) {
 			_ = hub.BlockIP(ip, "dpi_auto_block", ttl)
 		})
-		onBlockIP = bs.BlockIPNow
-		onUnblockIP = bs.UnblockIPNow
+	}
+	if bl, ok := pktIO.(interface {
+		BlockIPNow(net.IP, time.Duration)
+	}); ok {
+		onBlockIP = bl.BlockIPNow
+	}
+	if ub, ok := pktIO.(interface {
+		UnblockIPNow(net.IP) bool
+	}); ok {
+		onUnblockIP = ub.UnblockIPNow
 	}
 
 	apiSrv := api.NewServer(cfg.API, api.Controller{

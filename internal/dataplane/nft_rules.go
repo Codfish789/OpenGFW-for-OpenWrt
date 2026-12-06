@@ -4,6 +4,7 @@ package dataplane
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -11,10 +12,35 @@ import (
 
 const nftTableName = "opengfw_dpi"
 
+func sanitizeNFTRouteMarks(cfg config.IOConfig, commitBit uint32) []uint32 {
+	if len(cfg.RouteMarks) == 0 || cfg.MarkMask == 0 {
+		return nil
+	}
+	out := make([]uint32, 0, len(cfg.RouteMarks))
+	for _, m := range cfg.RouteMarks {
+		if m == 0 || m == cfg.AcceptMark || m == cfg.DropMark {
+			continue
+		}
+		if (m & ^cfg.MarkMask) != 0 {
+			continue
+		}
+		if commitBit != 0 && (m&commitBit) != 0 {
+			continue
+		}
+		out = append(out, m)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // BuildNFTScript generates the Linux nftables ruleset for NFQUEUE interception.
 // Kept platform-independent so unit tests verify kernel rule validity on every OS:
+//   - Uses ONLY constant-RHS bitwise OR (`NFT_BITWISE_BOOL`), guaranteeing full compatibility
+//     with every stable OpenWrt release (Linux 5.4+ / nftables 0.9.4+, including 22.03/23.05/24.10/25.12).
 //   - Never emits `oifname` in prerouting/input or `iifname` in output.
 //   - Never emits `reject with tcp reset` in prerouting (kernel rejects it with EOPNOTSUPP).
+//   - Explicitly exempts local/broadcast/multicast + ICMP/ICMPv6/IGMP before TCP-only
+//     `ct state invalid` drop so IPv6 NDP/RS/RA/NS/NA/MLD are never dropped.
 //   - Installs `prerouting` at `priority mangle + 2` (-148) so it ALWAYS runs deterministically
 //     AFTER mwan3 / pbr (`priority mangle` = -150) regardless of table reload order.
 //   - Installs `*_post` chains so NFQUEUE verdicts signal ct->mark updates via a transient
@@ -22,7 +48,7 @@ const nftTableName = "opengfw_dpi"
 //     space without userspace CTA_MARK 32-bit overwrite races (protecting mwan3/QoS marks).
 func BuildNFTScript(cfg config.IOConfig) string {
 	commitBit := NFQCommitBit(cfg.MarkMask, cfg.AcceptMark, cfg.DropMark)
-	valMask := cfg.MarkMask &^ commitBit
+	routeMarks := sanitizeNFTRouteMarks(cfg, commitBit)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "define OGFW_QUEUE = %d\n", cfg.QueueNum)
@@ -32,7 +58,6 @@ func BuildNFTScript(cfg config.IOConfig) string {
 	fmt.Fprintf(&b, "define OGFW_DROP = 0x%x\n", cfg.DropMark)
 	if commitBit != 0 {
 		fmt.Fprintf(&b, "define OGFW_COMMIT = 0x%x\n", commitBit)
-		fmt.Fprintf(&b, "define OGFW_VALMASK = 0x%x\n", valMask)
 		fmt.Fprintf(&b, "define OGFW_NOCOMMIT = 0x%x\n", ^commitBit)
 		fmt.Fprintf(&b, "define OGFW_ACCEPT_COMMIT = 0x%x\n", cfg.AcceptMark|commitBit)
 		fmt.Fprintf(&b, "define OGFW_DROP_COMMIT = 0x%x\n", cfg.DropMark|commitBit)
@@ -72,8 +97,10 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_ACCEPT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT accept\n")
 		// Already accepted streams fast-path straight to kernel forwarding / flow offload.
 		sb.WriteString("    ct mark & $OGFW_MASK == $OGFW_ACCEPT counter accept\n")
-		// Restore non-zero policy route marks onto packet skb->mark prior to routing lookup.
-		sb.WriteString("    ct mark & $OGFW_MASK != 0 ct mark & $OGFW_MASK != $OGFW_DROP meta mark set (meta mark & $OGFW_INVMASK) | (ct mark & $OGFW_MASK) counter accept\n")
+		// Restore per-target PBR marks onto skb->mark using portable constant-RHS bitwise OR.
+		for _, rm := range routeMarks {
+			fmt.Fprintf(sb, "    ct mark & $OGFW_MASK == 0x%x meta mark set (meta mark & $OGFW_INVMASK) | 0x%x counter accept\n", rm, rm)
+		}
 	}
 
 	writePostCommitRules := func(sb *strings.Builder, allowDirectRST, deferTCPRST bool) {
@@ -86,16 +113,19 @@ func BuildNFTScript(cfg config.IOConfig) string {
 			sb.WriteString("    meta l4proto tcp meta mark & $OGFW_MASK == $OGFW_DROP_COMMIT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_DROP counter reject with tcp reset\n")
 			sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_DROP_COMMIT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_DROP counter drop\n")
 		case deferTCPRST && cfg.RST:
-			// Linux nftables forbids `reject with tcp reset` in prerouting; drop non-TCP here
-			// and defer drop-marked TCP packets to `forward_enforce` for immediate TCP RST.
+			// Linux nftables forbids `reject with tcp reset` in prerouting; drop non-TCP and
+			// untracked (NOTRACK) packets here, and defer tracked TCP packets to forward/input enforce.
+			sb.WriteString("    ct state untracked meta mark & $OGFW_MASK == $OGFW_DROP_COMMIT counter drop\n")
 			sb.WriteString("    meta l4proto != tcp meta mark & $OGFW_MASK == $OGFW_DROP_COMMIT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_DROP counter drop\n")
 			sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_DROP_COMMIT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_DROP meta mark set meta mark & $OGFW_INVMASK counter accept\n")
 		default:
 			sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_DROP_COMMIT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_DROP counter drop\n")
 		}
-		// VerdictRouteStream: atomically commit PBR mark bits to ct mark and strip only $OGFW_COMMIT
+		// VerdictRouteStream: per-target constant-RHS commit to ct mark and strip only $OGFW_COMMIT
 		// from meta mark so Packet #1 routes straight out the selected WAN before routing lookup.
-		sb.WriteString("    meta mark & $OGFW_COMMIT == $OGFW_COMMIT ct mark set (ct mark & $OGFW_INVMASK) | (meta mark & $OGFW_VALMASK) meta mark set meta mark & $OGFW_NOCOMMIT counter accept\n")
+		for _, rm := range routeMarks {
+			fmt.Fprintf(sb, "    meta mark & $OGFW_MASK == 0x%x ct mark set (ct mark & $OGFW_INVMASK) | 0x%x meta mark set meta mark & $OGFW_NOCOMMIT counter accept\n", rm|commitBit, rm)
+		}
 	}
 
 	switch cfg.HookMode {
@@ -103,7 +133,7 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		b.WriteString("  chain input {\n    type filter hook input priority filter - 5; policy accept;\n")
 		writeCommonHeader(&b, true, false)
 		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
+		b.WriteString("    meta l4proto { tcp, udp, esp, gre } counter queue num $OGFW_QUEUE bypass\n  }\n")
 		if commitBit != 0 {
 			b.WriteString("  chain input_post {\n    type filter hook input priority filter - 3; policy accept;\n")
 			writePostCommitRules(&b, false, false)
@@ -112,7 +142,7 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		b.WriteString("  chain output {\n    type filter hook output priority filter - 5; policy accept;\n")
 		writeCommonHeader(&b, false, true)
 		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
+		b.WriteString("    meta l4proto { tcp, udp, esp, gre } counter queue num $OGFW_QUEUE bypass\n  }\n")
 		if commitBit != 0 {
 			b.WriteString("  chain output_post {\n    type filter hook output priority filter - 3; policy accept;\n")
 			writePostCommitRules(&b, false, false)
@@ -125,7 +155,7 @@ func BuildNFTScript(cfg config.IOConfig) string {
 			b.WriteString("    meta l4proto tcp ct mark & $OGFW_MASK == $OGFW_DROP counter reject with tcp reset\n")
 		}
 		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
+		b.WriteString("    meta l4proto { tcp, udp, esp, gre } counter queue num $OGFW_QUEUE bypass\n  }\n")
 		if commitBit != 0 {
 			b.WriteString("  chain forward_post {\n    type filter hook forward priority filter - 3; policy accept;\n")
 			writePostCommitRules(&b, true, false)
@@ -136,15 +166,25 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		// and BEFORE prerouting_post (-145), opengfw_pbr (-140), and Linux L3 routing (0).
 		b.WriteString("  chain prerouting {\n    type filter hook prerouting priority mangle + 2; policy accept;\n")
 		writeCommonHeader(&b, true, false)
-		// Router-local traffic bypasses prerouting DPI (DNS replies are captured by dns_snoop_out).
-		b.WriteString("    fib daddr type local accept\n")
-		// Drop invalid/bad-checksum packets before NFQUEUE to block TCP chaff/overlap desync attacks.
-		b.WriteString("    ct state invalid counter drop\n")
-		// NOTE: Linux nftables forbids `reject with tcp reset` in prerouting;
-		// drop-marked TCP packets are rejected cleanly in `forward_enforce`.
-		b.WriteString("    meta l4proto != tcp ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
-		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP accept\n")
-		b.WriteString("    counter queue num $OGFW_QUEUE bypass\n  }\n")
+		// Bypass broadcast, multicast, stateless control protocols (ICMP/ICMPv6/IGMP), and
+		// non-DNS router-local traffic (SSH/LuCI/DHCP/router-terminated VPN) BEFORE invalid-state
+		// drops so IPv6 NDP/RS/RA/NS/NA/MLD and router management are never disrupted.
+		b.WriteString("    fib daddr type { broadcast, multicast } accept\n")
+		b.WriteString("    meta l4proto { icmp, icmpv6, igmp } accept\n")
+		b.WriteString("    fib daddr type local tcp dport != 53 accept\n")
+		b.WriteString("    fib daddr type local udp dport != 53 accept\n")
+		b.WriteString("    fib daddr type local meta l4proto != { tcp, udp } accept\n")
+		// Drop invalid/bad-checksum TCP packets before NFQUEUE to block TCP chaff/overlap desync attacks.
+		b.WriteString("    meta l4proto tcp ct state invalid counter drop\n")
+		// NOTE: Linux nftables forbids `reject with tcp reset` in prerouting; when RST is enabled,
+		// drop-marked TCP packets are rejected cleanly in `forward_enforce` / `input_enforce`.
+		if cfg.RST {
+			b.WriteString("    meta l4proto != tcp ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
+			b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP accept\n")
+		} else {
+			b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n")
+		}
+		b.WriteString("    meta l4proto { tcp, udp, esp, gre } counter queue num $OGFW_QUEUE bypass\n  }\n")
 		// Runs immediately after NFQUEUE verdict and BEFORE Linux routing decision so:
 		//   1) ct->mark updates happen atomically in kernel space (zero CTA_MARK RMW race), and
 		//   2) even packet #1 of a newly policy-routed UDP flow routes out the target WAN.
@@ -152,11 +192,19 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		if commitBit != 0 {
 			writePostCommitRules(&b, false, true)
 		} else {
-			b.WriteString("    ct mark & $OGFW_MASK != 0 ct mark & $OGFW_MASK != $OGFW_ACCEPT ct mark & $OGFW_MASK != $OGFW_DROP meta mark set (meta mark & $OGFW_INVMASK) | (ct mark & $OGFW_MASK) counter\n")
+			for _, rm := range routeMarks {
+				fmt.Fprintf(&b, "    ct mark & $OGFW_MASK == 0x%x meta mark set (meta mark & $OGFW_INVMASK) | 0x%x counter\n", rm, rm)
+			}
 		}
 		b.WriteString("  }\n")
-		// Enforces TCP RST (legal in forward hook) and drop symmetry for blocked/rerouted TCP.
+		// Enforces TCP RST (legal in forward/input hooks) and drop symmetry for blocked/rerouted TCP,
+		// including packets DNAT-redirected to the router (e.g., force_local_dns TCP/53).
 		b.WriteString("  chain forward_enforce {\n    type filter hook forward priority filter - 5; policy accept;\n")
+		if cfg.RST {
+			b.WriteString("    meta l4proto tcp ct mark & $OGFW_MASK == $OGFW_DROP counter reject with tcp reset\n")
+		}
+		b.WriteString("    ct mark & $OGFW_MASK == $OGFW_DROP counter drop\n  }\n")
+		b.WriteString("  chain input_enforce {\n    type filter hook input priority filter - 5; policy accept;\n")
 		if cfg.RST {
 			b.WriteString("    meta l4proto tcp ct mark & $OGFW_MASK == $OGFW_DROP counter reject with tcp reset\n")
 		}

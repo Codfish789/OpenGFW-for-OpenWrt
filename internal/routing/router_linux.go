@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	pbrNftTable    = "opengfw_pbr"
-	pbrIptChain    = "OGFW_PBR"
+	pbrNftTable       = "opengfw_pbr"
+	pbrIptChain       = "OGFW_PBR"
+	pbrSuppressPrio   = 1400
+	pbrTargetPrioBase = 1500
 )
 
 type linuxBackend struct {
@@ -35,6 +37,18 @@ type linuxBackend struct {
 	logger     *slog.Logger
 	nlMu       sync.Mutex
 	nftConn    *nftables.Conn
+}
+
+func (b *linuxBackend) UpdateMarkConfig(markMask, acceptMark, dropMark uint32) {
+	if markMask != 0 {
+		b.markMask = markMask
+	}
+	if acceptMark != 0 {
+		b.acceptMark = acceptMark
+	}
+	if dropMark != 0 {
+		b.dropMark = dropMark
+	}
 }
 
 func newPlatformBackend(cfg config.RoutingConfig, logger *slog.Logger) Backend {
@@ -218,30 +232,45 @@ func (b *linuxBackend) setLooseRPFilter(dev string) {
 	}
 }
 
+func isL3PointToPointDev(dev string) bool {
+	if ifc, err := net.InterfaceByName(dev); err == nil {
+		if (ifc.Flags & net.FlagPointToPoint) != 0 {
+			return true
+		}
+	}
+	lower := strings.ToLower(dev)
+	for _, pfx := range []string{"wg", "tun", "pppoe-", "ppp", "tailscale", "zt"} {
+		if strings.HasPrefix(lower, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *linuxBackend) ensureMainSuppressRule() error {
 	// Ensure direct connected LAN/subnet routes in the main table (prefixlen > 0) always
-	// take precedence over PBR default routes (priority 1000+), preventing LAN isolation.
-	_ = runCmd("ip", "-4", "rule", "del", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
-	if err := runCmd("ip", "-4", "rule", "add", "priority", "900", "lookup", "main", "suppress_prefixlength", "0"); err != nil {
-		return fmt.Errorf("ip -4 main suppress_prefixlength rule add: %w", err)
+	// take precedence over OpenGFW PBR rules (priority 1501..1752), while keeping priority
+	// >= 1400 strictly outside mwan3's 1001..1250 rule priority window.
+	prioStr := strconv.Itoa(pbrSuppressPrio)
+	for _, fam := range []string{"-4", "-6"} {
+		_ = runCmd("ip", fam, "rule", "del", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
+		_ = runCmd("ip", fam, "rule", "del", "priority", prioStr, "lookup", "main", "suppress_prefixlength", "0")
 	}
-	_ = runCmd("ip", "-6", "rule", "del", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
-	_ = runCmd("ip", "-6", "rule", "add", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
+	if err := runCmd("ip", "-4", "rule", "add", "priority", prioStr, "lookup", "main", "suppress_prefixlength", "0"); err != nil {
+		// BusyBox minimal `ip` omits suppress_prefixlength; warn and rely on RouteFlow private-IP guards + nft local bypass.
+		b.logger.Warn("ip -4 suppress_prefixlength unsupported (install ip-full for full LAN bypass rule)", slog.Any("err", err))
+		return nil
+	}
+	_ = runCmd("ip", "-6", "rule", "add", "priority", prioStr, "lookup", "main", "suppress_prefixlength", "0")
 	return nil
 }
 
 func (b *linuxBackend) ensureIPRuleAndTable(t protocol.WANTarget, dev, ubusGW4, ubusGW6 string) error {
-	if err := b.ensureMainSuppressRule(); err != nil {
-		return err
-	}
+	_ = b.ensureMainSuppressRule()
 	fwmarkExpr := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
 	tableStr := strconv.Itoa(t.TableID)
-	prioStr := strconv.Itoa(1000 + t.TableID)
-
-	_ = runCmd("ip", "-4", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
-	if err := runCmd("ip", "-4", "rule", "add", "fwmark", fwmarkExpr, "lookup", tableStr, "priority", prioStr); err != nil {
-		return fmt.Errorf("ip -4 rule add: %w", err)
-	}
+	prioStr := strconv.Itoa(pbrTargetPrioBase + t.TableID)
+	isP2P := isL3PointToPointDev(dev)
 
 	gw4 := strings.TrimSpace(t.Gateway)
 	if gw4 == "" {
@@ -250,30 +279,64 @@ func (b *linuxBackend) ensureIPRuleAndTable(t protocol.WANTarget, dev, ubusGW4, 
 	if gw4 == "" {
 		gw4 = detectInterfaceGateway(dev, false)
 	}
-	if gw4 != "" {
-		if err := runCmd("ip", "-4", "route", "replace", "default", "via", gw4, "dev", dev, "table", tableStr); err != nil {
-			b.logger.Warn("failed to set IPv4 gateway route; falling back to dev-only route",
-				slog.String("target", t.Name), slog.String("dev", dev), slog.String("gw", gw4), slog.Any("err", err))
-			_ = runCmd("ip", "-4", "route", "replace", "default", "dev", dev, "table", tableStr)
-		}
-	} else {
-		_ = runCmd("ip", "-4", "route", "replace", "default", "dev", dev, "table", tableStr)
+	gw6 := strings.TrimSpace(t.Gateway6)
+	if gw6 == "" {
+		gw6 = ubusGW6
+	}
+	if gw6 == "" {
+		gw6 = detectInterfaceGateway(dev, true)
 	}
 
-	_ = runCmd("ip", "-6", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
-	if err := runCmd("ip", "-6", "rule", "add", "fwmark", fwmarkExpr, "lookup", tableStr, "priority", prioStr); err == nil {
-		gw6 := strings.TrimSpace(t.Gateway6)
-		if gw6 == "" {
-			gw6 = ubusGW6
+	v4Installed := false
+	_ = runCmd("ip", "-4", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+	if gw4 != "" || isP2P {
+		if err := runCmd("ip", "-4", "rule", "add", "fwmark", fwmarkExpr, "lookup", tableStr, "priority", prioStr); err != nil {
+			return fmt.Errorf("ip -4 rule add: %w", err)
 		}
-		if gw6 == "" {
-			gw6 = detectInterfaceGateway(dev, true)
-		}
-		if gw6 != "" {
-			_ = runCmd("ip", "-6", "route", "replace", "default", "via", gw6, "dev", dev, "table", tableStr)
+		if gw4 != "" {
+			if err := runCmd("ip", "-4", "route", "replace", "default", "via", gw4, "dev", dev, "table", tableStr); err != nil {
+				if isP2P {
+					if err2 := runCmd("ip", "-4", "route", "replace", "default", "dev", dev, "table", tableStr); err2 != nil {
+						return fmt.Errorf("ip -4 route replace default dev %s: %w", dev, err2)
+					}
+				} else {
+					_ = runCmd("ip", "-4", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+					return fmt.Errorf("ip -4 route replace default via %s dev %s: %w", gw4, dev, err)
+				}
+			}
 		} else {
-			_ = runCmd("ip", "-6", "route", "replace", "default", "dev", dev, "table", tableStr)
+			if err := runCmd("ip", "-4", "route", "replace", "default", "dev", dev, "table", tableStr); err != nil {
+				_ = runCmd("ip", "-4", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+				return fmt.Errorf("ip -4 route replace default dev %s: %w", dev, err)
+			}
 		}
+		v4Installed = true
+	} else {
+		_ = runCmd("ip", "-4", "route", "flush", "table", tableStr)
+	}
+
+	v6Installed := false
+	_ = runCmd("ip", "-6", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+	if gw6 != "" || isP2P {
+		if err := runCmd("ip", "-6", "rule", "add", "fwmark", fwmarkExpr, "lookup", tableStr, "priority", prioStr); err == nil {
+			if gw6 != "" {
+				if err := runCmd("ip", "-6", "route", "replace", "default", "via", gw6, "dev", dev, "table", tableStr); err == nil {
+					v6Installed = true
+				} else {
+					_ = runCmd("ip", "-6", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+				}
+			} else if err := runCmd("ip", "-6", "route", "replace", "default", "dev", dev, "table", tableStr); err == nil {
+				v6Installed = true
+			} else {
+				_ = runCmd("ip", "-6", "rule", "del", "fwmark", fwmarkExpr, "lookup", tableStr)
+			}
+		}
+	} else {
+		_ = runCmd("ip", "-6", "route", "flush", "table", tableStr)
+	}
+
+	if !v4Installed && !v6Installed {
+		return fmt.Errorf("no usable IPv4/IPv6 gateway detected for non-point-to-point target %q (dev=%s)", t.Name, dev)
 	}
 	return nil
 }
@@ -283,7 +346,9 @@ func detectInterfaceGateway(dev string, ipv6 bool) string {
 	if ipv6 {
 		family = "-6"
 	}
-	out, err := exec.Command("ip", family, "route", "show", "default", "dev", dev).Output()
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "ip", family, "route", "show", "default", "dev", dev).Output()
 	if err != nil {
 		return ""
 	}
@@ -342,8 +407,11 @@ table inet %s {
 }
 `, pbrNftTable, set4, type4, ttlSec, set6, type6, ttlSec)
 	if err := runCmdStdin(script, "nft", "-f", "-"); err != nil {
-		// Handle in-place upgrades from legacy priority mangle - 10 without losing sets.
+		// Handle in-place upgrades from legacy priority or changed set granularity (type mismatch).
+		_ = runCmd("nft", "flush", "chain", "inet", pbrNftTable, "prerouting")
 		_ = runCmd("nft", "delete", "chain", "inet", pbrNftTable, "prerouting")
+		_ = runCmd("nft", "delete", "set", "inet", pbrNftTable, set4)
+		_ = runCmd("nft", "delete", "set", "inet", pbrNftTable, set6)
 		return runCmdStdin(script, "nft", "-f", "-")
 	}
 	return nil
@@ -397,6 +465,13 @@ func (b *linuxBackend) SyncTargetChain(targets []protocol.WANTarget) error {
 	}
 
 	for _, t := range targets {
+		// Restore target fwmark onto skb meta mark for subsequent packets of DPI-routed flows
+		// (essential for UDP/QUIC and non-reset TCP streams whose ct mark was committed by opengfw_dpi).
+		fmt.Fprintf(&sb, "    ct mark & 0x%x == 0x%x meta mark set (meta mark & 0x%x) | 0x%x counter return\n",
+			t.Mask, t.Mark, ^t.Mask, t.Mark)
+	}
+
+	for _, t := range targets {
 		sfx := sanitizeSetSuffix(t.Name)
 		set4 := "pbr4_" + sfx
 		set6 := "pbr6_" + sfx
@@ -434,7 +509,13 @@ func (b *linuxBackend) ensureIPSetTarget(t protocol.WANTarget) error {
 	case protocol.GranularitySrcDstIP:
 		setType = "hash:ip,ip"
 	}
-	return runCmd("ipset", "create", set4, setType, "family", "inet", "maxelem", "8192", "timeout", ttlSec, "-exist")
+	if err := runCmd("ipset", "create", set4, setType, "family", "inet", "maxelem", "8192", "timeout", ttlSec, "-exist"); err != nil {
+		// Handle granularity change where an existing ipset has a different type.
+		_ = runCmd("iptables", "-t", "mangle", "-F", pbrIptChain)
+		_ = runCmd("ipset", "destroy", set4)
+		return runCmd("ipset", "create", set4, setType, "family", "inet", "maxelem", "8192", "timeout", ttlSec, "-exist")
+	}
+	return nil
 }
 
 func (b *linuxBackend) syncIPTablesTargetChain(targets []protocol.WANTarget) error {
@@ -443,10 +524,11 @@ func (b *linuxBackend) syncIPTablesTargetChain(targets []protocol.WANTarget) err
 	if len(targets) == 0 {
 		return nil
 	}
-	if runCmd("iptables", "-t", "mangle", "-C", "PREROUTING", "-j", pbrIptChain) != nil {
-		if err := runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-j", pbrIptChain); err != nil {
-			return err
-		}
+	// Always place OGFW_PBR at the tail of mangle PREROUTING so it runs strictly AFTER OPENGFW_DPI_POST.
+	for runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-j", pbrIptChain) == nil {
+	}
+	if err := runCmd("iptables", "-t", "mangle", "-A", "PREROUTING", "-j", pbrIptChain); err != nil {
+		return err
 	}
 	// Never overwrite a DropMark verdict set by opengfw_dpi.
 	dropSpec := fmt.Sprintf("0x%x/0x%x", b.dropMark, b.markMask)
@@ -464,6 +546,17 @@ func (b *linuxBackend) syncIPTablesTargetChain(targets []protocol.WANTarget) err
 		}
 	}
 
+	// Restore committed PBR target connmark onto packet skb mark before L3 routing lookup.
+	for _, t := range targets {
+		markSpec := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)
+		_ = runCmd("iptables", "-t", "mangle", "-A", pbrIptChain,
+			"-m", "connmark", "--mark", markSpec,
+			"-j", "MARK", "--set-xmark", markSpec)
+		_ = runCmd("iptables", "-t", "mangle", "-A", pbrIptChain,
+			"-m", "connmark", "--mark", markSpec,
+			"-j", "RETURN")
+	}
+
 	for _, t := range targets {
 		sfx := sanitizeSetSuffix(t.Name)
 		set4 := "ogfw_pbr4_" + sfx
@@ -479,14 +572,18 @@ func (b *linuxBackend) syncIPTablesTargetChain(targets []protocol.WANTarget) err
 		acceptSpec := fmt.Sprintf("0x%x/0x%x", b.acceptMark, t.Mask)
 		maskHex := fmt.Sprintf("0x%x", t.Mask)
 
-		// Case 1: ct mark == 0 -> skb mark only (preserve NFQUEUE DPI visibility).
+		// Case 1: ct mark == 0 -> skb mark only (preserve NFQUEUE DPI visibility), then RETURN.
 		if err := runCmd("iptables", "-t", "mangle", "-A", pbrIptChain,
 			"-m", "connmark", "--mark", zeroSpec,
 			"-m", "set", "--match-set", set4, matchDir,
 			"-j", "MARK", "--set-xmark", markSpec); err != nil {
 			return err
 		}
-		// Case 2: ct mark == AcceptMark -> set skb mark and save to connmark.
+		_ = runCmd("iptables", "-t", "mangle", "-A", pbrIptChain,
+			"-m", "connmark", "--mark", zeroSpec,
+			"-m", "set", "--match-set", set4, matchDir,
+			"-j", "RETURN")
+		// Case 2: ct mark == AcceptMark -> set skb mark, save to connmark, then RETURN.
 		if err := runCmd("iptables", "-t", "mangle", "-A", pbrIptChain,
 			"-m", "connmark", "--mark", acceptSpec,
 			"-m", "set", "--match-set", set4, matchDir,
@@ -497,6 +594,9 @@ func (b *linuxBackend) syncIPTablesTargetChain(targets []protocol.WANTarget) err
 			"-m", "connmark", "--mark", acceptSpec,
 			"-m", "set", "--match-set", set4, matchDir,
 			"-j", "CONNMARK", "--save-mark", "--nfmask", maskHex, "--ctmask", maskHex)
+		_ = runCmd("iptables", "-t", "mangle", "-A", pbrIptChain,
+			"-m", "mark", "--mark", markSpec,
+			"-j", "RETURN")
 	}
 	return nil
 }
@@ -729,8 +829,10 @@ func (b *linuxBackend) Cleanup(targets []protocol.WANTarget) error {
 		_ = runCmd("iptables", "-t", "mangle", "-F", pbrIptChain)
 		_ = runCmd("iptables", "-t", "mangle", "-X", pbrIptChain)
 	}
+	prioStr := strconv.Itoa(pbrSuppressPrio)
 	for _, fam := range []string{"-4", "-6"} {
 		_ = runCmd("ip", fam, "rule", "del", "priority", "900", "lookup", "main", "suppress_prefixlength", "0")
+		_ = runCmd("ip", fam, "rule", "del", "priority", prioStr, "lookup", "main", "suppress_prefixlength", "0")
 	}
 	for _, t := range targets {
 		fwmarkExpr := fmt.Sprintf("0x%x/0x%x", t.Mark, t.Mask)

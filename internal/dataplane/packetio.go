@@ -57,6 +57,12 @@ type AuditStateCleaner interface {
 	FlushForAudit() error
 }
 
+// RouteMarkSyncer is optionally implemented by NFQUEUE backends so constant-RHS per-target
+// nftables fast-path/commit rules stay synchronized when WAN routing targets are hot-reloaded.
+type RouteMarkSyncer interface {
+	SyncRouteMarks(marks []uint32) error
+}
+
 // ChecksumPartialPacket is optionally implemented by packets captured from Linux TX-offloaded
 // interfaces (e.g., AF_PACKET PACKET_OUTGOING with CHECKSUM_PARTIAL) where L4 checksums are
 // computed later by the NIC hardware and must not be discarded as invalid chaff.

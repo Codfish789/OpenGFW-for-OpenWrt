@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ const (
 	iptChainOut         = "OPENGFW_DPI_OUT"
 	iptChainOutPost     = "OPENGFW_DPI_OUT_POST"
 	iptChainFwd         = "OPENGFW_DPI_FWD"
+	iptChainInEnforce   = "OPENGFW_DPI_IN"
 	iptChainDNS         = "OPENGFW_DNS_OUT"
 	iptChainDNSPost     = "OPENGFW_DNS_POST"
 )
@@ -38,6 +40,7 @@ var (
 	_ PacketIO           = (*NFQueueIO)(nil)
 	_ CapabilityProvider = (*NFQueueIO)(nil)
 	_ AuditStateCleaner  = (*NFQueueIO)(nil)
+	_ RouteMarkSyncer    = (*NFQueueIO)(nil)
 )
 
 type nfPacket struct {
@@ -93,6 +96,7 @@ func NewNFQueueIO(cfg config.IOConfig, logger *slog.Logger) (*NFQueueIO, error) 
 		MaxQueueLen:  cfg.QueueSize,
 		Copymode:     nfqueue.NfQnlCopyPacket,
 		Flags:        nfqueue.NfQaCfgFlagConntrack | nfqueue.NfQaCfgFlagFailOpen,
+		WriteTimeout: 500 * time.Millisecond,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open nfqueue %d: %w", cfg.QueueNum, err)
@@ -208,8 +212,11 @@ func (n *NFQueueIO) Register(ctx context.Context, cb PacketCallback) error {
 		},
 		func(e error) int {
 			var opErr *netlink.OpError
-			if errors.As(e, &opErr) && errors.Is(opErr.Err, unix.ENOBUFS) {
-				// Transient kernel buffer overrun under burst load; fail-open keeps traffic flowing.
+			if errors.As(e, &opErr) && (errors.Is(opErr.Err, unix.ENOBUFS) || errors.Is(opErr.Err, unix.EINTR) || errors.Is(opErr.Err, unix.EAGAIN) || errors.Is(opErr.Err, unix.EWOULDBLOCK)) {
+				// Transient kernel buffer overrun or signal interruption; fail-open keeps traffic flowing.
+				return 0
+			}
+			if errors.Is(e, unix.EINTR) || errors.Is(e, unix.EAGAIN) || errors.Is(e, unix.EWOULDBLOCK) {
 				return 0
 			}
 			if cb(nil, e) {
@@ -319,6 +326,39 @@ func (n *NFQueueIO) FlushForAudit() error {
 	return nil
 }
 
+// UnblockIPNow clears OpenGFW's conntrack mark bits for active flows involving ip
+// so retrying UDP/WireGuard connections stamped with DropMark are released immediately.
+func (n *NFQueueIO) UnblockIPNow(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	cleared, err := ClearConntrackMarkForIP(ip, n.cfg.MarkMask)
+	if err != nil {
+		n.logger.Warn("nfqueue ctnetlink unblock clear encountered error",
+			slog.String("ip", ip.String()), slog.Int("cleared", cleared), slog.Any("err", err))
+		return cleared > 0
+	}
+	return cleared > 0
+}
+
+// SyncRouteMarks updates per-target constant-RHS nftables rules when WAN targets change on reload.
+func (n *NFQueueIO) SyncRouteMarks(marks []uint32) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	prev := sanitizeNFTRouteMarks(n.cfg, n.commitBit)
+	nextCfg := n.cfg
+	nextCfg.RouteMarks = append([]uint32(nil), marks...)
+	next := sanitizeNFTRouteMarks(nextCfg, n.commitBit)
+	if slices.Equal(prev, next) {
+		return nil
+	}
+	n.cfg.RouteMarks = next
+	if !n.cfg.ManageFirewall || !n.rulesInstalled || !n.useNFT {
+		return nil
+	}
+	return n.installNFTRules()
+}
+
 func (n *NFQueueIO) Close() error {
 	n.mu.Lock()
 	if n.rulesInstalled {
@@ -327,15 +367,17 @@ func (n *NFQueueIO) Close() error {
 	}
 	n.mu.Unlock()
 
+	// Release verdictMu BEFORE calling n.nfq.Close() (which blocks in nfq.wg.Wait()
+	// waiting for socketCallback to exit); otherwise socketCallback calling SetVerdict()
+	// would deadlock against Close() in an AB-BA lock cycle.
 	n.verdictMu.Lock()
 	if n.closed {
 		n.verdictMu.Unlock()
 		return nil
 	}
 	n.closed = true
-	err := n.nfq.Close()
 	n.verdictMu.Unlock()
-	return err
+	return n.nfq.Close()
 }
 
 func (n *NFQueueIO) installFirewallRules() error {
@@ -366,10 +408,11 @@ func (n *NFQueueIO) removeFirewallRules() error {
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainOut)
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainOutPost)
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "FORWARD", "-j", iptChainFwd)
+		_ = runNFQCmd(bin, "-t", "filter", "-D", "INPUT", "-j", iptChainInEnforce)
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainDNS)
 		_ = runNFQCmd(bin, "-t", "filter", "-D", "OUTPUT", "-j", iptChainDNSPost)
 
-		for _, ch := range []string{iptChainMain, iptChainPost, iptChainOut, iptChainOutPost, iptChainFwd, iptChainDNS, iptChainDNSPost} {
+		for _, ch := range []string{iptChainMain, iptChainPost, iptChainOut, iptChainOutPost, iptChainFwd, iptChainInEnforce, iptChainDNS, iptChainDNSPost} {
 			_ = runNFQCmd(bin, "-t", "mangle", "-F", ch)
 			_ = runNFQCmd(bin, "-t", "mangle", "-X", ch)
 			_ = runNFQCmd(bin, "-t", "filter", "-F", ch)
@@ -423,7 +466,7 @@ func (n *NFQueueIO) installIPTablesRules() error {
 		return nil
 	}
 
-	populateChain := func(bin, table, chain string, isOutput, allowRST bool) error {
+	populateChain := func(bin, table, chain string, isOutput, isForward, allowRST bool) error {
 		if err := createChain(bin, table, chain); err != nil {
 			return err
 		}
@@ -435,10 +478,24 @@ func (n *NFQueueIO) installIPTablesRules() error {
 			if err := runIPT(bin, "-t", table, "-A", chain, "-i", "lo", "-j", "RETURN"); err != nil {
 				return err
 			}
+			if isForward {
+				if err := runIPT(bin, "-t", table, "-A", chain, "-o", "lo", "-j", "RETURN"); err != nil {
+					return err
+				}
+			}
 		}
 		for _, iface := range n.cfg.BypassInterfaces {
 			iface = strings.TrimSpace(iface)
 			if iface == "" || iface == "lo" || !config.ValidInterfaceName(iface) {
+				continue
+			}
+			if isForward {
+				if err := runIPT(bin, "-t", table, "-A", chain, "-i", iface, "-j", "RETURN"); err != nil {
+					return err
+				}
+				if err := runIPT(bin, "-t", table, "-A", chain, "-o", iface, "-j", "RETURN"); err != nil {
+					return err
+				}
 				continue
 			}
 			flag := "-i"
@@ -468,20 +525,46 @@ func (n *NFQueueIO) installIPTablesRules() error {
 		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "--mark", accMark, "-j", "RETURN"); err != nil {
 			return err
 		}
-		if table == "mangle" {
-			// Restore non-drop PBR connmark bits onto packet mark prior to routing lookup and return so routed flows bypass NFQUEUE.
-			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "!", "--mark", "0/"+maskHex, "-m", "connmark", "!", "--mark", drpMark, "-j", "CONNMARK", "--restore-mark", "--nfmask", maskHex, "--ctmask", maskHex); err != nil {
-				return err
+		if table == "mangle" || isForward {
+			// Restore/bypass non-drop PBR connmark bits so routed flows skip NFQUEUE in both prerouting and forward modes.
+			if table == "mangle" {
+				if err := runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "!", "--mark", "0/"+maskHex, "-m", "connmark", "!", "--mark", drpMark, "-j", "CONNMARK", "--restore-mark", "--nfmask", maskHex, "--ctmask", maskHex); err != nil {
+					return err
+				}
 			}
 			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "!", "--mark", "0/"+maskHex, "-m", "connmark", "!", "--mark", drpMark, "-j", "RETURN"); err != nil {
 				return err
 			}
-			// Router-local traffic bypasses prerouting DPI (mirrors nftables `fib daddr type local accept`).
-			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"); err != nil {
+		}
+		if table == "mangle" {
+			// Bypass broadcast, multicast, stateless ICMP/ICMPv6/IGMP control traffic, and
+			// non-DNS router-local traffic BEFORE TCP-only INVALID drop so IPv6 NDP/MLD and
+			// router management are never disrupted while local port-53 DNS stays inspectable.
+			for _, dstType := range []string{"BROADCAST", "MULTICAST"} {
+				if err := runIPT(bin, "-t", table, "-A", chain, "-m", "addrtype", "--dst-type", dstType, "-j", "RETURN"); err != nil {
+					return err
+				}
+			}
+			if isV6Bin {
+				if err := runIPT(bin, "-t", table, "-A", chain, "-p", "ipv6-icmp", "-j", "RETURN"); err != nil {
+					return err
+				}
+			} else {
+				if err := runIPT(bin, "-t", table, "-A", chain, "-p", "icmp", "-j", "RETURN"); err != nil {
+					return err
+				}
+				if err := runIPT(bin, "-t", table, "-A", chain, "-p", "igmp", "-j", "RETURN"); err != nil {
+					return err
+				}
+			}
+			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "addrtype", "--dst-type", "LOCAL", "-p", "tcp", "!", "--dport", "53", "-j", "RETURN"); err != nil {
 				return err
 			}
-			// Drop invalid/bad-checksum packets before NFQUEUE to block TCP chaff/overlap desync attacks.
-			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "conntrack", "--ctstate", "INVALID", "-j", "DROP"); err != nil {
+			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "addrtype", "--dst-type", "LOCAL", "-p", "udp", "!", "--dport", "53", "-j", "RETURN"); err != nil {
+				return err
+			}
+			// Drop invalid/bad-checksum TCP packets before NFQUEUE to block TCP chaff/overlap desync attacks.
+			if err := runIPT(bin, "-t", table, "-A", chain, "-p", "tcp", "-m", "conntrack", "--ctstate", "INVALID", "-j", "DROP"); err != nil {
 				return err
 			}
 		}
@@ -491,7 +574,7 @@ func (n *NFQueueIO) installIPTablesRules() error {
 			}
 		}
 		if table == "mangle" && n.cfg.RST {
-			// Defer TCP drop/RST to filter FORWARD where tcp-reset is legal.
+			// Defer TCP drop/RST to filter FORWARD/INPUT where tcp-reset is legal.
 			if err := runIPT(bin, "-t", table, "-A", chain, "!", "-p", "tcp", "-m", "connmark", "--mark", drpMark, "-j", "DROP"); err != nil {
 				return err
 			}
@@ -503,15 +586,24 @@ func (n *NFQueueIO) installIPTablesRules() error {
 				return err
 			}
 		}
-		return runIPT(bin, "-t", table, "-A", chain, "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass")
+		for _, proto := range []string{"tcp", "udp", "esp", "gre"} {
+			if err := runIPT(bin, "-t", table, "-A", chain, "-p", proto, "-j", "NFQUEUE", "--queue-num", qNum, "--queue-bypass"); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	populatePostChain := func(bin, table, chain string, allowDirectRST, deferTCPRST bool) error {
-		if n.commitBit == 0 {
-			return nil
-		}
 		if err := createChain(bin, table, chain); err != nil {
 			return err
+		}
+		if n.commitBit == 0 {
+			if table == "mangle" {
+				// Narrow-mask fallback: restore PBR connmark onto skb->mark after NFQUEUE verdict for packet #1 UDP PBR.
+				return runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "!", "--mark", "0/"+maskHex, "-m", "connmark", "!", "--mark", accMark, "-m", "connmark", "!", "--mark", drpMark, "-j", "CONNMARK", "--restore-mark", "--nfmask", maskHex, "--ctmask", maskHex)
+			}
+			return nil
 		}
 		accCommit := fmt.Sprintf("0x%x/0x%x", n.cfg.AcceptMark|n.commitBit, n.cfg.MarkMask)
 		drpCommit := fmt.Sprintf("0x%x/0x%x", n.cfg.DropMark|n.commitBit, n.cfg.MarkMask)
@@ -561,13 +653,13 @@ func (n *NFQueueIO) installIPTablesRules() error {
 	installFor := func(bin string) error {
 		switch n.cfg.HookMode {
 		case "local":
-			if err := populateChain(bin, "filter", iptChainMain, false, false); err != nil {
+			if err := populateChain(bin, "filter", iptChainMain, false, false, false); err != nil {
 				return err
 			}
 			if err := populatePostChain(bin, "filter", iptChainPost, false, false); err != nil {
 				return err
 			}
-			if err := populateChain(bin, "filter", iptChainOut, true, false); err != nil {
+			if err := populateChain(bin, "filter", iptChainOut, true, false, false); err != nil {
 				return err
 			}
 			if err := populatePostChain(bin, "filter", iptChainOutPost, false, false); err != nil {
@@ -590,7 +682,7 @@ func (n *NFQueueIO) installIPTablesRules() error {
 				return err
 			}
 		case "forward":
-			if err := populateChain(bin, "filter", iptChainMain, false, true); err != nil {
+			if err := populateChain(bin, "filter", iptChainMain, false, true, true); err != nil {
 				return err
 			}
 			if err := populatePostChain(bin, "filter", iptChainPost, true, false); err != nil {
@@ -605,35 +697,46 @@ func (n *NFQueueIO) installIPTablesRules() error {
 				return err
 			}
 		default: // prerouting
-			if err := populateChain(bin, "mangle", iptChainMain, false, false); err != nil {
+			if err := populateChain(bin, "mangle", iptChainMain, false, false, false); err != nil {
 				return err
 			}
 			if err := populatePostChain(bin, "mangle", iptChainPost, false, true); err != nil {
 				return err
 			}
-			// Append in mangle PREROUTING so mwan3_hook (inserted at head) ALWAYS runs before OPENGFW_DPI.
+			// Append in mangle PREROUTING so mwan3_hook (inserted at head) ALWAYS runs before OPENGFW_DPI,
+			// and keep OGFW_PBR strictly AFTER OPENGFW_DPI_POST if already installed.
 			if err := runIPT(bin, "-t", "mangle", "-A", "PREROUTING", "-j", iptChainMain); err != nil {
 				return err
 			}
-			if n.commitBit != 0 {
-				if err := runIPT(bin, "-t", "mangle", "-A", "PREROUTING", "-j", iptChainPost); err != nil {
+			if err := runIPT(bin, "-t", "mangle", "-A", "PREROUTING", "-j", iptChainPost); err != nil {
+				return err
+			}
+			if runNFQCmd(bin, "-t", "mangle", "-C", "PREROUTING", "-j", "OGFW_PBR") == nil {
+				_ = runNFQCmd(bin, "-t", "mangle", "-D", "PREROUTING", "-j", "OGFW_PBR")
+				_ = runNFQCmd(bin, "-t", "mangle", "-A", "PREROUTING", "-j", "OGFW_PBR")
+			}
+			// Enforce TCP RST & drop symmetry cleanly in filter FORWARD and INPUT (covers DNATed TCP/53).
+			for _, hookChain := range []struct {
+				hook  string
+				chain string
+			}{
+				{"FORWARD", iptChainFwd},
+				{"INPUT", iptChainInEnforce},
+			} {
+				if err := createChain(bin, "filter", hookChain.chain); err != nil {
 					return err
 				}
-			}
-			// Enforce TCP RST & drop symmetry cleanly in filter FORWARD.
-			if err := createChain(bin, "filter", iptChainFwd); err != nil {
-				return err
-			}
-			if n.cfg.RST {
-				if err := runIPT(bin, "-t", "filter", "-A", iptChainFwd, "-p", "tcp", "-m", "connmark", "--mark", drpMark, "-j", "REJECT", "--reject-with", "tcp-reset"); err != nil {
+				if n.cfg.RST {
+					if err := runIPT(bin, "-t", "filter", "-A", hookChain.chain, "-p", "tcp", "-m", "connmark", "--mark", drpMark, "-j", "REJECT", "--reject-with", "tcp-reset"); err != nil {
+						return err
+					}
+				}
+				if err := runIPT(bin, "-t", "filter", "-A", hookChain.chain, "-m", "connmark", "--mark", drpMark, "-j", "DROP"); err != nil {
 					return err
 				}
-			}
-			if err := runIPT(bin, "-t", "filter", "-A", iptChainFwd, "-m", "connmark", "--mark", drpMark, "-j", "DROP"); err != nil {
-				return err
-			}
-			if err := runIPT(bin, "-t", "filter", "-I", "FORWARD", "1", "-j", iptChainFwd); err != nil {
-				return err
+				if err := runIPT(bin, "-t", "filter", "-I", hookChain.hook, "1", "-j", hookChain.chain); err != nil {
+					return err
+				}
 			}
 		}
 

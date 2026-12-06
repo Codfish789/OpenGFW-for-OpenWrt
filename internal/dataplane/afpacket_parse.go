@@ -87,7 +87,7 @@ func ParseRawIP(payload []byte) ([]byte, bool) {
 			return nil, false
 		}
 		pLen := int(binary.BigEndian.Uint16(payload[4:6]))
-		if 40+pLen <= len(payload) {
+		if pLen > 0 && 40+pLen <= len(payload) {
 			payload = payload[:40+pLen]
 		}
 	default:
@@ -95,6 +95,10 @@ func ParseRawIP(payload []byte) ([]byte, bool) {
 	}
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
+	// Repair Linux TX TSO/GSO IPv6 frames where payload_len is left 0 until NIC segmentation.
+	if (cp[0]>>4) == 6 && binary.BigEndian.Uint16(cp[4:6]) == 0 && len(cp) > 40 && len(cp)-40 <= 65535 {
+		binary.BigEndian.PutUint16(cp[4:6], uint16(len(cp)-40))
+	}
 	return cp, true
 }
 
@@ -145,7 +149,7 @@ func ParseEthernetToIP(frame []byte) ([]byte, bool) {
 			return nil, false
 		}
 		pLen := int(binary.BigEndian.Uint16(payload[4:6]))
-		if 40+pLen <= len(payload) {
+		if pLen > 0 && 40+pLen <= len(payload) {
 			payload = payload[:40+pLen]
 		}
 	default:
@@ -154,6 +158,9 @@ func ParseEthernetToIP(frame []byte) ([]byte, bool) {
 
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
+	if (cp[0]>>4) == 6 && binary.BigEndian.Uint16(cp[4:6]) == 0 && len(cp) > 40 && len(cp)-40 <= 65535 {
+		binary.BigEndian.PutUint16(cp[4:6], uint16(len(cp)-40))
+	}
 	return cp, true
 }
 
@@ -223,6 +230,11 @@ func ComputeCanonicalStreamID(ipPayload []byte) (ParsedPacketMeta, bool) {
 				}
 				proto = ipPayload[l4Off]
 				l4Off += 8
+				if nonFirstFrag {
+					// RFC 8200: non-first fragments carry raw fragmented payload after the
+					// Fragment Header even when NextHeader points to a fragmentable extension header.
+					hops = 16
+				}
 			default:
 				hops = 16
 			}

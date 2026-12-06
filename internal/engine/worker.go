@@ -117,6 +117,7 @@ type worker struct {
 	// are ONLY committed after wp.setVerdict(dec) confirms backend execution.
 	deferSyncAudit bool
 	pendingSync    *pendingAuditCommit
+	inIdleFlush    bool
 
 	activeTCP map[uint64]*tcpStream
 	activeUDP map[uint64]*udpStream
@@ -356,18 +357,26 @@ func (w *worker) handleAsyncCommand(cmd asyncFlowCommand) asyncFlowResult {
 			return asyncFlowResult{outcome: "enforcement_failed", enforced: false}
 		}
 		var (
-			mark     uint32
-			resetTCP bool
-			routeErr error
-			stale    bool
+			mark      uint32
+			resetTCP  bool
+			routeErr  error
+			stale     bool
+			cancelled bool
 		)
 		w.runEnforceGuard(func(curMode protocol.Mode) {
+			if cmd.cancelled != nil && cmd.cancelled.Load() {
+				cancelled = true
+				return
+			}
 			if curMode == protocol.ModeAudit || (cmd.modeEpoch != 0 && w.currentModeEpoch() != cmd.modeEpoch) {
 				stale = true
 				return
 			}
 			mark, resetTCP, routeErr = w.router.RouteFlow(cmd.routeTarget, cmd.meta, "ml:"+cmd.ruleName)
 		})
+		if cancelled {
+			return asyncFlowResult{outcome: "enforcement_failed", enforced: false}
+		}
 		if stale {
 			return asyncFlowResult{outcome: "stale_mode", enforced: false}
 		}
@@ -416,16 +425,24 @@ func (w *worker) applyAsyncFlowVerdict(cmd asyncFlowCommand, finalized *bool, fi
 		// executes immediately in kernel under enforceGuard; requires explicit backend confirmation and NEVER widens scope.
 		if w.flowBlocker != nil {
 			var (
-				blockErr error
-				stale    bool
+				blockErr  error
+				stale     bool
+				cancelled bool
 			)
 			w.runEnforceGuard(func(curMode protocol.Mode) {
+				if cmd.cancelled != nil && cmd.cancelled.Load() {
+					cancelled = true
+					return
+				}
 				if curMode == protocol.ModeAudit || (cmd.modeEpoch != 0 && w.currentModeEpoch() != cmd.modeEpoch) {
 					stale = true
 					return
 				}
 				blockErr = w.flowBlocker.BlockFlow5Tuple(cmd.meta, 10*time.Minute)
 			})
+			if cancelled {
+				return asyncFlowResult{outcome: "enforcement_failed", enforced: false}
+			}
 			if stale {
 				return asyncFlowResult{outcome: "stale_mode", enforced: false}
 			}
@@ -464,16 +481,19 @@ const maxActiveTCPPerWorker = 4096
 
 func (w *worker) safeFlushIdleTCP() {
 	defer func() {
+		w.inIdleFlush = false
 		if r := recover(); r != nil {
 			w.logger.Error("recovered panic in tcp idle flush", slog.Int("worker_id", w.id), slog.Any("panic", r))
 		}
 	}()
 	now := time.Now()
+	w.inIdleFlush = true
 	w.tcpAssembler.FlushCloseOlderThan(now.Add(-2 * time.Minute))
 	// Under SYN-flood / high half-open connection pressure, aggressively reap idle TCP streams >15s.
 	if len(w.activeTCP) > maxActiveTCPPerWorker {
 		w.tcpAssembler.FlushCloseOlderThan(now.Add(-15 * time.Second))
 	}
+	w.inIdleFlush = false
 	if w.udpManager != nil {
 		w.udpManager.evictIdle(now, udpStreamIdleTTL)
 	}
@@ -677,7 +697,7 @@ func (w *worker) handleL3Tunnel(ipFlow gopacket.Flow, netLayer gopacket.NetworkL
 	case *layers.IPv4:
 		ipProto = nl.Protocol
 	case *layers.IPv6:
-		ipProto = nl.NextHeader
+		ipProto = resolveIPv6UpperProto(nl)
 	default:
 		return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
 	}
@@ -725,6 +745,41 @@ func (w *worker) handleL3Tunnel(ipFlow gopacket.Flow, netLayer gopacket.NetworkL
 		return vd
 	}
 	return protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
+}
+
+func resolveIPv6UpperProto(nl *layers.IPv6) layers.IPProtocol {
+	proto := nl.NextHeader
+	payload := nl.Payload
+	off := 0
+	for hops := 0; hops < 16; hops++ {
+		switch proto {
+		case layers.IPProtocolIPv6HopByHop, layers.IPProtocolIPv6Routing, layers.IPProtocolIPv6Destination, layers.IPProtocol(135):
+			if len(payload) < off+2 {
+				return proto
+			}
+			next := layers.IPProtocol(payload[off])
+			hdrLen := (int(payload[off+1]) + 1) * 8
+			if off+hdrLen > len(payload) {
+				return proto
+			}
+			proto = next
+			off += hdrLen
+		case layers.IPProtocolAH:
+			if len(payload) < off+2 {
+				return proto
+			}
+			next := layers.IPProtocol(payload[off])
+			hdrLen := (int(payload[off+1]) + 2) * 4
+			if hdrLen < 12 || off+hdrLen > len(payload) {
+				return proto
+			}
+			proto = next
+			off += hdrLen
+		default:
+			return proto
+		}
+	}
+	return proto
 }
 
 func (w *worker) checkDynamicBlock(meta protocol.FlowMeta, mode protocol.Mode) (protocol.VerdictDecision, bool) {
@@ -1011,7 +1066,8 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 			vd = protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
 			final = true
 		case protocol.ActionBlock:
-			if !caps.Flow5TupleBlock && !caps.StreamConntrack {
+			canFlow5Tuple := caps.Flow5TupleBlock && (meta.Proto == protocol.ProtoTCP || meta.Proto == protocol.ProtoUDP)
+			if !canFlow5Tuple && !caps.StreamConntrack {
 				enforced = false
 				outcome = "unsupported_scope"
 				vd = protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
@@ -1050,9 +1106,12 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 				outcome = "enforcement_failed"
 				vd = protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
 				final = true
-			} else if dec.DetectedProtocol == "dns" && meta.DstPort == 53 && w.intel != nil && w.intel.IsPrivateOrLocal(meta.DstIP) {
-				// Never steer a local LAN DNS resolver IP into a WAN PBR set on a dns.qname rule;
-				// preRouteFromDNS already steers the resolved public IPs cleanly.
+			} else if meta.SrcPort == 53 || meta.DstPort == 53 ||
+				dataplane.IsPrivateOrSpecialIP(meta.DstIP) ||
+				(w.intel != nil && w.intel.IsPrivateOrLocal(meta.DstIP)) {
+				// Never steer port-53 DNS flows (router/LAN replies or public resolver queries)
+				// or private/local destination IPs into WAN PBR sets; preRouteFromDNS handles
+				// steering resolved public IPs cleanly.
 				vd = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
 				final = false
 			} else {

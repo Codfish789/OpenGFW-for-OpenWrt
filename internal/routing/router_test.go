@@ -171,6 +171,12 @@ func TestMultiWANPolicyRouterLifecycle(t *testing.T) {
 	if _, _, err := mgr.RouteFlow("nonexistent", protocol.FlowMeta{DstIP: net.ParseIP("1.1.1.1")}, "x"); err == nil {
 		t.Fatalf("expected error for unknown target")
 	}
+	// Private/local destination IP must NEVER be inserted into a WAN PBR set.
+	if _, _, err := mgr.RouteFlow("wan2", protocol.FlowMeta{
+		Proto: protocol.ProtoTCP, SrcIP: net.ParseIP("192.168.1.50"), DstIP: net.ParseIP("192.168.1.1"), DstPort: 53,
+	}, "route-local-guard"); err == nil {
+		t.Fatalf("expected error when routing private/local destination IP into WAN PBR set")
+	}
 
 	// Remove dynamic route & close cleanly.
 	if err := mgr.RemoveDynamicRoute("wan2", "198.51.100.10"); err != nil {

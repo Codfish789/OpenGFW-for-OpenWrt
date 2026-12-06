@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"net"
 	"net/url"
 	"os"
 	posixpath "path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -121,6 +123,19 @@ type IOConfig struct {
 	BypassInterfaces  []string `yaml:"bypass_interfaces,omitempty" json:"bypass_interfaces,omitempty"`
 	BypassSubnets     []string `yaml:"bypass_subnets,omitempty" json:"bypass_subnets,omitempty"`
 	ManageFirewall    bool     `yaml:"manage_firewall" json:"manage_firewall"`
+	// RouteMarks is populated during Config.Validate() from Routing.Targets so nftables
+	// post-verdict commit chains can emit portable constant-RHS rules on all Linux kernels (>= 5.4).
+	RouteMarks []uint32 `yaml:"-" json:"-"`
+}
+
+// CommitBit returns the highest spare bit inside mask not used by acceptMark or dropMark.
+// Returns 0 when no spare bit exists (for example, a 2-bit mask).
+func CommitBit(mask, acceptMark, dropMark uint32) uint32 {
+	spare := mask &^ (acceptMark | dropMark)
+	if spare == 0 {
+		return 0
+	}
+	return uint32(1) << (31 - bits.LeadingZeros32(spare))
 }
 
 // WorkersConfig tunes sharded worker pools and bounded memory limits.
@@ -369,6 +384,33 @@ func (c *Config) Validate() error {
 	if (c.IO.DropMark & ^c.IO.MarkMask) != 0 {
 		return fmt.Errorf("io.drop_mark 0x%x lies outside io.mark_mask 0x%x", c.IO.DropMark, c.IO.MarkMask)
 	}
+	if c.IO.QueueSize > 65535 {
+		return fmt.Errorf("io.queue_size %d exceeds safety cap (65535)", c.IO.QueueSize)
+	}
+	if c.IO.ReadBuffer < 0 || c.IO.ReadBuffer > 64*1024*1024 {
+		return fmt.Errorf("io.read_buffer %d must be in [0, 67108864]", c.IO.ReadBuffer)
+	}
+	if c.IO.WriteBuffer < 0 || c.IO.WriteBuffer > 64*1024*1024 {
+		return fmt.Errorf("io.write_buffer %d must be in [0, 67108864]", c.IO.WriteBuffer)
+	}
+	if c.Workers.Count < 0 || c.Workers.Count > 128 {
+		return fmt.Errorf("workers.count %d must be in [0, 128]", c.Workers.Count)
+	}
+	if c.Workers.QueueSize < 0 || c.Workers.QueueSize > 65536 {
+		return fmt.Errorf("workers.queue_size %d must be in [0, 65536]", c.Workers.QueueSize)
+	}
+	if c.Workers.TCPMaxBufferedPagesTotal < 0 || c.Workers.TCPMaxBufferedPagesTotal > 262144 {
+		return fmt.Errorf("workers.tcp_max_buffered_pages_total %d must be in [0, 262144]", c.Workers.TCPMaxBufferedPagesTotal)
+	}
+	if c.Workers.TCPMaxBufferedPagesPerConn < 0 || c.Workers.TCPMaxBufferedPagesPerConn > 4096 {
+		return fmt.Errorf("workers.tcp_max_buffered_pages_per_conn %d must be in [0, 4096]", c.Workers.TCPMaxBufferedPagesPerConn)
+	}
+	if c.Workers.UDPMaxStreams < 0 || c.Workers.UDPMaxStreams > 262144 {
+		return fmt.Errorf("workers.udp_max_streams %d must be in [0, 262144]", c.Workers.UDPMaxStreams)
+	}
+	if c.Intel.DNSMinTTL > 0 && c.Intel.DNSMaxTTL > 0 && c.Intel.DNSMinTTL > c.Intel.DNSMaxTTL {
+		return fmt.Errorf("intel.dns_min_ttl (%v) must not exceed intel.dns_max_ttl (%v)", c.Intel.DNSMinTTL, c.Intel.DNSMaxTTL)
+	}
 	for _, iface := range c.IO.BypassInterfaces {
 		iface = strings.TrimSpace(iface)
 		if iface != "" && !ValidInterfaceName(iface) {
@@ -443,12 +485,14 @@ func (c *Config) Validate() error {
 	if c.Routing.FirewallBackend == "" {
 		c.Routing.FirewallBackend = c.IO.FirewallBackend
 	}
+	commitBit := CommitBit(c.IO.MarkMask, c.IO.AcceptMark, c.IO.DropMark)
 	seenNames := make(map[string]struct{}, len(c.Routing.Targets))
 	seenTables := make(map[int]struct{}, len(c.Routing.Targets))
 	seenMarks := map[uint32]string{
 		c.IO.AcceptMark: "io.accept_mark",
 		c.IO.DropMark:   "io.drop_mark",
 	}
+	routeMarks := make([]uint32, 0, len(c.Routing.Targets))
 	for i := range c.Routing.Targets {
 		t := &c.Routing.Targets[i]
 		t.Name = strings.TrimSpace(t.Name)
@@ -496,6 +540,9 @@ func (c *Config) Validate() error {
 		if (t.Mark & ^c.Routing.MarkMask) != 0 {
 			return fmt.Errorf("routing target %q: mark 0x%x lies outside routing.mark_mask 0x%x", t.Name, t.Mark, c.Routing.MarkMask)
 		}
+		if commitBit != 0 && (t.Mark&commitBit) != 0 {
+			return fmt.Errorf("routing target %q: mark 0x%x collides with internal NFQUEUE commit bit 0x%x", t.Name, t.Mark, commitBit)
+		}
 		if t.TableID <= 0 || t.TableID > 252 {
 			return fmt.Errorf("routing target %q: table_id %d must be in range 1..252", t.Name, t.TableID)
 		}
@@ -512,6 +559,8 @@ func (c *Config) Validate() error {
 		seenMarks[t.Mark] = "target:" + t.Name
 		if t.Mask == 0 {
 			t.Mask = c.Routing.MarkMask
+		} else if t.Mask != c.Routing.MarkMask {
+			return fmt.Errorf("routing target %q: mask 0x%x must match routing.mark_mask 0x%x", t.Name, t.Mask, c.Routing.MarkMask)
 		}
 		if t.TTL <= 0 {
 			t.TTL = c.Routing.DefaultTTL
@@ -524,7 +573,10 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("routing target %q: invalid granularity %q", t.Name, t.Granularity)
 		}
+		routeMarks = append(routeMarks, t.Mark)
 	}
+	sort.Slice(routeMarks, func(i, j int) bool { return routeMarks[i] < routeMarks[j] })
+	c.IO.RouteMarks = routeMarks
 	// Validate ML configuration (orthogonal mode + shadow controls).
 	if c.ML.Mode == "" {
 		c.ML.Mode = pkgml.ModeOff
@@ -604,13 +656,34 @@ func readBoundedSecretFile(rawPath string, maxBytes int64) (string, error) {
 			return "", errors.New("path traversal '..' is not allowed")
 		}
 	}
+	allowed := false
 	if strings.HasPrefix(rawPath, "/") {
 		cp := posixpath.Clean(rawPath)
-		for _, blocked := range []string{"/dev/", "/proc/", "/sys/", "/etc/shadow", "/etc/passwd"} {
-			if strings.HasPrefix(cp, blocked) || cp == blocked {
-				return "", fmt.Errorf("disallowed secret file path %q", cp)
+		for _, prefix := range []string{"/etc/opengfw/", "/var/etc/opengfw/"} {
+			if strings.HasPrefix(cp, prefix) && len(cp) > len(prefix) {
+				allowed = true
+				break
 			}
 		}
+	}
+	if !allowed {
+		clean := filepath.Clean(rawPath)
+		tempRoot := filepath.Clean(os.TempDir())
+		if filepath.IsAbs(clean) {
+			if rel, err := filepath.Rel(tempRoot, clean); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				allowed = true
+			}
+		}
+	}
+	if !allowed {
+		return "", fmt.Errorf("secret file path %q must reside under /etc/opengfw or /var/etc/opengfw", rawPath)
+	}
+	lfi, err := os.Lstat(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return "", errors.New("secret file must be a regular non-symlink file")
 	}
 	f, err := os.Open(rawPath)
 	if err != nil {
@@ -621,7 +694,7 @@ func readBoundedSecretFile(rawPath string, maxBytes int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !fi.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
 		return "", errors.New("secret file must be a regular file")
 	}
 	if fi.Size() > maxBytes {

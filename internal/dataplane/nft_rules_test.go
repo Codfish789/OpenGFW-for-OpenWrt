@@ -32,11 +32,13 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	cfg.RST = true
 	cfg.EnableDNSSnoop = true
 	cfg.BypassInterfaces = []string{"lo", "wg_mgmt"}
+	cfg.RouteMarks = []uint32{0x00030000, 0x00040000}
 
 	script := BuildNFTScript(cfg)
 
 	// NET-01: prerouting must NEVER contain `reject` or `oifname`, must run at priority mangle + 2
-	// (strictly AFTER mwan3/pbr priority mangle = -150), and must drop invalid conntrack state.
+	// (strictly AFTER mwan3/pbr priority mangle = -150), must exempt local/broadcast/multicast and
+	// ICMP/ICMPv6/IGMP, and must scope `ct state invalid` drop strictly to TCP.
 	preBody := extractChainBody(t, script, "prerouting")
 	if !strings.Contains(preBody, "priority mangle + 2") {
 		t.Fatalf("prerouting must use priority mangle + 2 to run deterministically after mwan3:\n%s", preBody)
@@ -47,27 +49,39 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	if strings.Contains(preBody, "oifname") {
 		t.Fatalf("illegal `oifname` match found inside prerouting chain:\n%s", preBody)
 	}
-	if !strings.Contains(preBody, "ct state invalid counter drop") {
-		t.Fatalf("prerouting missing ct state invalid counter drop:\n%s", preBody)
+	if !strings.Contains(preBody, "fib daddr type { broadcast, multicast } accept") ||
+		!strings.Contains(preBody, "fib daddr type local tcp dport != 53 accept") ||
+		!strings.Contains(preBody, "meta l4proto { icmp, icmpv6, igmp } accept") ||
+		!strings.Contains(preBody, "meta l4proto tcp ct state invalid counter drop") {
+		t.Fatalf("prerouting missing local/ICMPv6 exemptions or TCP-scoped invalid drop:\n%s", preBody)
+	}
+	if !strings.Contains(preBody, "ct mark & $OGFW_MASK == 0x30000 meta mark set (meta mark & $OGFW_INVMASK) | 0x30000 counter accept") {
+		t.Fatalf("prerouting missing portable constant-RHS route mark restore:\n%s", preBody)
 	}
 
 	// NET-02: prerouting_post must exist at priority mangle + 5, atomically commit ct mark from
-	// skb->mark commit bit (zero userspace CTA_MARK race), and NEVER emit `reject` in prerouting.
+	// skb->mark commit bit using portable constant-RHS bitwise OR (Linux 5.4+ compatible),
+	// and NEVER emit `reject` in prerouting.
 	postBody := extractChainBody(t, script, "prerouting_post")
 	if !strings.Contains(postBody, "priority mangle + 5") ||
 		!strings.Contains(postBody, "$OGFW_ACCEPT_COMMIT") ||
 		!strings.Contains(postBody, "$OGFW_DROP_COMMIT") ||
-		!strings.Contains(postBody, "ct mark set (ct mark & $OGFW_INVMASK) | (meta mark & $OGFW_VALMASK)") {
-		t.Fatalf("prerouting_post missing atomic kernel ct mark commit rules:\n%s", postBody)
+		!strings.Contains(postBody, "ct state untracked meta mark & $OGFW_MASK == $OGFW_DROP_COMMIT counter drop") ||
+		!strings.Contains(postBody, "meta mark & $OGFW_MASK == 0x830000 ct mark set (ct mark & $OGFW_INVMASK) | 0x30000") {
+		t.Fatalf("prerouting_post missing portable constant-RHS ct mark commit rules:\n%s", postBody)
 	}
 	if strings.Contains(postBody, "reject") {
 		t.Fatalf("illegal `reject` statement found inside prerouting_post chain:\n%s", postBody)
 	}
 
-	// TCP RST must live in forward_enforce (legal hook).
+	// TCP RST must live in forward_enforce and input_enforce (legal hooks, covers DNAT/transparent proxy too).
 	fwdBody := extractChainBody(t, script, "forward_enforce")
 	if !strings.Contains(fwdBody, "reject with tcp reset") {
 		t.Fatalf("forward_enforce missing tcp reset:\n%s", fwdBody)
+	}
+	inEnforceBody := extractChainBody(t, script, "input_enforce")
+	if !strings.Contains(inEnforceBody, "reject with tcp reset") || !strings.Contains(inEnforceBody, "ct mark & $OGFW_MASK == $OGFW_DROP counter drop") {
+		t.Fatalf("input_enforce missing tcp reset / drop:\n%s", inEnforceBody)
 	}
 
 	// dns_snoop_out + dns_snoop_post must exist, bypass loopback & accepted self-traffic, and not use iifname.
@@ -108,16 +122,20 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 		t.Fatalf("local mode missing input_post / output_post commit chains:\n%s", localScript)
 	}
 
-	// nftables has no unary '~' bitwise-NOT operator; verify precomputed OGFW_INVMASK & OGFW_NOCOMMIT
-	// are emitted and '~' never appears in any hook mode.
+	// nftables has no unary '~' bitwise-NOT operator, and Linux 5.4..6.12 / nft < 1.1.2
+	// rejects non-constant RHS bitwise OR (`| (meta mark ...)` or `| (ct mark ...)`).
 	for _, mode := range []string{"prerouting", "forward", "local"} {
 		c := config.Default().IO
 		c.HookMode = mode
 		c.RST = true
 		c.EnableDNSSnoop = true
+		c.RouteMarks = []uint32{0x00030000}
 		s := BuildNFTScript(c)
 		if strings.Contains(s, "~") {
 			t.Fatalf("hook_mode=%s emitted unsupported nft '~' operator:\n%s", mode, s)
+		}
+		if strings.Contains(s, "| (ct mark") || strings.Contains(s, "| (meta mark") {
+			t.Fatalf("hook_mode=%s emitted non-constant RHS bitwise OR incompatible with Linux < 6.13:\n%s", mode, s)
 		}
 		if !strings.Contains(s, "define OGFW_INVMASK = 0xff00ffff") || !strings.Contains(s, "define OGFW_NOCOMMIT = 0xff7fffff") {
 			t.Fatalf("hook_mode=%s missing precomputed OGFW_INVMASK / OGFW_NOCOMMIT:\n%s", mode, s)
@@ -156,6 +174,7 @@ func TestBuildNFTScriptKernelNFTCheck(t *testing.T) {
 				c.EnableDNSSnoop = true
 				c.BypassInterfaces = []string{"wg0"}
 				c.BypassSubnets = []string{"10.0.0.0/8", "fd00::/8"}
+				c.RouteMarks = []uint32{0x00030000, 0x00040000}
 				return c
 			}(),
 		},

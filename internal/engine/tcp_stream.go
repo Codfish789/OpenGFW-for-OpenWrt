@@ -52,9 +52,16 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, ac reas
 		f.worker.audit.IncStream()
 	}
 
-	// Hard SYN-flood memory guard: aggressively reap stale flows when activeTCP spikes.
+	// Hard SYN-flood memory guard: never call FlushCloseOlderThan synchronously inside New()
+	// (avoids O(N^2) CPU freeze and cross-flow pendingSync corruption under SYN bursts).
+	// Return a lightweight finalized pass-through stream when overloaded.
 	if len(f.worker.activeTCP) >= maxActiveTCPPerWorker*2 {
-		f.worker.tcpAssembler.FlushCloseOlderThan(firstSeen.Add(-5 * time.Second))
+		return &tcpStream{
+			worker:    f.worker,
+			meta:      meta,
+			finalized: true,
+			finalDec:  protocol.VerdictDecision{Verdict: protocol.VerdictAccept},
+		}
 	}
 
 	shared := &pkganalyzer.SharedFlowState{}
@@ -209,7 +216,32 @@ func (s *tcpStream) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir reassem
 			return false
 		}
 	}
-	if !s.finalized && (len(s.active) > 0 || s.pendingAnalyzers || s.virgin || s.midStream) {
+	if !s.finalized && s.midStream {
+		// Never return true from Accept() for non-SYN midStream packets:
+		// 1) Prevents pre-SYN decoy payloads from being buffered in gopacket's half.first
+		//    and later hijacking the sequence window after upgradeFromMidStream() on real SYN.
+		// 2) Prevents pre-existing established connections from buffering 48 pages each and
+		//    exhausting MaxBufferedPagesTotal.
+		if tcp != nil && len(tcp.Payload) > 0 {
+			s.midStreamDataPkts++
+			if s.midStreamDataPkts >= 4 {
+				s.finalized = true
+				s.finalDec = protocol.VerdictDecision{Verdict: protocol.VerdictAcceptStream}
+				if ctx, ok := ac.(*tcpContext); ok && ctx != nil {
+					ctx.decision = s.finalDec
+				}
+				if s.worker.audit != nil {
+					s.worker.audit.IncDisposition(protocol.ActionAllow, "", "", true)
+				}
+				return false
+			}
+		}
+		if ctx, ok := ac.(*tcpContext); ok && ctx != nil {
+			ctx.decision = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
+		}
+		return false
+	}
+	if !s.finalized && (len(s.active) > 0 || s.pendingAnalyzers || s.virgin) {
 		return true
 	}
 	if ctx, ok := ac.(*tcpContext); ok && ctx != nil {
@@ -302,15 +334,22 @@ func (s *tcpStream) ReassembledSG(sg reassembly.ScatterGather, ac reassembly.Ass
 			}
 		}
 		res := pol.Evaluate(s.meta, s.bag)
+		evalMode := pol.Mode()
+		// During periodic idle FlushCloseOlderThan, there is no live packet verdict to execute;
+		// force audit-only semantics so idle flushes never record false Enforced=true, never
+		// mutate auto-lists, and never clobber pendingSync.
+		if s.worker.inIdleFlush {
+			evalMode = protocol.ModeAudit
+		}
 		if len(res.LogMatches) > 0 {
 			if s.loggedRule == nil {
 				s.loggedRule = make(map[string]struct{}, len(res.LogMatches))
 			}
-			s.worker.recordLogMatches(s.meta, res.LogMatches, s.loggedRule, pol.Mode())
+			s.worker.recordLogMatches(s.meta, res.LogMatches, s.loggedRule, evalMode)
 		}
 		if res.Action != protocol.ActionMaybe && res.Action != protocol.ActionModify {
-			vd, final := s.worker.resolveDisposition(s.meta, res, pol.Mode())
-			if ctx != nil {
+			vd, final := s.worker.resolveDisposition(s.meta, res, evalMode)
+			if ctx != nil && !s.worker.inIdleFlush {
 				ctx.decision = vd
 			}
 			if final {

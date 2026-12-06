@@ -4,9 +4,11 @@
 package dataplane
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -20,10 +22,16 @@ const (
 	ipctnlMsgCTNew      = 0
 	ipctnlMsgCTGet      = 1
 
-	ctnlCTATupleOrig = 1
-	ctnlCTAMark      = 8
-	ctnlCTAZone      = 18
-	ctnlCTAMarkMask  = 21
+	ctnlCTATupleOrig  = 1
+	ctnlCTATupleReply = 2
+	ctnlCTATupleIP    = 1
+	ctnlCTAIPv4Src    = 1
+	ctnlCTAIPv4Dst    = 2
+	ctnlCTAIPv6Src    = 3
+	ctnlCTAIPv6Dst    = 4
+	ctnlCTAMark       = 8
+	ctnlCTAZone       = 18
+	ctnlCTAMarkMask   = 21
 
 	ctnlNLAFNested = 0x8000
 )
@@ -68,7 +76,63 @@ func ClearConntrackMarkBits(mask uint32) (int, error) {
 	return cleared, nil
 }
 
+// ClearConntrackMarkForIP clears mask bits on active conntrack entries matching ip
+// (in either original or reply tuple) so manual unblocks or TTL expirations in NFQUEUE
+// mode immediately release active retrying UDP/WireGuard flows stamped with DropMark.
+func ClearConntrackMarkForIP(ip net.IP, mask uint32) (int, error) {
+	if ip == nil || mask == 0 {
+		return 0, nil
+	}
+	var family uint8
+	var targetBytes []byte
+	if v4 := ip.To4(); v4 != nil {
+		family = unix.AF_INET
+		targetBytes = v4
+	} else if v6 := ip.To16(); v6 != nil {
+		family = unix.AF_INET6
+		targetBytes = v6
+	} else {
+		return 0, nil
+	}
+	conn, err := netlink.Dial(unix.NETLINK_NETFILTER, nil)
+	if err != nil {
+		return 0, fmt.Errorf("dial ctnetlink: %w", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	return clearConntrackFamilyFiltered(conn, family, mask, targetBytes)
+}
+
+func tupleContainsIP(tupleBytes, targetIP []byte) bool {
+	ad, err := netlink.NewAttributeDecoder(tupleBytes)
+	if err != nil {
+		return false
+	}
+	for ad.Next() {
+		if ad.Type() != ctnlCTATupleIP {
+			continue
+		}
+		ipAD, err := netlink.NewAttributeDecoder(ad.Bytes())
+		if err != nil {
+			continue
+		}
+		for ipAD.Next() {
+			switch ipAD.Type() {
+			case ctnlCTAIPv4Src, ctnlCTAIPv4Dst, ctnlCTAIPv6Src, ctnlCTAIPv6Dst:
+				if bytes.Equal(ipAD.Bytes(), targetIP) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func clearConntrackFamily(conn *netlink.Conn, family uint8, mask uint32) (int, error) {
+	return clearConntrackFamilyFiltered(conn, family, mask, nil)
+}
+
+func clearConntrackFamilyFiltered(conn *netlink.Conn, family uint8, mask uint32, filterIP []byte) (int, error) {
 	dumpReq := netlink.Message{
 		Header: netlink.Header{
 			Type:  netlink.HeaderType((nfnlSubsysCTNetlink << 8) | ipctnlMsgCTGet),
@@ -91,16 +155,20 @@ func clearConntrackFamily(conn *netlink.Conn, family uint8, mask uint32) (int, e
 			continue
 		}
 		var (
-			ctMark    uint32
-			tupleOrig []byte
-			zoneBytes []byte
-			hasZone   bool
+			ctMark     uint32
+			tupleOrig  []byte
+			tupleReply []byte
+			zoneBytes  []byte
+			hasZone    bool
 		)
 		for ad.Next() {
 			switch ad.Type() {
 			case ctnlCTATupleOrig:
 				b := ad.Bytes()
 				tupleOrig = append([]byte(nil), b...)
+			case ctnlCTATupleReply:
+				b := ad.Bytes()
+				tupleReply = append([]byte(nil), b...)
 			case ctnlCTAMark:
 				if b := ad.Bytes(); len(b) == 4 {
 					ctMark = binary.BigEndian.Uint32(b)
@@ -111,13 +179,17 @@ func clearConntrackFamily(conn *netlink.Conn, family uint8, mask uint32) (int, e
 				hasZone = true
 			}
 		}
-		if (ctMark&mask) != 0 && len(tupleOrig) > 0 {
-			targets = append(targets, ctEntryToClear{
-				tupleOrig: tupleOrig,
-				hasZone:   hasZone,
-				zoneBytes: zoneBytes,
-			})
+		if (ctMark&mask) == 0 || len(tupleOrig) == 0 {
+			continue
 		}
+		if len(filterIP) > 0 && !tupleContainsIP(tupleOrig, filterIP) && !tupleContainsIP(tupleReply, filterIP) {
+			continue
+		}
+		targets = append(targets, ctEntryToClear{
+			tupleOrig: tupleOrig,
+			hasZone:   hasZone,
+			zoneBytes: zoneBytes,
+		})
 	}
 
 	cleared := 0

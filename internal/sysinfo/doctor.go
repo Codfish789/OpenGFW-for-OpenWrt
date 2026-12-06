@@ -3,11 +3,13 @@
 package sysinfo
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // CheckStatus summarizes a single read-only environment diagnostic item.
@@ -206,12 +208,20 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 
 	// 5. iproute2 (`ip` full) for multi-WAN policy routing
 	if opts.RoutingEnabled {
-		if _, err := exec.LookPath("ip"); err == nil {
-			rep.Checks = append(rep.Checks, DiagnosticCheck{
-				Name:   "iproute2",
-				Status: StatusOK,
-				Detail: "ip command available for multi-WAN policy tables",
-			})
+		if ipBin, err := exec.LookPath("ip"); err == nil {
+			if ipSupportsSuppressPrefixlen(ipBin) {
+				rep.Checks = append(rep.Checks, DiagnosticCheck{
+					Name:   "iproute2",
+					Status: StatusOK,
+					Detail: "ip-full available with suppress_prefixlength support for multi-WAN policy tables",
+				})
+			} else {
+				rep.Checks = append(rep.Checks, DiagnosticCheck{
+					Name:   "iproute2",
+					Status: StatusWarn,
+					Detail: "ip binary lacks suppress_prefixlength (likely BusyBox ip); install ip-full for complete multi-WAN LAN bypass rules",
+				})
+			}
 		} else {
 			rep.Healthy = false
 			rep.Checks = append(rep.Checks, DiagnosticCheck{
@@ -221,14 +231,36 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 			})
 		}
 
-		// 6. rp_filter check (strict mode = 1 drops asymmetric multi-WAN return packets)
+		// 6. rp_filter check (strict mode = 1 drops asymmetric multi-WAN return packets;
+		// Linux evaluates max(conf.all.rp_filter, conf.<iface>.rp_filter)).
 		if raw, err := os.ReadFile(opts.RPFilterPath); err == nil {
 			val := strings.TrimSpace(string(raw))
-			if val == "1" {
+			var strictIfaces []string
+			if opts.RPFilterPath == "/proc/sys/net/ipv4/conf/all/rp_filter" {
+				if entries, dErr := os.ReadDir("/proc/sys/net/ipv4/conf"); dErr == nil {
+					for _, ent := range entries {
+						name := ent.Name()
+						if name == "all" || name == "default" || name == "lo" {
+							continue
+						}
+						if b, rErr := os.ReadFile(filepath.Join("/proc/sys/net/ipv4/conf", name, "rp_filter")); rErr == nil {
+							if strings.TrimSpace(string(b)) == "1" {
+								strictIfaces = append(strictIfaces, name)
+							}
+						}
+					}
+				}
+			}
+			if val == "1" || len(strictIfaces) > 0 {
+				detail := "net.ipv4.conf.all.rp_filter=" + val
+				if len(strictIfaces) > 0 {
+					detail += " (strict rp_filter=1 on: " + strings.Join(strictIfaces, ", ") + ")"
+				}
+				detail += "; set loose_rp_filter=true or rp_filter=2 for multi-WAN PBR"
 				rep.Checks = append(rep.Checks, DiagnosticCheck{
 					Name:   "rp_filter",
 					Status: StatusWarn,
-					Detail: "net.ipv4.conf.all.rp_filter=1 (strict); set loose_rp_filter=true or rp_filter=2 for multi-WAN PBR",
+					Detail: detail,
 				})
 			} else {
 				rep.Checks = append(rep.Checks, DiagnosticCheck{
@@ -300,19 +332,31 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 	return rep
 }
 
+func ipSupportsSuppressPrefixlen(ipBin string) bool {
+	cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(cctx, ipBin, "rule", "help").CombinedOutput()
+	return strings.Contains(string(out), "suppress_prefixlength")
+}
+
 func detectMwan3State(uciText string) (enabledIfaces int, nonStickyRules int) {
 	sectionType := ""
 	ifaceEnabled := false
-	ruleNonSticky := false
+	ruleStickyOne := false
+	ruleHasPolicy := false
+	ruleExplicitNonSticky := false
 	flush := func() {
 		if sectionType == "interface" && ifaceEnabled {
 			enabledIfaces++
 		}
-		if sectionType == "rule" && ruleNonSticky {
+		// In OpenWrt mwan3, omitted `option sticky` defaults to 0 (non-sticky).
+		if sectionType == "rule" && (ruleExplicitNonSticky || (ruleHasPolicy && !ruleStickyOne)) {
 			nonStickyRules++
 		}
 		ifaceEnabled = false
-		ruleNonSticky = false
+		ruleStickyOne = false
+		ruleHasPolicy = false
+		ruleExplicitNonSticky = false
 	}
 	for _, line := range strings.Split(uciText, "\n") {
 		s := strings.TrimSpace(line)
@@ -331,8 +375,17 @@ func detectMwan3State(uciText string) (enabledIfaces int, nonStickyRules int) {
 			if sectionType == "interface" && key == "enabled" && val == "1" {
 				ifaceEnabled = true
 			}
-			if sectionType == "rule" && key == "sticky" && val == "0" {
-				ruleNonSticky = true
+			if sectionType == "rule" {
+				if key == "use_policy" && val != "" && val != "default" && val != "unreachable" && val != "blackhole" {
+					ruleHasPolicy = true
+				}
+				if key == "sticky" {
+					if val == "1" {
+						ruleStickyOne = true
+					} else {
+						ruleExplicitNonSticky = true
+					}
+				}
 			}
 		}
 	}
@@ -356,11 +409,12 @@ func detectFlowOffload(uciText string) (sw, hw bool) {
 		}
 		fields := strings.Fields(s)
 		if len(fields) >= 3 && fields[0] == "option" {
+			key := strings.Trim(fields[1], "'\"")
 			val := strings.Trim(fields[2], "'\"")
-			if fields[1] == "flow_offloading" && val == "1" {
+			if key == "flow_offloading" && val == "1" {
 				sw = true
 			}
-			if fields[1] == "flow_offloading_hw" && val == "1" {
+			if key == "flow_offloading_hw" && val == "1" {
 				hw = true
 			}
 		}

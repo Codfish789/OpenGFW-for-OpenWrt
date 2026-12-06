@@ -68,9 +68,10 @@ type AFPacketIO struct {
 
 	enforcer *afFlowEnforcer
 
-	mu  sync.Mutex
-	fds []int
-	wg  sync.WaitGroup
+	mu         sync.Mutex
+	fds        []int
+	loopCancel context.CancelFunc
+	wg         sync.WaitGroup
 
 	// Fast-path accepted/finalized stream bypass cache keyed by exact canonical 5-tuple
 	// (no 32-bit FNV collision risk).
@@ -240,6 +241,7 @@ func (a *AFPacketIO) Register(ctx context.Context, cb PacketCallback) error {
 
 	protoBE := htons(unix.ETH_P_ALL)
 	opened := make([]int, 0, len(a.ifaces))
+	auxEnabled := make([]bool, 0, len(a.ifaces))
 	for i, ifc := range a.ifaces {
 		fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(protoBE))
 		if err != nil {
@@ -253,6 +255,7 @@ func (a *AFPacketIO) Register(ctx context.Context, cb PacketCallback) error {
 			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, a.cfg.ReadBuffer)
 		}
 		_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: 250000})
+		auxOK := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_AUXDATA, 1) == nil
 		// Attach Classic BPF filter in kernel for Ethernet interfaces only: accept IPv4 (0x0800),
 		// IPv6 (0x86DD), 802.1Q/802.1ad/QinQ VLANs (0x8100/0x88A8/0x9100), and PPPoE Session (0x8864).
 		// Skip Ethernet BPF filter on raw L3 interfaces (WireGuard, TUN, PPP).
@@ -286,18 +289,22 @@ func (a *AFPacketIO) Register(ctx context.Context, cb PacketCallback) error {
 			return fmt.Errorf("bind AF_PACKET socket to %s: %w", ifc.Name, err)
 		}
 		opened = append(opened, fd)
+		auxEnabled = append(auxEnabled, auxOK)
 	}
+	loopCtx, loopCancel := context.WithCancel(ctx)
 	a.fds = opened
+	a.loopCancel = loopCancel
 	a.mu.Unlock()
 
 	for i, fd := range opened {
 		fd := fd
 		ifName := a.ifaces[i].Name
 		rawIP := a.ifaceRawIP[i]
+		auxOK := auxEnabled[i]
 		a.wg.Add(1)
 		go func() {
 			defer a.wg.Done()
-			a.readLoop(ctx, fd, ifName, rawIP, cb)
+			a.readLoop(loopCtx, fd, ifName, rawIP, auxOK, cb)
 		}()
 	}
 	return nil
@@ -366,18 +373,19 @@ func (a *AFPacketIO) isBypassedSubnet(m ParsedPacketMeta) bool {
 	return false
 }
 
-func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP bool, cb PacketCallback) {
+func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP bool, auxdataEnabled bool, cb PacketCallback) {
 	defer func() {
 		if r := recover(); r != nil {
 			a.logger.Error("recovered panic in afpacket readLoop", slog.String("iface", ifName), slog.Any("panic", r))
 		}
 	}()
 	buf := make([]byte, 65536)
+	oob := make([]byte, 128)
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		n, from, err := unix.Recvfrom(fd, buf, 0)
+		n, oobn, _, from, err := unix.Recvmsg(fd, buf, oob, 0)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
 				continue
@@ -390,13 +398,24 @@ func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP 
 		}
 		capTS := time.Now()
 		csumPartial := false
+		if auxdataEnabled && oobn > 0 {
+			if cmsgs, parseErr := unix.ParseSocketControlMessage(oob[:oobn]); parseErr == nil {
+				for _, cm := range cmsgs {
+					if cm.Header.Level == unix.SOL_PACKET && cm.Header.Type == unix.PACKET_AUXDATA && len(cm.Data) >= 4 {
+						tpStatus := binary.NativeEndian.Uint32(cm.Data[0:4])
+						if (tpStatus & unix.TP_STATUS_CSUMNOTREADY) != 0 {
+							csumPartial = true
+						}
+					}
+				}
+			}
+		}
 		if sll, ok := from.(*unix.SockaddrLinklayer); ok {
 			if sll.Pkttype == unix.PACKET_BROADCAST || sll.Pkttype == unix.PACKET_MULTICAST {
 				continue
 			}
-			// Linux TX checksum offload (CHECKSUM_PARTIAL) leaves L4 checksums unfinalized on
-			// PACKET_OUTGOING frames until NIC transmission; skip RFC 793 checksum rejection on them.
-			if sll.Pkttype == unix.PACKET_OUTGOING {
+			// Fallback only when PACKET_AUXDATA sockopt is unavailable on legacy kernels.
+			if !auxdataEnabled && sll.Pkttype == unix.PACKET_OUTGOING {
 				csumPartial = true
 			}
 		}
@@ -521,8 +540,12 @@ func (a *AFPacketIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecisio
 		return nil
 	}
 	err := a.enforcer.EnforceVerdict(ap.meta, dec)
-	if err == nil && dec.Verdict == protocol.VerdictDropStream {
-		a.markFastSkip(ap.meta, 60)
+	if err == nil {
+		if dec.Verdict == protocol.VerdictDropStream {
+			a.markFastSkip(ap.meta, 60)
+		} else if dec.Verdict == protocol.VerdictRouteStream && !dec.ResetTCP && ap.meta.SrcPort != 53 && ap.meta.DstPort != 53 {
+			a.markFastSkip(ap.meta, 120)
+		}
 	}
 	return err
 }
@@ -580,8 +603,11 @@ func (a *AFPacketIO) FlushForAudit() error {
 			"blocked_flow_v4", "blocked_flow_v6",
 			"reroute_rst_v4", "reroute_rst_v6",
 		} {
-			cmd := exec.Command("nft", "flush", "set", "inet", nftBlockTableName, setName)
-			if out, err := cmd.CombinedOutput(); err != nil {
+			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cmd := exec.CommandContext(cctx, "nft", "flush", "set", "inet", nftBlockTableName, setName)
+			out, err := cmd.CombinedOutput()
+			cancel()
+			if err != nil {
 				msg := strings.TrimSpace(string(out))
 				if !strings.Contains(msg, "No such file or directory") {
 					errs = append(errs, fmt.Sprintf("%s: %v (%s)", setName, err, msg))
@@ -596,9 +622,13 @@ func (a *AFPacketIO) FlushForAudit() error {
 }
 
 func (a *AFPacketIO) installNFTBlockEnforcer() error {
-	_ = exec.Command("nft", "delete", "table", "inet", nftBlockTableName).Run()
+	delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = exec.CommandContext(delCtx, "nft", "delete", "table", "inet", nftBlockTableName).Run()
+	delCancel()
 	script := BuildNFTBlockEnforcerScript(a.cfg.RST)
-	cmd := exec.Command("nft", "-f", "-")
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("nft block table apply: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -614,17 +644,27 @@ func (a *AFPacketIO) Close() error {
 	a.mu.Lock()
 	fds := a.fds
 	a.fds = nil
+	cancelLoop := a.loopCancel
+	a.loopCancel = nil
 	hadRules := a.enforcer.RulesInstalled()
 	a.enforcer.SetRulesInstalled(false)
 	a.mu.Unlock()
 
-	for _, fd := range fds {
-		_ = unix.Close(fd)
+	// Cancel and join readLoops BEFORE closing raw socket FDs to prevent closing
+	// an FD concurrently in Recvmsg (which could race with FD reuse).
+	if cancelLoop != nil {
+		cancelLoop()
 	}
 	a.wg.Wait()
 
+	for _, fd := range fds {
+		_ = unix.Close(fd)
+	}
+
 	if hadRules && a.useNFT {
-		_ = exec.Command("nft", "delete", "table", "inet", nftBlockTableName).Run()
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(cctx, "nft", "delete", "table", "inet", nftBlockTableName).Run()
+		cancel()
 	}
 	return nil
 }

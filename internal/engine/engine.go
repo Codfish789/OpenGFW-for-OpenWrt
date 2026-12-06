@@ -76,8 +76,9 @@ type Engine struct {
 	policy      atomic.Pointer[policyHolder]
 	classifier  atomic.Pointer[classifier.Engine]
 
-	modeMu    sync.RWMutex
-	modeEpoch atomic.Uint64
+	modeTransitionMu sync.Mutex
+	modeMu           sync.RWMutex
+	modeEpoch        atomic.Uint64
 
 	defrag *ipFragReassembler
 
@@ -216,7 +217,7 @@ func (e *Engine) withEnforceGuard(fn func(mode protocol.Mode)) {
 	fn(mode)
 }
 
-func (e *Engine) flushAuditStateLocked() error {
+func (e *Engine) flushAuditState() error {
 	var flushErr error
 	if cleaner, ok := e.io.(dataplane.AuditStateCleaner); ok {
 		if err := cleaner.FlushForAudit(); err != nil {
@@ -240,26 +241,30 @@ func (e *Engine) flushAuditStateLocked() error {
 
 // SetMode atomically and serially transitions the active enforcement mode, bumping the
 // mode epoch so any queued async commands from the previous mode are discarded.
-// When entering ModeAudit, synchronously flushes OpenGFW-owned kernel block sets and
-// dynamic PBR entries before returning so audit mode is immediately non-interfering.
+// When entering ModeAudit, releases modeMu before flushing kernel state so workers never
+// stall on subprocess/netlink I/O while modeTransitionMu keeps mode switches serialized.
 func (e *Engine) SetMode(mode protocol.Mode) (uint64, error) {
 	if !mode.Valid() {
 		return e.ModeEpoch(), fmt.Errorf("invalid enforcement mode %q", mode)
 	}
-	e.modeMu.Lock()
-	defer e.modeMu.Unlock()
+	e.modeTransitionMu.Lock()
+	defer e.modeTransitionMu.Unlock()
 
+	e.modeMu.Lock()
 	holder := e.policy.Load()
 	if holder == nil || holder.engine == nil {
+		e.modeMu.Unlock()
 		return e.ModeEpoch(), fmt.Errorf("policy engine unavailable")
 	}
 	if err := holder.engine.SetMode(mode); err != nil {
+		e.modeMu.Unlock()
 		return e.ModeEpoch(), err
 	}
 	epoch := e.modeEpoch.Add(1)
+	e.modeMu.Unlock()
 
 	if mode == protocol.ModeAudit {
-		if err := e.flushAuditStateLocked(); err != nil {
+		if err := e.flushAuditState(); err != nil {
 			return epoch, err
 		}
 	}
@@ -267,11 +272,13 @@ func (e *Engine) SetMode(mode protocol.Mode) (uint64, error) {
 }
 
 // SyncPolicyAndMode atomically hot-swaps classifier and policy under modeMu, bumps
-// modeEpoch if the enforcement mode changed, and flushes audit state when entering ModeAudit.
+// modeEpoch if the enforcement mode changed, and flushes audit state outside modeMu
+// when entering ModeAudit.
 func (e *Engine) SyncPolicyAndMode(p pkgpolicy.Engine, c *classifier.Engine) (oldMode, newMode protocol.Mode, flushErr error) {
-	e.modeMu.Lock()
-	defer e.modeMu.Unlock()
+	e.modeTransitionMu.Lock()
+	defer e.modeTransitionMu.Unlock()
 
+	e.modeMu.Lock()
 	if prev := e.policy.Load(); prev != nil && prev.engine != nil {
 		oldMode = prev.engine.Mode()
 	}
@@ -281,6 +288,7 @@ func (e *Engine) SyncPolicyAndMode(p pkgpolicy.Engine, c *classifier.Engine) (ol
 			w.setClassifier(c)
 		}
 	}
+	needFlush := false
 	if p != nil {
 		newMode = p.Mode()
 		e.policy.Store(&policyHolder{engine: p})
@@ -291,14 +299,21 @@ func (e *Engine) SyncPolicyAndMode(p pkgpolicy.Engine, c *classifier.Engine) (ol
 			e.modeEpoch.Add(1)
 		}
 		if newMode == protocol.ModeAudit {
-			flushErr = e.flushAuditStateLocked()
+			needFlush = true
 		}
+	}
+	e.modeMu.Unlock()
+
+	if needFlush {
+		flushErr = e.flushAuditState()
 	}
 	return oldMode, newMode, flushErr
 }
 
 // UpdatePolicy hot-swaps the active policy ruleset across all workers lock-free.
 func (e *Engine) UpdatePolicy(p pkgpolicy.Engine) {
+	e.modeTransitionMu.Lock()
+	defer e.modeTransitionMu.Unlock()
 	e.modeMu.Lock()
 	defer e.modeMu.Unlock()
 	e.policy.Store(&policyHolder{engine: p})
@@ -793,15 +808,25 @@ func (e *Engine) dispatch(ctx context.Context, pkt protocol.Packet) (keep bool) 
 
 	streamID := pkt.StreamID()
 	if isIPFragmentRaw(raw) {
-		reassembled, ready := e.defrag.ReassembleRaw(raw, capTS)
-		if !ready {
+		reassembled, status := e.defrag.ReassembleRawStatus(raw, capTS)
+		switch status {
+		case defragMalformed:
+			if e.ioCapsFn().InlinePacketDrop {
+				_ = e.io.SetVerdict(pkt, protocol.VerdictDecision{Verdict: protocol.VerdictDrop})
+			} else {
+				_ = e.io.SetVerdict(pkt, protocol.VerdictDecision{Verdict: protocol.VerdictAccept})
+			}
+			return true
+		case defragPending:
 			_ = e.io.SetVerdict(pkt, protocol.VerdictDecision{Verdict: protocol.VerdictAccept})
 			return true
 		}
 		raw = reassembled
-		if meta, ok := dataplane.ComputeCanonicalStreamID(raw); ok {
-			streamID = meta.StreamID
-			if rp, ok := pkt.(dataplane.ReassembledPacketProvider); ok {
+		// Only override streamID on copy-based packets (AF_PACKET) where StreamID was hashed
+		// from zero ports on non-first fragments; preserve NFQUEUE's conntrack ID shard affinity.
+		if rp, ok := pkt.(dataplane.ReassembledPacketProvider); ok {
+			if meta, okMeta := dataplane.ComputeCanonicalStreamID(raw); okMeta {
+				streamID = meta.StreamID
 				pkt = rp.WithReassembledMeta(meta, raw)
 			}
 		}

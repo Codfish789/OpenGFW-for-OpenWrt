@@ -63,6 +63,32 @@ func TestConfigRejectsPathTraversalAndOutOfMaskMark(t *testing.T) {
 	if err := cfg2.Validate(); err == nil {
 		t.Fatalf("expected validation failure on mark outside routing.mark_mask")
 	}
+
+	// Target mark using the internal NFQUEUE commit bit (0x00800000) MUST be rejected.
+	cfg3 := Default()
+	cfg3.Routing.Targets = []protocol.WANTarget{
+		{
+			Name:      "commit_bit_collision",
+			Interface: "eth1",
+			TableID:   201,
+			Mark:      0x00800000,
+		},
+	}
+	if err := cfg3.Validate(); err == nil {
+		t.Fatalf("expected validation failure on mark colliding with NFQUEUE commit bit 0x00800000")
+	}
+
+	// Valid target mark must populate IO.RouteMarks for portable constant-RHS nftables rules.
+	cfg4 := Default()
+	cfg4.Routing.Targets = []protocol.WANTarget{
+		{Name: "wan2", Interface: "eth1", TableID: 201, Mark: 0x00030000},
+	}
+	if err := cfg4.Validate(); err != nil {
+		t.Fatalf("expected valid config with wan2 target: %v", err)
+	}
+	if len(cfg4.IO.RouteMarks) != 1 || cfg4.IO.RouteMarks[0] != 0x00030000 {
+		t.Fatalf("expected IO.RouteMarks=[0x30000], got %x", cfg4.IO.RouteMarks)
+	}
 }
 
 func TestConfigRejectsUnauthenticatedNonLoopbackAPIAndUnsafeGeoPath(t *testing.T) {

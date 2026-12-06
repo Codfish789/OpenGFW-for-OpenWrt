@@ -122,12 +122,34 @@ func ComputeOrphanedResources(oldTargets, activeTargets []protocol.WANTarget) Or
 	return out
 }
 
+// MarkConfigUpdater is optionally implemented by routing Backends to synchronize
+// mark mask / accept / drop values when RoutingConfig changes on live reload.
+type MarkConfigUpdater interface {
+	UpdateMarkConfig(markMask, acceptMark, dropMark uint32)
+}
+
 // ValidateTargets validates a candidate WANTarget list before any kernel mutation occurs.
 func ValidateTargets(targets []protocol.WANTarget) error {
+	return ValidateTargetsWithConfig(targets, 0, 0, 0)
+}
+
+// ValidateTargetsWithConfig validates a candidate WANTarget list against the active mark
+// mask and reserved accept/drop/commit bits before any kernel mutation occurs.
+func ValidateTargetsWithConfig(targets []protocol.WANTarget, markMask, acceptMark, dropMark uint32) error {
+	commitBit := uint32(0)
+	if markMask != 0 {
+		commitBit = config.CommitBit(markMask, acceptMark, dropMark)
+	}
 	seenNames := make(map[string]struct{}, len(targets))
 	seenSuffix := make(map[string]string, len(targets))
 	seenTables := make(map[int]string, len(targets))
 	seenMarks := make(map[uint32]string, len(targets))
+	if acceptMark != 0 {
+		seenMarks[acceptMark] = "accept_mark"
+	}
+	if dropMark != 0 {
+		seenMarks[dropMark] = "drop_mark"
+	}
 	for _, t := range targets {
 		name := strings.TrimSpace(t.Name)
 		if name == "" {
@@ -151,6 +173,15 @@ func ValidateTargets(targets []protocol.WANTarget) error {
 		seenTables[t.TableID] = name
 		if t.Mark == 0 {
 			return fmt.Errorf("wan target %q has zero fwmark", name)
+		}
+		if markMask != 0 && (t.Mark & ^markMask) != 0 {
+			return fmt.Errorf("wan target %q mark 0x%x lies outside mark_mask 0x%x", name, t.Mark, markMask)
+		}
+		if commitBit != 0 && (t.Mark&commitBit) != 0 {
+			return fmt.Errorf("wan target %q mark 0x%x collides with internal NFQUEUE commit bit 0x%x", name, t.Mark, commitBit)
+		}
+		if markMask != 0 && t.Mask != 0 && t.Mask != markMask {
+			return fmt.Errorf("wan target %q mask 0x%x must match mark_mask 0x%x", name, t.Mask, markMask)
 		}
 		if prev, dup := seenMarks[t.Mark]; dup {
 			return fmt.Errorf("wan target %q duplicates fwmark 0x%x used by %q", name, t.Mark, prev)
@@ -261,12 +292,15 @@ func (m *Manager) ApplyTargets(targets []protocol.WANTarget) error {
 }
 
 func (m *Manager) applyTargetsLocked(cfg config.RoutingConfig, targets []protocol.WANTarget) error {
-	if err := ValidateTargets(targets); err != nil {
+	if err := ValidateTargetsWithConfig(targets, cfg.MarkMask, cfg.AcceptMark, cfg.DropMark); err != nil {
 		return err
 	}
 
 	oldCfg := m.cfg
 	oldTargets := m.snapshotTargetsLocked()
+	if upd, ok := m.backend.(MarkConfigUpdater); ok {
+		upd.UpdateMarkConfig(cfg.MarkMask, cfg.AcceptMark, cfg.DropMark)
+	}
 
 	nextTargets := make(map[string]protocol.WANTarget, len(targets))
 	nextOrder := make([]string, 0, len(targets))
@@ -302,6 +336,9 @@ func (m *Manager) applyTargetsLocked(cfg config.RoutingConfig, targets []protoco
 			}
 		}
 		// Re-ensure previously committed targets and restore the PBR routing chain.
+		if upd, ok := m.backend.(MarkConfigUpdater); ok {
+			upd.UpdateMarkConfig(oldCfg.MarkMask, oldCfg.AcceptMark, oldCfg.DropMark)
+		}
 		if oldCfg.Enabled && len(oldTargets) > 0 {
 			for _, ot := range oldTargets {
 				_ = m.backend.EnsureTarget(ot, oldCfg.LooseRPFilter)
@@ -360,6 +397,9 @@ func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName 
 	if meta.DstIP == nil {
 		return 0, false, fmt.Errorf("destination IP is nil")
 	}
+	if isPrivateOrSpecialRouteIP(meta.DstIP) {
+		return 0, false, fmt.Errorf("refusing to insert private/local destination IP %s into WAN PBR set", meta.DstIP.String())
+	}
 
 	now := time.Now()
 	key, isIPv6 := buildRouteKey(target.Granularity, meta)
@@ -389,6 +429,22 @@ func (m *Manager) RouteFlow(targetName string, meta protocol.FlowMeta, ruleName 
 	}
 
 	return target.Mark, target.ResetTCPOnReroute && meta.Proto == protocol.ProtoTCP, nil
+}
+
+func isPrivateOrSpecialRouteIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// Carrier-grade NAT 100.64.0.0/10 and broadcast 255.255.255.255
+		if (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) || (ip4[0] == 255 && ip4[1] == 255 && ip4[2] == 255 && ip4[3] == 255) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildRouteKey(gran protocol.RouteGranularity, meta protocol.FlowMeta) (string, bool) {
