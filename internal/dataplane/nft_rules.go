@@ -4,6 +4,7 @@ package dataplane
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -33,14 +34,63 @@ func sanitizeNFTRouteMarks(cfg config.IOConfig, commitBit uint32) []uint32 {
 	return slices.Compact(out)
 }
 
+func sanitizeNFTIPList(entries []string, wantV6 bool) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				continue
+			}
+			p = p.Masked()
+			if p.Addr().Unmap().Is6() != wantV6 {
+				continue
+			}
+			out = append(out, p.String())
+			continue
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			continue
+		}
+		a = a.Unmap()
+		if a.Is6() != wantV6 {
+			continue
+		}
+		out = append(out, a.String())
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func writeNFTIPSet(b *strings.Builder, name, addrType string, elems []string) {
+	fmt.Fprintf(b, "  set %s {\n", name)
+	fmt.Fprintf(b, "    type %s\n", addrType)
+	b.WriteString("    flags interval\n")
+	b.WriteString("    auto-merge\n")
+	if len(elems) > 0 {
+		fmt.Fprintf(b, "    elements = { %s }\n", strings.Join(elems, ", "))
+	}
+	b.WriteString("  }\n")
+}
+
 // BuildNFTScript generates the Linux nftables ruleset for NFQUEUE interception.
 // Kept platform-independent so unit tests verify kernel rule validity on every OS:
 //   - Uses ONLY constant-RHS bitwise OR (`NFT_BITWISE_BOOL`), guaranteeing full compatibility
 //     with every stable OpenWrt release (Linux 5.4+ / nftables 0.9.4+, including 22.03/23.05/24.10/25.12).
 //   - Never emits `oifname` in prerouting/input or `iifname` in output.
 //   - Never emits `reject with tcp reset` in prerouting (kernel rejects it with EOPNOTSUPP).
-//   - Explicitly exempts local/broadcast/multicast + ICMP/ICMPv6/IGMP before TCP-only
-//     `ct state invalid` drop so IPv6 NDP/RS/RA/NS/NA/MLD are never dropped.
+//   - Exposes kernel interval sets (`wl_src_v4`, `wl_src_v6`, `wl_dst_v4`, `wl_dst_v6`) so
+//     whitelisted hosts/CIDRs stamp $OGFW_ACCEPT and bypass NFQUEUE with zero userspace copies.
+//   - Explicitly exempts local/broadcast/multicast + ICMP/ICMPv6/IGMP and skips NFQUEUE on
+//     `ct state invalid` (`accept` instead of `drop`, delegating invalid drops to native fw4).
 //   - Installs `prerouting` at `priority mangle + 2` (-148) so it ALWAYS runs deterministically
 //     AFTER mwan3 / pbr (`priority mangle` = -150) regardless of table reload order.
 //   - Installs `*_post` chains so NFQUEUE verdicts signal ct->mark updates via a transient
@@ -49,6 +99,10 @@ func sanitizeNFTRouteMarks(cfg config.IOConfig, commitBit uint32) []uint32 {
 func BuildNFTScript(cfg config.IOConfig) string {
 	commitBit := NFQCommitBit(cfg.MarkMask, cfg.AcceptMark, cfg.DropMark)
 	routeMarks := sanitizeNFTRouteMarks(cfg, commitBit)
+	wlSrcV4 := sanitizeNFTIPList(cfg.WhitelistSrcV4, false)
+	wlSrcV6 := sanitizeNFTIPList(cfg.WhitelistSrcV6, true)
+	wlDstV4 := sanitizeNFTIPList(cfg.WhitelistDstV4, false)
+	wlDstV6 := sanitizeNFTIPList(cfg.WhitelistDstV6, true)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "define OGFW_QUEUE = %d\n", cfg.QueueNum)
@@ -64,6 +118,10 @@ func BuildNFTScript(cfg config.IOConfig) string {
 	}
 	b.WriteString("\n")
 	fmt.Fprintf(&b, "table inet %s {\n", nftTableName)
+	writeNFTIPSet(&b, "wl_src_v4", "ipv4_addr", wlSrcV4)
+	writeNFTIPSet(&b, "wl_src_v6", "ipv6_addr", wlSrcV6)
+	writeNFTIPSet(&b, "wl_dst_v4", "ipv4_addr", wlDstV4)
+	writeNFTIPSet(&b, "wl_dst_v6", "ipv6_addr", wlDstV6)
 
 	writeCommonHeader := func(sb *strings.Builder, hasIif, hasOif bool) {
 		if hasIif {
@@ -97,6 +155,12 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_ACCEPT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT accept\n")
 		// Already accepted streams fast-path straight to kernel forwarding / flow offload.
 		sb.WriteString("    ct mark & $OGFW_MASK == $OGFW_ACCEPT counter accept\n")
+		// Kernel IP whitelist fast-path: stamp $OGFW_ACCEPT on packet #1 so whitelisted flows
+		// bypass NFQUEUE with 100% zero-copy direct handoff into fw4 flowtable.
+		sb.WriteString("    ip saddr @wl_src_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")
+		sb.WriteString("    ip6 saddr @wl_src_v6 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")
+		sb.WriteString("    ip daddr @wl_dst_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")
+		sb.WriteString("    ip6 daddr @wl_dst_v6 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")
 		// Restore per-target PBR marks onto skb->mark using portable constant-RHS bitwise OR.
 		for _, rm := range routeMarks {
 			fmt.Fprintf(sb, "    ct mark & $OGFW_MASK == 0x%x meta mark set (meta mark & $OGFW_INVMASK) | 0x%x counter accept\n", rm, rm)
@@ -174,8 +238,9 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		b.WriteString("    fib daddr type local tcp dport != 53 accept\n")
 		b.WriteString("    fib daddr type local udp dport != 53 accept\n")
 		b.WriteString("    fib daddr type local meta l4proto != { tcp, udp } accept\n")
-		// Drop invalid/bad-checksum TCP packets before NFQUEUE to block TCP chaff/overlap desync attacks.
-		b.WriteString("    meta l4proto tcp ct state invalid counter drop\n")
+		// Skip NFQUEUE for conntrack-invalid packets (e.g. late FIN/RST under mwan3 or Wi-Fi
+		// sleep/reconnect) without dropping them; leave invalid drop policy to native fw4.
+		b.WriteString("    ct state invalid counter accept\n")
 		// NOTE: Linux nftables forbids `reject with tcp reset` in prerouting; when RST is enabled,
 		// drop-marked TCP packets are rejected cleanly in `forward_enforce` / `input_enforce`.
 		if cfg.RST {

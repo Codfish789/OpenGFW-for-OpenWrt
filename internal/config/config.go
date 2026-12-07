@@ -122,10 +122,17 @@ type IOConfig struct {
 	MarkMask          uint32   `yaml:"mark_mask" json:"mark_mask"`
 	BypassInterfaces  []string `yaml:"bypass_interfaces,omitempty" json:"bypass_interfaces,omitempty"`
 	BypassSubnets     []string `yaml:"bypass_subnets,omitempty" json:"bypass_subnets,omitempty"`
+	LANInterfaces     []string `yaml:"lan_interfaces,omitempty" json:"lan_interfaces,omitempty"`
 	ManageFirewall    bool     `yaml:"manage_firewall" json:"manage_firewall"`
 	// RouteMarks is populated during Config.Validate() from Routing.Targets so nftables
 	// post-verdict commit chains can emit portable constant-RHS rules on all Linux kernels (>= 5.4).
 	RouteMarks []uint32 `yaml:"-" json:"-"`
+	// WhitelistSrcV4/V6 and WhitelistDstV4/V6 are synchronized from Hub static + runtime
+	// IP whitelists so opengfw_dpi can zero-copy fast-path whitelisted flows straight into fw4.
+	WhitelistSrcV4 []string `yaml:"-" json:"-"`
+	WhitelistSrcV6 []string `yaml:"-" json:"-"`
+	WhitelistDstV4 []string `yaml:"-" json:"-"`
+	WhitelistDstV6 []string `yaml:"-" json:"-"`
 }
 
 // CommitBit returns the highest spare bit inside mask not used by acceptMark or dropMark.
@@ -191,9 +198,11 @@ type RoutingConfig struct {
 
 // AuditConfig configures zero-flash-wear in-memory auditing and structured logging.
 type AuditConfig struct {
-	RingSize int    `yaml:"ring_size" json:"ring_size"`
-	LogLevel string `yaml:"log_level" json:"log_level"`
-	JSONLogs bool   `yaml:"json_logs" json:"json_logs"`
+	RingSize          int           `yaml:"ring_size" json:"ring_size"`
+	LogLevel          string        `yaml:"log_level" json:"log_level"`
+	JSONLogs          bool          `yaml:"json_logs" json:"json_logs"`
+	LogEnforcedBlocks bool          `yaml:"log_enforced_blocks" json:"log_enforced_blocks"`
+	BlockLogInterval  time.Duration `yaml:"block_log_interval,omitempty" json:"block_log_interval,omitempty"`
 }
 
 // APIConfig configures the local control API consumed by LuCI / rpcd / CLI.
@@ -275,9 +284,11 @@ func Default() *Config {
 			LooseRPFilter:   true,
 		},
 		Audit: AuditConfig{
-			RingSize: 1024,
-			LogLevel: "info",
-			JSONLogs: false,
+			RingSize:          1024,
+			LogLevel:          "info",
+			JSONLogs:          false,
+			LogEnforcedBlocks: true,
+			BlockLogInterval:  60 * time.Second,
 		},
 		Notify: NotifyConfig{
 			Enabled:  false,
@@ -417,6 +428,12 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid io.bypass_interfaces entry %q", iface)
 		}
 	}
+	for _, iface := range c.IO.LANInterfaces {
+		iface = strings.TrimSpace(iface)
+		if iface != "" && !ValidInterfaceName(iface) {
+			return fmt.Errorf("invalid io.lan_interfaces entry %q", iface)
+		}
+	}
 	for _, cidr := range c.IO.BypassSubnets {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
 			return fmt.Errorf("invalid io.bypass_subnets entry %q: %w", cidr, err)
@@ -437,6 +454,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Audit.RingSize > 32768 {
 		return errors.New("audit.ring_size exceeds router memory safety cap (32768)")
+	}
+	if c.Audit.BlockLogInterval <= 0 {
+		c.Audit.BlockLogInterval = 60 * time.Second
 	}
 	if c.Notify.Enabled && c.Notify.WebhookURL != "" {
 		u, err := url.Parse(strings.TrimSpace(c.Notify.WebhookURL))

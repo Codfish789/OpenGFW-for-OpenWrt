@@ -59,7 +59,7 @@ func DefaultRules() []config.ClassifierRuleConfig {
 			Enabled:  true,
 			Category: string(protocol.CategoryOther),
 			Protocols: []string{
-				"ssh", "socks", "http_connect", "fet", "udp_fet",
+				"ssh", "socks", "http_connect",
 			},
 		},
 	}

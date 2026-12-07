@@ -1509,3 +1509,9 @@ msgstr "第 2 层将第 1 层识别的协议与 GeoIP 地区/类别、GeoSite、
 
 msgid "Next-Hop IPv6 Gateway (Optional)"
 msgstr "下一跳 IPv6 网关（可选）"
+
+msgid "Environment Health Alert"
+msgstr "运行环境健康告警"
+
+msgid "Full Diagnostics"
+msgstr "查看完整诊断"

@@ -30,6 +30,12 @@ var DefaultDHCPPaths = []string{
 // DiscoverLANClients merges OpenWrt DHCP leases and Linux /proc/net/arp neighbor entries
 // into a bounded, sorted slice of LAN devices for 1-click LuCI policy selection.
 func DiscoverLANClients(dhcpPaths []string, arpPath string) []LANClient {
+	return DiscoverLANClientsForInterfaces(dhcpPaths, arpPath, nil)
+}
+
+// DiscoverLANClientsForInterfaces merges OpenWrt DHCP leases and Linux /proc/net/arp neighbor
+// entries filtered to configured LAN interfaces (excluding WAN ISP gateways such as wan/pppoe-*).
+func DiscoverLANClientsForInterfaces(dhcpPaths []string, arpPath string, lanInterfaces []string) []LANClient {
 	if len(dhcpPaths) == 0 {
 		dhcpPaths = DefaultDHCPPaths
 	}
@@ -37,12 +43,19 @@ func DiscoverLANClients(dhcpPaths []string, arpPath string) []LANClient {
 		arpPath = "/proc/net/arp"
 	}
 
+	allowedIfaces := make(map[string]struct{}, len(lanInterfaces))
+	for _, raw := range lanInterfaces {
+		if iface := strings.ToLower(strings.TrimSpace(raw)); iface != "" {
+			allowedIfaces[iface] = struct{}{}
+		}
+	}
+
 	byIP := make(map[string]*LANClient, 32)
 
 	for _, path := range dhcpPaths {
 		parseDHCPLeasesFile(path, byIP)
 	}
-	parseARPTableFile(arpPath, byIP)
+	parseARPTableFile(arpPath, byIP, allowedIfaces)
 
 	out := make([]LANClient, 0, len(byIP))
 	for _, c := range byIP {
@@ -114,7 +127,30 @@ func parseDHCPLeasesFile(path string, dst map[string]*LANClient) {
 	}
 }
 
-func parseARPTableFile(path string, dst map[string]*LANClient) {
+func isLikelyWANInterface(iface string) bool {
+	low := strings.ToLower(strings.TrimSpace(iface))
+	if low == "" {
+		return false
+	}
+	if low == "wan" || low == "wan6" || low == "wan2" || low == "wan2_6" {
+		return true
+	}
+	for _, prefix := range []string{"wan", "pppoe-", "wwan", "usb", "lte", "modem", "tun", "wg"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateOrLANIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+func parseARPTableFile(path string, dst map[string]*LANClient, allowedIfaces map[string]struct{}) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -146,8 +182,18 @@ func parseARPTableFile(path string, dst map[string]*LANClient) {
 		if mac == "00:00:00:00:00:00" {
 			continue
 		}
-		online := flags != "0x0"
 		ipStr := ip.String()
+		_, fromDHCP := dst[ipStr]
+		if len(allowedIfaces) > 0 {
+			if _, ok := allowedIfaces[strings.ToLower(iface)]; !ok {
+				continue
+			}
+		} else {
+			if isLikelyWANInterface(iface) || (!fromDHCP && !isPrivateOrLANIP(ip)) {
+				continue
+			}
+		}
+		online := flags != "0x0"
 		c, ok := dst[ipStr]
 		if !ok {
 			if len(dst) >= maxDiscoveredClients {

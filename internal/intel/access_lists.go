@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,9 +24,22 @@ type accessList struct {
 	srcIPs      *IPSet
 	dstIPs      *IPSet
 	allIPs      *IPSet
+	srcV4       []string
+	srcV6       []string
+	dstV4       []string
+	dstV6       []string
 	domains     *DomainTrie
 	ipCount     int
 	domainCount int
+}
+
+// WhitelistIPSnapshot contains canonical deduplicated IPv4/IPv6 CIDR/IP entries from
+// both static and active runtime whitelists for kernel NFQUEUE fast-path synchronization.
+type WhitelistIPSnapshot struct {
+	SrcV4 []string
+	SrcV6 []string
+	DstV4 []string
+	DstV6 []string
 }
 
 func newEmptyAccessList() *accessList {
@@ -104,12 +118,20 @@ func compileAccessList(inline []string, filePath string, ipGuard func(string) er
 
 		// Auto-detect IP or CIDR (IPv4 or IPv6).
 		isIP := false
+		isV6 := false
+		canonicalIP := ""
 		if strings.Contains(entry, "/") {
-			if _, err := netip.ParsePrefix(entry); err == nil {
+			if p, err := netip.ParsePrefix(entry); err == nil {
+				p = p.Masked()
 				isIP = true
+				isV6 = p.Addr().Unmap().Is6()
+				canonicalIP = p.String()
 			}
-		} else if _, err := netip.ParseAddr(entry); err == nil {
+		} else if a, err := netip.ParseAddr(entry); err == nil {
+			a = a.Unmap()
 			isIP = true
+			isV6 = a.Is6()
+			canonicalIP = a.String()
 		}
 
 		if isIP {
@@ -124,11 +146,28 @@ func compileAccessList(inline []string, filePath string, ipGuard func(string) er
 			switch scope {
 			case "src":
 				_ = al.srcIPs.Add(entry)
+				if isV6 {
+					al.srcV6 = append(al.srcV6, canonicalIP)
+				} else {
+					al.srcV4 = append(al.srcV4, canonicalIP)
+				}
 			case "dst":
 				_ = al.dstIPs.Add(entry)
+				if isV6 {
+					al.dstV6 = append(al.dstV6, canonicalIP)
+				} else {
+					al.dstV4 = append(al.dstV4, canonicalIP)
+				}
 			default:
 				_ = al.srcIPs.Add(entry)
 				_ = al.dstIPs.Add(entry)
+				if isV6 {
+					al.srcV6 = append(al.srcV6, canonicalIP)
+					al.dstV6 = append(al.dstV6, canonicalIP)
+				} else {
+					al.srcV4 = append(al.srcV4, canonicalIP)
+					al.dstV4 = append(al.dstV4, canonicalIP)
+				}
 			}
 			al.ipCount++
 			return nil
@@ -173,6 +212,14 @@ func compileAccessList(inline []string, filePath string, ipGuard func(string) er
 	al.srcIPs.Finalize()
 	al.dstIPs.Finalize()
 	al.allIPs.Finalize()
+	slices.Sort(al.srcV4)
+	al.srcV4 = slices.Compact(al.srcV4)
+	slices.Sort(al.srcV6)
+	al.srcV6 = slices.Compact(al.srcV6)
+	slices.Sort(al.dstV4)
+	al.dstV4 = slices.Compact(al.dstV4)
+	slices.Sort(al.dstV6)
+	al.dstV6 = slices.Compact(al.dstV6)
 	return al, nil
 }
 
@@ -371,6 +418,85 @@ func (h *Hub) matchesAutoAccessList(kind string, srcIP, dstIP net.IP) bool {
 	return matched
 }
 
+// SetOnWhitelistChange registers a callback fired (without holding locks) when runtime
+// auto-whitelist entries are added or removed so kernel nftables sets stay synchronized.
+func (h *Hub) SetOnWhitelistChange(fn func()) {
+	if h == nil {
+		return
+	}
+	h.listMu.Lock()
+	h.onWhitelistChange = fn
+	h.listMu.Unlock()
+}
+
+func (h *Hub) notifyWhitelistChange() {
+	h.listMu.RLock()
+	fn := h.onWhitelistChange
+	h.listMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// SnapshotWhitelistIPs returns canonical IPv4/IPv6 src and dst CIDRs/IPs from both static
+// configuration and active non-expired runtime auto-whitelist entries.
+func (h *Hub) SnapshotWhitelistIPs() WhitelistIPSnapshot {
+	if h == nil {
+		return WhitelistIPSnapshot{}
+	}
+	var snap WhitelistIPSnapshot
+	h.listMu.RLock()
+	if h.whitelist != nil {
+		snap.SrcV4 = append(snap.SrcV4, h.whitelist.srcV4...)
+		snap.SrcV6 = append(snap.SrcV6, h.whitelist.srcV6...)
+		snap.DstV4 = append(snap.DstV4, h.whitelist.dstV4...)
+		snap.DstV6 = append(snap.DstV6, h.whitelist.dstV6...)
+	}
+	h.listMu.RUnlock()
+
+	now := time.Now()
+	h.autoListMu.RLock()
+	if h.autoWhitelist != nil {
+		for _, elem := range h.autoWhitelist.items {
+			it := elem.Value.(*autoListItem)
+			if autoEntryExpired(it.entry, now) {
+				continue
+			}
+			a, err := netip.ParseAddr(it.entry.IP)
+			if err != nil {
+				continue
+			}
+			a = a.Unmap()
+			s := a.String()
+			switch it.entry.Scope {
+			case "src":
+				if a.Is6() {
+					snap.SrcV6 = append(snap.SrcV6, s)
+				} else {
+					snap.SrcV4 = append(snap.SrcV4, s)
+				}
+			case "dst":
+				if a.Is6() {
+					snap.DstV6 = append(snap.DstV6, s)
+				} else {
+					snap.DstV4 = append(snap.DstV4, s)
+				}
+			}
+		}
+	}
+	h.autoListMu.RUnlock()
+
+	slices.Sort(snap.SrcV4)
+	snap.SrcV4 = slices.Compact(snap.SrcV4)
+	slices.Sort(snap.SrcV6)
+	snap.SrcV6 = slices.Compact(snap.SrcV6)
+	slices.Sort(snap.DstV4)
+	snap.DstV4 = slices.Compact(snap.DstV4)
+	slices.Sort(snap.DstV6)
+	snap.DstV6 = slices.Compact(snap.DstV6)
+	return snap
+}
+
 // AddAutoAccessIP inserts a bounded runtime IP entry into Layer-0 whitelist or blacklist
 // triggered by a Layer-3 rule (zero flash wear). Safety guards:
 //   - Never auto-blacklists a private/LAN destination IP, known shared CDN, or public DNS resolver.
@@ -405,22 +531,26 @@ func (h *Hub) AddAutoAccessIP(kind, scope string, ip net.IP, reason string, ttl 
 	// Canonical lock ordering: listMu.RLock -> autoListMu.Lock prevents TOCTOU races
 	// between static/auto whitelist/blacklist checks and insertion.
 	h.listMu.RLock()
-	defer h.listMu.RUnlock()
 	h.autoListMu.Lock()
-	defer h.autoListMu.Unlock()
 
 	if kind == "blacklist" {
 		if h.whitelist != nil && ((scope == "src" && h.whitelist.matchesIP(ip, nil)) || (scope == "dst" && h.whitelist.matchesIP(nil, ip))) {
+			h.autoListMu.Unlock()
+			h.listMu.RUnlock()
 			return false
 		}
 		if h.autoWhitelist != nil {
 			if e, ok := h.autoWhitelist.get(key); ok && !autoEntryExpired(e, now) {
+				h.autoListMu.Unlock()
+				h.listMu.RUnlock()
 				return false
 			}
 		}
 	} else {
 		// Auto-whitelist must never override an admin's explicit static persistent blacklist!
 		if h.blacklist != nil && ((scope == "src" && h.blacklist.matchesIP(ip, nil)) || (scope == "dst" && h.blacklist.matchesIP(nil, ip))) {
+			h.autoListMu.Unlock()
+			h.listMu.RUnlock()
 			return false
 		}
 	}
@@ -445,6 +575,11 @@ func (h *Hub) AddAutoAccessIP(kind, scope string, ip net.IP, reason string, ttl 
 		AddedAt:   now,
 		ExpiresAt: exp,
 	}, now)
+	h.autoListMu.Unlock()
+	h.listMu.RUnlock()
+	if kind == "whitelist" {
+		h.notifyWhitelistChange()
+	}
 	return true
 }
 
@@ -457,12 +592,12 @@ func (h *Hub) RemoveAutoAccessIP(kind, scope string, ip net.IP) bool {
 	scope = strings.ToLower(strings.TrimSpace(scope))
 	ipStr := ip.String()
 	h.autoListMu.Lock()
-	defer h.autoListMu.Unlock()
 	m := h.autoWhitelist
 	if kind == "blacklist" {
 		m = h.autoBlacklist
 	}
 	if m == nil {
+		h.autoListMu.Unlock()
 		return false
 	}
 	removed := false
@@ -474,6 +609,10 @@ func (h *Hub) RemoveAutoAccessIP(kind, scope string, ip net.IP) bool {
 				removed = true
 			}
 		}
+	}
+	h.autoListMu.Unlock()
+	if removed && kind == "whitelist" {
+		h.notifyWhitelistChange()
 	}
 	return removed
 }

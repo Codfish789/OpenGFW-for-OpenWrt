@@ -63,6 +63,12 @@ type RouteMarkSyncer interface {
 	SyncRouteMarks(marks []uint32) error
 }
 
+// WhitelistSyncer is optionally implemented by NFQUEUE backends so kernel IP whitelist sets
+// (`wl_src_v4`, `wl_src_v6`, `wl_dst_v4`, `wl_dst_v6`) bypass NFQUEUE with zero userspace copies.
+type WhitelistSyncer interface {
+	SyncWhitelist(srcV4, srcV6, dstV4, dstV6 []string) error
+}
+
 // ChecksumPartialPacket is optionally implemented by packets captured from Linux TX-offloaded
 // interfaces (e.g., AF_PACKET PACKET_OUTGOING with CHECKSUM_PARTIAL) where L4 checksums are
 // computed later by the NIC hardware and must not be discarded as invalid chaff.

@@ -229,17 +229,26 @@ func TestThreeLayerDetectClassifyRouteGatewayIP(t *testing.T) {
 		t.Fatalf("circumvention flow should route to side_router mark=0x40000, got %+v", decCirc)
 	}
 
-	// 2. Domestic CN encrypted TCP (non-accelerator) -> Layer 1: fet -> Layer 2: other -> Layer 3: audit+allow!
+	// 2. Outbound SSH -> Layer 1: ssh -> Layer 2: other -> Layer 3: audit+allow!
 	cnIP := net.ParseIP("113.252.32.203")
-	cipherPkt := make([]byte, 256)
-	_, _ = rand.Read(cipherPkt)
-	cipherPkt[0] = 0xAA
-	_ = io.inject(302, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53002, 80, 10, true, nil))
-	decOther := io.inject(302, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53002, 80, 11, false, cipherPkt))
+	_ = io.inject(302, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53002, 22, 10, true, nil))
+	decOther := io.inject(302, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53002, 22, 11, false, []byte("SSH-2.0-OpenSSH_9.6\r\n")))
 	if decOther.Verdict != protocol.VerdictAcceptStream {
 		cancel()
 		<-doneCh
-		t.Fatalf("domestic CN other flow should audit+allow, got %+v", decOther)
+		t.Fatalf("other tunnel (SSH) flow should audit+allow, got %+v", decOther)
+	}
+
+	// 2b. Domestic CN high-entropy TCP (FET) -> denoised (must NOT trigger circumvention or spam other audit).
+	cipherPkt := make([]byte, 256)
+	_, _ = rand.Read(cipherPkt)
+	cipherPkt[0] = 0xAA
+	_ = io.inject(303, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53003, 80, 10, true, nil))
+	decCNFET := io.inject(303, serializeTCPPacket(net.ParseIP("192.168.1.50"), cnIP, 53003, 80, 11, false, cipherPkt))
+	if decCNFET.Verdict == protocol.VerdictDropStream || decCNFET.Verdict == protocol.VerdictRouteStream {
+		cancel()
+		<-doneCh
+		t.Fatalf("domestic CN FET must not be blocked/routed, got %+v", decCNFET)
 	}
 
 	// Wait for workers to exit so post-SetVerdict deferred audit commits complete deterministically.

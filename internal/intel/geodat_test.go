@@ -108,6 +108,12 @@ func TestGeoIPAndGeoSitePureGoDecoder(t *testing.T) {
 	if geoSite.TagsCount() != 1 {
 		t.Fatalf("expected 1 geosite tag, got %d", geoSite.TagsCount())
 	}
+	if geoSite.raw != nil {
+		t.Fatalf("LoadGeoSiteFile must stay disk-indexed with zero pinned raw payload in RAM")
+	}
+	if err := geoSite.ValidateContent(); err != nil {
+		t.Fatalf("disk-backed GeoSiteDB ValidateContent failed: %v", err)
+	}
 	if !geoSite.Match("mail.google.com", "google") {
 		t.Fatalf("expected RootDomain match for mail.google.com")
 	}

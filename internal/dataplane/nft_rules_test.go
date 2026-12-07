@@ -33,12 +33,33 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	cfg.EnableDNSSnoop = true
 	cfg.BypassInterfaces = []string{"lo", "wg_mgmt"}
 	cfg.RouteMarks = []uint32{0x00030000, 0x00040000}
+	cfg.WhitelistSrcV4 = []string{"192.168.1.116", "10.20.0.0/16"}
+	cfg.WhitelistSrcV6 = []string{"fd00::116"}
+	cfg.WhitelistDstV4 = []string{"203.0.113.50"}
+	cfg.WhitelistDstV6 = []string{"2001:db8::/32"}
 
 	script := BuildNFTScript(cfg)
 
-	// NET-01: prerouting must NEVER contain `reject` or `oifname`, must run at priority mangle + 2
-	// (strictly AFTER mwan3/pbr priority mangle = -150), must exempt local/broadcast/multicast and
-	// ICMP/ICMPv6/IGMP, and must scope `ct state invalid` drop strictly to TCP.
+	// Kernel whitelist sets must be defined in table inet opengfw_dpi with interval+auto-merge.
+	for _, wantSet := range []string{
+		"set wl_src_v4 {",
+		"elements = { 10.20.0.0/16, 192.168.1.116 }",
+		"set wl_src_v6 {",
+		"elements = { fd00::116 }",
+		"set wl_dst_v4 {",
+		"elements = { 203.0.113.50 }",
+		"set wl_dst_v6 {",
+		"elements = { 2001:db8::/32 }",
+	} {
+		if !strings.Contains(script, wantSet) {
+			t.Fatalf("missing kernel whitelist set definition %q:\n%s", wantSet, script)
+		}
+	}
+
+	// NET-01: prerouting must NEVER contain `reject`, `oifname`, or `ct state invalid ... drop`,
+	// must run at priority mangle + 2 (strictly AFTER mwan3/pbr priority mangle = -150),
+	// must zero-copy whitelist fast-path with $OGFW_ACCEPT mark, must exempt local/broadcast/multicast
+	// and ICMP/ICMPv6/IGMP, and must accept (skip NFQUEUE) on `ct state invalid`.
 	preBody := extractChainBody(t, script, "prerouting")
 	if !strings.Contains(preBody, "priority mangle + 2") {
 		t.Fatalf("prerouting must use priority mangle + 2 to run deterministically after mwan3:\n%s", preBody)
@@ -49,11 +70,20 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	if strings.Contains(preBody, "oifname") {
 		t.Fatalf("illegal `oifname` match found inside prerouting chain:\n%s", preBody)
 	}
+	if strings.Contains(preBody, "ct state invalid counter drop") {
+		t.Fatalf("prerouting must NOT drop conntrack-invalid packets (delegate drops to native fw4):\n%s", preBody)
+	}
+	if !strings.Contains(preBody, "ip saddr @wl_src_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
+		!strings.Contains(preBody, "ip6 saddr @wl_src_v6 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
+		!strings.Contains(preBody, "ip daddr @wl_dst_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
+		!strings.Contains(preBody, "ip6 daddr @wl_dst_v6 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") {
+		t.Fatalf("prerouting missing zero-copy kernel whitelist fast-path rules:\n%s", preBody)
+	}
 	if !strings.Contains(preBody, "fib daddr type { broadcast, multicast } accept") ||
 		!strings.Contains(preBody, "fib daddr type local tcp dport != 53 accept") ||
 		!strings.Contains(preBody, "meta l4proto { icmp, icmpv6, igmp } accept") ||
-		!strings.Contains(preBody, "meta l4proto tcp ct state invalid counter drop") {
-		t.Fatalf("prerouting missing local/ICMPv6 exemptions or TCP-scoped invalid drop:\n%s", preBody)
+		!strings.Contains(preBody, "ct state invalid counter accept") {
+		t.Fatalf("prerouting missing local/ICMPv6 exemptions or invalid-state accept skip:\n%s", preBody)
 	}
 	if !strings.Contains(preBody, "ct mark & $OGFW_MASK == 0x30000 meta mark set (meta mark & $OGFW_INVMASK) | 0x30000 counter accept") {
 		t.Fatalf("prerouting missing portable constant-RHS route mark restore:\n%s", preBody)
@@ -175,6 +205,10 @@ func TestBuildNFTScriptKernelNFTCheck(t *testing.T) {
 				c.BypassInterfaces = []string{"wg0"}
 				c.BypassSubnets = []string{"10.0.0.0/8", "fd00::/8"}
 				c.RouteMarks = []uint32{0x00030000, 0x00040000}
+				c.WhitelistSrcV4 = []string{"192.168.1.116", "192.168.10.0/24"}
+				c.WhitelistSrcV6 = []string{"fd00::116"}
+				c.WhitelistDstV4 = []string{"203.0.113.10"}
+				c.WhitelistDstV6 = []string{"2001:db8::/32"}
 				return c
 			}(),
 		},

@@ -5,12 +5,15 @@ package analyzers_test
 import (
 	"encoding/binary"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/anytls"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/hysteria2"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/reality"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tuic"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/vpn"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -220,5 +223,120 @@ func TestVPNEntropyAndOpenVPNTCPHardening(t *testing.T) {
 	ovSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, []byte{0x00, 0x20, 7 << 3})
 	if u, _ := ovSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, []byte{0x00, 0x20, 8 << 3}); u != nil && u.Props.Bool("detected") {
 		t.Fatalf("truncated 3-byte TCP OpenVPN should not trigger detected: %+v", u)
+	}
+}
+
+type mockUpstreamMismatchHub struct {
+	*intel.Hub
+	detail string
+}
+
+func (m *mockUpstreamMismatchHub) VerifySNIConsistency(_ string, _ net.IP) (pkgintel.SNIConsistency, string) {
+	return pkgintel.SNIMismatch, m.detail
+}
+
+func (m *mockUpstreamMismatchHub) VerifySNIConsistencyForClient(_ string, _, _ net.IP) (pkgintel.SNIConsistency, string) {
+	return pkgintel.SNIMismatch, m.detail
+}
+
+func TestUpstreamSNIMismatchDNSPoisoningZeroFP(t *testing.T) {
+	baseHub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	mockHub := &mockUpstreamMismatchHub{
+		Hub:    baseHub,
+		detail: "sni_ip_mismatch_upstream(upstream=142.250.190.4,172.217.24.4)",
+	}
+	clientIP := net.ParseIP("192.168.1.206")
+	poisonedFBIP := net.ParseIP("69.171.235.22")
+	vpsIP := net.ParseIP("198.51.100.77")
+
+	ch := buildTLS13ClientHello("www.google.com", []string{"h2", "http/1.1"}, true)
+	sid := ch[5+4+2+32+1 : 5+4+2+32+1+32]
+
+	// 1. China DNS-poisoned direct TLS on TCP:443 (SNI=www.google.com -> 69.171.235.22):
+	//    ClientHello alone MUST stay suspect-only (detected=false) and record upstream IPs.
+	rSt := (&reality.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: clientIP, DstIP: poisonedFBIP, DstPort: 443},
+		Intel: mockHub,
+	})
+	u1, done1 := rSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+	if done1 || u1 == nil || u1.Props.Bool("detected") || !u1.Props.Bool("suspect") {
+		t.Fatalf("DNS-poisoned TLS ClientHello must stay suspect-only (no smart-mode FP): done=%v upd=%+v", done1, u1)
+	}
+	if !strings.Contains(u1.Props.String("reason"), "upstream=142.250.190.4,172.217.24.4") {
+		t.Fatalf("expected upstream IPs in reality reason, got %q", u1.Props.String("reason"))
+	}
+	// Poisoned IP returns TLS 1.3 ServerHello + normal 2800B cert flight, then client rejects with TLS Alert (0x15).
+	shWithFullCert := append(buildTLS13ServerHelloRecord(sid), makeTLSAppData(2800)...)
+	u2, done2 := rSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, shWithFullCert)
+	if done2 || (u2 != nil && u2.Props.Bool("detected")) {
+		t.Fatalf("DNS-poisoned TLS ServerHello with normal cert must not be detected: done=%v upd=%+v", done2, u2)
+	}
+	tlsAlert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x2a} // fatal bad_certificate
+	u3, done3 := rSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, tlsAlert)
+	if !done3 || u3 == nil || u3.Props.Bool("detected") || !u3.Props.Bool("suspect") {
+		t.Fatalf("TLS Alert after mismatched cert must finish as suspect-only, not detected: done=%v upd=%+v", done3, u3)
+	}
+
+	// 2. Real VLESS+REALITY on TCP:443 with upstream SNI mismatch + forged 420B Ed25519 cert flight -> detected=true!
+	realSt := (&reality.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 443},
+		Intel: mockHub,
+	})
+	realSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+	shForged := append(buildTLS13ServerHelloRecord(sid), makeTLSAppData(420)...)
+	realSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, shForged)
+	uReal, doneReal := realSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(180))
+	if !doneReal || uReal == nil || !uReal.Props.Bool("detected") {
+		t.Fatalf("corroborated REALITY forged cert flight must detect: done=%v upd=%+v", doneReal, uReal)
+	}
+	if !strings.Contains(uReal.Props.String("sni_consistency_detail"), "upstream=142.250.190.4,172.217.24.4") {
+		t.Fatalf("expected upstream IPs in sni_consistency_detail, got %q", uReal.Props.String("sni_consistency_detail"))
+	}
+
+	// 3. Real VLESS+REALITY on non-standard port 24433 with upstream mismatch + ServerHello SessionID echo -> detected=true!
+	realNonStd := (&reality.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 24433},
+		Intel: mockHub,
+	})
+	if uPre, donePre := realNonStd.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch); donePre || (uPre != nil && uPre.Props.Bool("detected")) {
+		t.Fatalf("upstream-only mismatch should wait for ServerHello before detected: done=%v upd=%+v", donePre, uPre)
+	}
+	uEcho, doneEcho := realNonStd.Feed(pkganalyzer.DirServerToClient, false, false, 0, buildTLS13ServerHelloRecord(sid))
+	if !doneEcho || uEcho == nil || !uEcho.Props.Bool("detected") {
+		t.Fatalf("non-standard port TLS 1.3 ServerHello echo + upstream mismatch must detect: done=%v upd=%+v", doneEcho, uEcho)
+	}
+
+	// 4. China DNS-poisoned HTTP/3 QUIC on UDP:443 -> hysteria2 & tuic MUST stay suspect-only (detected=false)!
+	dcid := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	quicPkt := buildQUICv1Initial(dcid, "www.google.com", []string{"h3"})
+	h2Poison := (&hysteria2.Analyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: clientIP, DstIP: poisonedFBIP, DstPort: 443},
+		Intel: mockHub,
+	})
+	uH2, _ := h2Poison.Feed(pkganalyzer.DirClientToServer, quicPkt)
+	if uH2 == nil || uH2.Props.Bool("detected") || !uH2.Props.Bool("suspect") {
+		t.Fatalf("DNS-poisoned QUIC UDP:443 must not trigger hysteria2 detected (smart-mode FP): %+v", uH2)
+	}
+	if !strings.Contains(uH2.Props.String("reason"), "upstream=142.250.190.4,172.217.24.4") {
+		t.Fatalf("expected upstream IPs in hysteria2 reason, got %q", uH2.Props.String("reason"))
+	}
+
+	tuicPoison := (&tuic.Analyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: clientIP, DstIP: poisonedFBIP, DstPort: 443},
+		Intel: mockHub,
+	})
+	uT, _ := tuicPoison.Feed(pkganalyzer.DirClientToServer, quicPkt)
+	if uT == nil || uT.Props.Bool("detected") || !uT.Props.Bool("suspect") {
+		t.Fatalf("DNS-poisoned QUIC UDP:443 must not trigger tuic detected: %+v", uT)
+	}
+
+	// 5. Real Hysteria 2 on non-443 port (8443) with upstream mismatch + h3 ALPN -> detected=true!
+	h2Real := (&hysteria2.Analyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: clientIP, DstIP: vpsIP, DstPort: 8443},
+		Intel: mockHub,
+	})
+	uH2Real, _ := h2Real.Feed(pkganalyzer.DirClientToServer, quicPkt)
+	if uH2Real == nil || !uH2Real.Props.Bool("detected") {
+		t.Fatalf("Hysteria 2 on UDP:8443 with upstream mismatch must still detect: %+v", uH2Real)
 	}
 }

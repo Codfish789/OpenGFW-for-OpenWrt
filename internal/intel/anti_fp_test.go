@@ -138,8 +138,8 @@ func TestAntiFPCrossProviderAndIPFamilyGuards(t *testing.T) {
 		hasV4:     true,
 		expiresAt: now.Add(5 * time.Minute),
 	}, now)
-	if cons, detail := hub.VerifySNIConsistency("fastcdn.hoyoverse.com", vpsIP); cons != pkgintel.SNIMismatch {
-		t.Fatalf("Security regression: spoofed CloudFront SNI on VPS IP got %s (%s), want SNIMismatch", cons, detail)
+	if cons, detail := hub.VerifySNIConsistency("fastcdn.hoyoverse.com", vpsIP); cons != pkgintel.SNIMismatch || detail != "sni_ip_mismatch_upstream(upstream=108.138.7.6)" {
+		t.Fatalf("Security regression: spoofed CloudFront SNI on VPS IP got %s (%s), want SNIMismatch with upstream IP detail", cons, detail)
 	}
 	hub.storeVerifyEntry("broadcast.chat.bilibili.com", &verifyEntry{
 		ips:       map[string]struct{}{"119.3.10.10": {}},

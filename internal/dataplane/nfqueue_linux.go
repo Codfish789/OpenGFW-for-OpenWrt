@@ -41,6 +41,7 @@ var (
 	_ CapabilityProvider = (*NFQueueIO)(nil)
 	_ AuditStateCleaner  = (*NFQueueIO)(nil)
 	_ RouteMarkSyncer    = (*NFQueueIO)(nil)
+	_ WhitelistSyncer    = (*NFQueueIO)(nil)
 )
 
 type nfPacket struct {
@@ -359,6 +360,53 @@ func (n *NFQueueIO) SyncRouteMarks(marks []uint32) error {
 	return n.installNFTRules()
 }
 
+// SyncWhitelist atomically synchronizes IPv4/IPv6 src/dst whitelist sets in kernel opengfw_dpi
+// so whitelisted hosts and CIDRs bypass NFQUEUE with zero userspace copies.
+func (n *NFQueueIO) SyncWhitelist(srcV4, srcV6, dstV4, dstV6 []string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	nextSrcV4 := sanitizeNFTIPList(srcV4, false)
+	nextSrcV6 := sanitizeNFTIPList(srcV6, true)
+	nextDstV4 := sanitizeNFTIPList(dstV4, false)
+	nextDstV6 := sanitizeNFTIPList(dstV6, true)
+	if slices.Equal(n.cfg.WhitelistSrcV4, nextSrcV4) &&
+		slices.Equal(n.cfg.WhitelistSrcV6, nextSrcV6) &&
+		slices.Equal(n.cfg.WhitelistDstV4, nextDstV4) &&
+		slices.Equal(n.cfg.WhitelistDstV6, nextDstV6) {
+		return nil
+	}
+	n.cfg.WhitelistSrcV4 = nextSrcV4
+	n.cfg.WhitelistSrcV6 = nextSrcV6
+	n.cfg.WhitelistDstV4 = nextDstV4
+	n.cfg.WhitelistDstV6 = nextDstV6
+	if !n.cfg.ManageFirewall || !n.rulesInstalled {
+		return nil
+	}
+	if n.useNFT {
+		var b strings.Builder
+		writeSetSync := func(setName string, elems []string) {
+			fmt.Fprintf(&b, "flush set inet %s %s\n", nftTableName, setName)
+			if len(elems) > 0 {
+				fmt.Fprintf(&b, "add element inet %s %s { %s }\n", nftTableName, setName, strings.Join(elems, ", "))
+			}
+		}
+		writeSetSync("wl_src_v4", nextSrcV4)
+		writeSetSync("wl_src_v6", nextSrcV6)
+		writeSetSync("wl_dst_v4", nextDstV4)
+		writeSetSync("wl_dst_v6", nextDstV6)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(b.String())
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("nft whitelist sync failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	return n.installIPTablesRules()
+}
+
 func (n *NFQueueIO) Close() error {
 	n.mu.Lock()
 	if n.rulesInstalled {
@@ -525,6 +573,28 @@ func (n *NFQueueIO) installIPTablesRules() error {
 		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "--mark", accMark, "-j", "RETURN"); err != nil {
 			return err
 		}
+		wlSrc := n.cfg.WhitelistSrcV4
+		wlDst := n.cfg.WhitelistDstV4
+		if isV6Bin {
+			wlSrc = n.cfg.WhitelistSrcV6
+			wlDst = n.cfg.WhitelistDstV6
+		}
+		for _, cidr := range wlSrc {
+			if err := runIPT(bin, "-t", table, "-A", chain, "-s", cidr, "-j", "CONNMARK", "--set-xmark", accMark); err != nil {
+				return err
+			}
+			if err := runIPT(bin, "-t", table, "-A", chain, "-s", cidr, "-j", "RETURN"); err != nil {
+				return err
+			}
+		}
+		for _, cidr := range wlDst {
+			if err := runIPT(bin, "-t", table, "-A", chain, "-d", cidr, "-j", "CONNMARK", "--set-xmark", accMark); err != nil {
+				return err
+			}
+			if err := runIPT(bin, "-t", table, "-A", chain, "-d", cidr, "-j", "RETURN"); err != nil {
+				return err
+			}
+		}
 		if table == "mangle" || isForward {
 			// Restore/bypass non-drop PBR connmark bits so routed flows skip NFQUEUE in both prerouting and forward modes.
 			if table == "mangle" {
@@ -563,8 +633,8 @@ func (n *NFQueueIO) installIPTablesRules() error {
 			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "addrtype", "--dst-type", "LOCAL", "-p", "udp", "!", "--dport", "53", "-j", "RETURN"); err != nil {
 				return err
 			}
-			// Drop invalid/bad-checksum TCP packets before NFQUEUE to block TCP chaff/overlap desync attacks.
-			if err := runIPT(bin, "-t", table, "-A", chain, "-p", "tcp", "-m", "conntrack", "--ctstate", "INVALID", "-j", "DROP"); err != nil {
+			// Skip NFQUEUE for conntrack-invalid packets without dropping them; delegate drop policy to native fw3.
+			if err := runIPT(bin, "-t", table, "-A", chain, "-m", "conntrack", "--ctstate", "INVALID", "-j", "RETURN"); err != nil {
 				return err
 			}
 		}

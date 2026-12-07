@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -46,8 +47,41 @@ type DoctorOptions struct {
 	ProcModules        string // defaults to /proc/modules
 	RPFilterPath       string // defaults to /proc/sys/net/ipv4/conf/all/rp_filter
 	FirewallConfigPath string // defaults to /etc/config/firewall
+	FW4ForwardRules    string // optional injected `nft list chain inet fw4 forward` output for tests
 	Mwan3ConfigPath    string // defaults to /etc/config/mwan3
 	ProcVersionPath    string // defaults to /proc/version
+}
+
+// Mwan3NFQueueRisk summarizes Linux kernel + mwan3 multi-WAN compatibility risk for inline NFQUEUE.
+type Mwan3NFQueueRisk struct {
+	MultiWAN       bool
+	EnabledIfaces  int
+	NonStickyRules int
+	KernelRelease  string
+	RiskyKernel    bool // Linux 6.18.x / 6.19.x affected by nf_nat_oif_changed / CVE-2026-43084
+}
+
+// DetectMwan3NFQueueRisk inspects OpenWrt mwan3 configuration and Linux kernel version
+// to detect combinations vulnerable to inline PREROUTING NFQUEUE conntrack/NAT crashes.
+func DetectMwan3NFQueueRisk(mwan3ConfigPath, procVersionPath string) Mwan3NFQueueRisk {
+	if mwan3ConfigPath == "" {
+		mwan3ConfigPath = "/etc/config/mwan3"
+	}
+	if procVersionPath == "" {
+		procVersionPath = "/proc/version"
+	}
+	var risk Mwan3NFQueueRisk
+	rawMwan3, err := os.ReadFile(mwan3ConfigPath)
+	if err != nil {
+		return risk
+	}
+	risk.EnabledIfaces, risk.NonStickyRules = detectMwan3State(string(rawMwan3))
+	risk.MultiWAN = risk.EnabledIfaces >= 2
+	if rawVer, vErr := os.ReadFile(procVersionPath); vErr == nil {
+		risk.KernelRelease = extractKernelRelease(string(rawVer))
+		risk.RiskyKernel = isRiskyMwan3NFQueueKernel(risk.KernelRelease)
+	}
+	return risk
 }
 
 // RunDoctor performs safe, strictly read-only environment checks on router kernel
@@ -272,19 +306,34 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 		}
 	}
 
-	// 7. OpenWrt Flow Offloading / HWNAT check (can bypass multi-turn DPI analyzers).
+	// 7. OpenWrt Flow Offloading / HWNAT check (can bypass multi-turn DPI analyzers unless
+	//    software flowtable `flow add @ft` is gated by OpenGFW's ct mark in inet fw4 forward).
 	if rawFW, err := os.ReadFile(opts.FirewallConfigPath); err == nil {
 		swOffload, hwOffload := detectFlowOffload(string(rawFW))
-		if hwOffload || swOffload {
-			mode := "software flow_offloading"
-			if hwOffload {
-				mode = "hardware flow_offloading_hw"
-			}
+		if hwOffload {
 			rep.Checks = append(rep.Checks, DiagnosticCheck{
 				Name:   "flow_offload",
 				Status: StatusWarn,
-				Detail: mode + " enabled in firewall config; established packets may bypass multi-turn DPI (Trojan/AnyTLS/Mieru)",
+				Detail: "hardware flow_offloading_hw enabled in firewall config; offloaded flows bypass CPU/Netfilter multi-turn DPI (Trojan/AnyTLS/Mieru)",
 			})
+		} else if swOffload {
+			fw4Rules := opts.FW4ForwardRules
+			if fw4Rules == "" && opts.FirewallConfigPath == "/etc/config/firewall" {
+				fw4Rules = readFW4ForwardChain()
+			}
+			if detectFW4FlowOffloadGated(fw4Rules) {
+				rep.Checks = append(rep.Checks, DiagnosticCheck{
+					Name:   "flow_offload",
+					Status: StatusOK,
+					Detail: "software flow_offloading enabled and safely gated by OpenGFW ct mark in inet fw4 forward (only OpenGFW-allowed flows are offloaded)",
+				})
+			} else {
+				rep.Checks = append(rep.Checks, DiagnosticCheck{
+					Name:   "flow_offload",
+					Status: StatusWarn,
+					Detail: "software flow_offloading enabled in firewall config without OpenGFW ct mark gating in inet fw4 forward; established packets may bypass multi-turn DPI (Trojan/AnyTLS/Mieru)",
+				})
+			}
 		} else {
 			rep.Checks = append(rep.Checks, DiagnosticCheck{
 				Name:   "flow_offload",
@@ -296,36 +345,34 @@ func RunDoctor(opts DoctorOptions) DoctorReport {
 
 	// 8. mwan3 multi-WAN + inline NFQUEUE kernel compatibility check.
 	// Holding unconfirmed ct entries in PREROUTING NFQUEUE amplifies conntrack clashes under
-	// multi-WAN masquerade; on Linux 6.18+ kernels, nf_nat_oif_changed() on an unconfirmed ct
+	// multi-WAN masquerade; on Linux 6.18/6.19 kernels, nf_nat_oif_changed() on an unconfirmed ct
 	// (and concurrent nfqnl_recv_verdict CVE-2026-43084) can trigger kernel panics.
-	if rawMwan3, err := os.ReadFile(opts.Mwan3ConfigPath); err == nil {
-		enabledIfaces, nonStickyRules := detectMwan3State(string(rawMwan3))
-		if enabledIfaces >= 2 {
-			kver := ""
-			if rawVer, vErr := os.ReadFile(opts.ProcVersionPath); vErr == nil {
-				kver = extractKernelRelease(string(rawVer))
+	mwanRisk := DetectMwan3NFQueueRisk(opts.Mwan3ConfigPath, opts.ProcVersionPath)
+	if mwanRisk.MultiWAN {
+		if isAFPacket {
+			detail := "mwan3 multi-WAN detected; AF_PACKET mode avoids NFQUEUE inline reinjection and conntrack clash amplification"
+			if mwanRisk.RiskyKernel {
+				detail += " (safe protection active on Linux " + mwanRisk.KernelRelease + ")"
 			}
-			if isAFPacket {
-				rep.Checks = append(rep.Checks, DiagnosticCheck{
-					Name:   "mwan3_nfqueue_compat",
-					Status: StatusOK,
-					Detail: "mwan3 multi-WAN detected; AF_PACKET mode avoids NFQUEUE inline reinjection and conntrack clash amplification",
-				})
-			} else {
-				detail := "mwan3 multi-WAN detected alongside inline NFQUEUE (PREROUTING queueing amplifies unconfirmed conntrack clashes under masquerade"
-				if kver != "" {
-					detail += "; kernel " + kver
-				}
-				if nonStickyRules > 0 {
-					detail += "; non-sticky rules (sticky=0) detected"
-				}
-				detail += "); enable mwan3 sticky=1 or set capture_mode='afpacket' on Linux 6.18/6.19 kernels to avoid upstream nf_nat_oif_changed / CVE-2026-43084 crashes"
-				rep.Checks = append(rep.Checks, DiagnosticCheck{
-					Name:   "mwan3_nfqueue_compat",
-					Status: StatusWarn,
-					Detail: detail,
-				})
+			rep.Checks = append(rep.Checks, DiagnosticCheck{
+				Name:   "mwan3_nfqueue_compat",
+				Status: StatusOK,
+				Detail: detail,
+			})
+		} else {
+			detail := "mwan3 multi-WAN detected alongside inline NFQUEUE (PREROUTING queueing amplifies unconfirmed conntrack clashes under masquerade"
+			if mwanRisk.KernelRelease != "" {
+				detail += "; kernel " + mwanRisk.KernelRelease
 			}
+			if mwanRisk.NonStickyRules > 0 {
+				detail += "; non-sticky rules (sticky=0) detected"
+			}
+			detail += "); enable mwan3 sticky=1 or set capture_mode='afpacket' on Linux 6.18/6.19 kernels to avoid upstream nf_nat_oif_changed / CVE-2026-43084 crashes"
+			rep.Checks = append(rep.Checks, DiagnosticCheck{
+				Name:   "mwan3_nfqueue_compat",
+				Status: StatusWarn,
+				Detail: detail,
+			})
 		}
 	}
 
@@ -399,6 +446,59 @@ func extractKernelRelease(procVersion string) string {
 		return fields[2]
 	}
 	return ""
+}
+
+func isRiskyMwan3NFQueueKernel(kver string) bool {
+	if kver == "" {
+		return false
+	}
+	base, _, _ := strings.Cut(kver, "-")
+	parts := strings.Split(base, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return major == 6 && (minor == 18 || minor == 19)
+}
+
+func readFW4ForwardChain() string {
+	nftBin, err := exec.LookPath("nft")
+	if err != nil {
+		return ""
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, nftBin, "list", "chain", "inet", "fw4", "forward").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+// detectFW4FlowOffloadGated reports whether every `flow add @...` rule in `inet fw4 forward`
+// is gated by a `ct mark` predicate (e.g. OpenGFW's fw4 flow-gate include).
+func detectFW4FlowOffloadGated(nftRules string) bool {
+	if strings.TrimSpace(nftRules) == "" {
+		return false
+	}
+	gated := 0
+	ungated := 0
+	for _, raw := range strings.Split(nftRules, "\n") {
+		line := strings.TrimSpace(raw)
+		if !strings.Contains(line, "flow add @") {
+			continue
+		}
+		if strings.Contains(line, "ct mark") {
+			gated++
+		} else {
+			ungated++
+		}
+	}
+	return gated > 0 && ungated == 0
 }
 
 func detectFlowOffload(uciText string) (sw, hw bool) {

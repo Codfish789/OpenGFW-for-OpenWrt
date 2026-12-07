@@ -210,11 +210,21 @@ type runtimeController struct {
 	pktIO        dataplane.PacketIO
 	hub          *intel.Hub
 	pbr          *routing.Manager
+	auditRec     *audit.RingRecorder
 	mlBridge     *ml.Bridge
 	notifier     *notify.Dispatcher
 	eng          *engine.Engine
 	onModeChange func(protocol.Mode) error
 	logger       *slog.Logger
+}
+
+func (rc *runtimeController) LANInterfaces() []string {
+	rc.polMu.RLock()
+	defer rc.polMu.RUnlock()
+	if rc.curCfg == nil || len(rc.curCfg.IO.LANInterfaces) == 0 {
+		return nil
+	}
+	return append([]string(nil), rc.curCfg.IO.LANInterfaces...)
 }
 
 func (rc *runtimeController) Policy() pkgpolicy.Engine {
@@ -334,6 +344,12 @@ func (rc *runtimeController) Reload() error {
 	// Commit remaining in-memory subsystems atomically.
 	if rc.hub != nil && intelSnap != nil {
 		rc.hub.CommitConfigReload(intelSnap)
+		if wlSync, ok := rc.pktIO.(dataplane.WhitelistSyncer); ok {
+			wl := rc.hub.SnapshotWhitelistIPs()
+			if err := wlSync.SyncWhitelist(wl.SrcV4, wl.SrcV6, wl.DstV4, wl.DstV6); err != nil && rc.logger != nil {
+				rc.logger.Warn("failed to sync NFQUEUE kernel whitelist sets after reload", slog.Any("err", err))
+			}
+		}
 	}
 	if rc.mlBridge != nil {
 		rc.mlBridge.UpdateConfig(newCfg.ML)
@@ -341,6 +357,9 @@ func (rc *runtimeController) Reload() error {
 	}
 	if rc.notifier != nil {
 		rc.notifier.Reload(newCfg.Notify)
+	}
+	if rc.auditRec != nil {
+		rc.auditRec.ConfigureEnforcedBlockLog(rc.logger, newCfg.Audit.LogEnforcedBlocks, newCfg.Audit.BlockLogInterval)
 	}
 
 	rc.polMu.Lock()
@@ -422,7 +441,7 @@ func cmdValidate(args []string) error {
 		return err
 	}
 	logger := newLogger(cfg.Audit)
-	hub := intel.NewHub(cfg.Intel, nil)
+	hub := intel.NewHubDeferred(cfg.Intel, nil)
 	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
 		return fmt.Errorf("validate offline IP/domain lists: %w", err)
 	}
@@ -468,7 +487,7 @@ func cmdRun(args []string) error {
 		return fmt.Errorf("initialize dataplane: %w", err)
 	}
 
-	hub := intel.NewHub(cfg.Intel, pktIO.ProtectedDialContext)
+	hub := intel.NewHubDeferred(cfg.Intel, pktIO.ProtectedDialContext)
 	if err := hub.ReloadLists(cfg.Intel.IPLists, cfg.Intel.DomainLists); err != nil {
 		_ = pktIO.Close()
 		return fmt.Errorf("load offline IP/domain lists: %w", err)
@@ -477,11 +496,18 @@ func cmdRun(args []string) error {
 		_ = pktIO.Close()
 		return fmt.Errorf("load global whitelist/blacklist: %w", err)
 	}
+	if wlSync, ok := pktIO.(dataplane.WhitelistSyncer); ok {
+		wl := hub.SnapshotWhitelistIPs()
+		if err := wlSync.SyncWhitelist(wl.SrcV4, wl.SrcV6, wl.DstV4, wl.DstV6); err != nil {
+			logger.Warn("failed to initialize dataplane kernel whitelist", slog.Any("err", err))
+		}
+	}
 	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {
 		_ = pktIO.Close()
 		return fmt.Errorf("load geoip/geosite databases: %w", err)
 	}
 	auditRec := audit.NewRingRecorder(cfg.Audit.RingSize)
+	auditRec.ConfigureEnforcedBlockLog(logger, cfg.Audit.LogEnforcedBlocks, cfg.Audit.BlockLogInterval)
 	// Register defers in reverse shutdown order (LIFO):
 	// runCancel -> apiSrv.Shutdown -> pktIO.Close -> mlBridge.Close -> pbr.Close -> notifier.Close.
 	notifier := notify.NewDispatcher(cfg.Notify, pktIO.ProtectedDialContext, logger)
@@ -575,6 +601,7 @@ func cmdRun(args []string) error {
 		pktIO:         pktIO,
 		hub:           hub,
 		pbr:           pbr,
+		auditRec:      auditRec,
 		mlBridge:      mlBridge,
 		notifier:      notifier,
 		eng:           eng,
@@ -620,6 +647,7 @@ func cmdRun(args []string) error {
 		OnUnblockIP:      onUnblockIP,
 		SetModeFunc:      rtCtrl.SetMode,
 		OnModeChange:     onModeChange,
+		LANInterfaces:    rtCtrl.LANInterfaces,
 	}, logger)
 	if err := apiSrv.Start(); err != nil {
 		return fmt.Errorf("start control API: %w", err)
@@ -638,6 +666,29 @@ func cmdRun(args []string) error {
 	mlBridge.Start(ctx)
 	geoUpdater.Start(ctx)
 	hub.StartCleanup(ctx)
+
+	if wlSync, ok := pktIO.(dataplane.WhitelistSyncer); ok {
+		wlNotifyCh := make(chan struct{}, 1)
+		hub.SetOnWhitelistChange(func() {
+			select {
+			case wlNotifyCh <- struct{}{}:
+			default:
+			}
+		})
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-wlNotifyCh:
+					wl := hub.SnapshotWhitelistIPs()
+					if err := wlSync.SyncWhitelist(wl.SrcV4, wl.SrcV6, wl.DstV4, wl.DstV6); err != nil {
+						logger.Warn("failed to sync runtime kernel whitelist sets", slog.Any("err", err))
+					}
+				}
+			}
+		}()
+	}
 
 	// Sample 10-second telemetry deltas into in-memory ring buffer for LuCI trend graphs (zero flash wear).
 	go func() {

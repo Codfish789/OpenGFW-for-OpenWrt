@@ -18,6 +18,8 @@ func TestDiscoverLANClientsMergesDHCPAndARP(t *testing.T) {
 	arpData := "IP address       HW type     Flags       HW address            Mask     Device\n" +
 		"192.168.1.101    0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan\n" +
 		"192.168.1.150    0x1         0x2         11:22:33:44:55:66     *        br-lan\n" +
+		"60.17.248.1      0x1         0x2         de:ad:be:ef:00:01     *        wan\n" +
+		"192.168.100.1    0x1         0x2         de:ad:be:ef:00:02     *        eth0\n" +
 		"192.168.1.199    0x1         0x0         00:00:00:00:00:00     *        br-lan\n"
 
 	if err := os.WriteFile(dhcp, []byte(dhcpData), 0o600); err != nil {
@@ -27,9 +29,18 @@ func TestDiscoverLANClientsMergesDHCPAndARP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clients := DiscoverLANClients([]string{dhcp}, arp)
+	// Default discovery excludes WAN ISP gateway (60.17.248.1 on wan) automatically.
+	defaultClients := DiscoverLANClients([]string{dhcp}, arp)
+	for _, c := range defaultClients {
+		if c.IP == "60.17.248.1" {
+			t.Fatalf("WAN ISP gateway 60.17.248.1 must never appear in LAN clients: %+v", defaultClients)
+		}
+	}
+
+	// Explicit lan_interfaces=["br-lan"] keeps strictly br-lan + DHCP leases (excludes eth0 & wan).
+	clients := DiscoverLANClientsForInterfaces([]string{dhcp}, arp, []string{"br-lan"})
 	if len(clients) != 3 {
-		t.Fatalf("expected 3 merged clients, got %+v", clients)
+		t.Fatalf("expected 3 merged br-lan clients, got %+v", clients)
 	}
 	// Online entries sort before offline entries.
 	if clients[0].IP != "192.168.1.101" || clients[0].Hostname != "laptop-pro" || !clients[0].Online || clients[0].Interface != "br-lan" {
@@ -149,5 +160,52 @@ func TestRunDoctorWithMockProcAndSys(t *testing.T) {
 	}
 	if !foundMwanWarn || !foundMwanOK {
 		t.Fatalf("expected mwan3_nfqueue_compat warn on NFQUEUE (%v) and ok on AF_PACKET (%v)", foundMwanWarn, foundMwanOK)
+	}
+
+	// DetectMwan3NFQueueRisk must flag Linux 6.18/6.19 + multi-WAN mwan3 as risky and Linux 6.6 as safe.
+	risk618 := DetectMwan3NFQueueRisk(mwan3Cfg, procVer)
+	if !risk618.MultiWAN || !risk618.RiskyKernel || risk618.KernelRelease != "6.18.66" {
+		t.Fatalf("expected Linux 6.18.66 + mwan3 to report MultiWAN+RiskyKernel, got %+v", risk618)
+	}
+	procVer66 := filepath.Join(dir, "version_66")
+	_ = os.WriteFile(procVer66, []byte("Linux version 6.6.73 (builder@openwrt) #0 SMP\n"), 0o600)
+	risk66 := DetectMwan3NFQueueRisk(mwan3Cfg, procVer66)
+	if !risk66.MultiWAN || risk66.RiskyKernel {
+		t.Fatalf("expected Linux 6.6.73 + mwan3 to report RiskyKernel=false, got %+v", risk66)
+	}
+
+	// Software flow_offloading gated by OpenGFW ct mark in inet fw4 forward must report OK (not warn).
+	swFwCfg := filepath.Join(dir, "firewall_sw")
+	_ = os.WriteFile(swFwCfg, []byte("config defaults\n\toption flow_offloading '1'\n"), 0o600)
+	gatedRep := RunDoctor(DoctorOptions{
+		Backend:            "nfqueue+nftables(fw4)",
+		SysModuleDir:       sysMod,
+		ProcModules:        procMod,
+		RPFilterPath:       rpFilter,
+		FirewallConfigPath: swFwCfg,
+		FW4ForwardRules:    "table inet fw4 {\n  chain forward {\n    meta l4proto { tcp, udp } ct mark & 0x00ff0000 == 0x00010000 flow add @ft comment \"!opengfw: Offload only OpenGFW-allowed flows\"\n  }\n}\n",
+	})
+	ungatedRep := RunDoctor(DoctorOptions{
+		Backend:            "nfqueue+nftables(fw4)",
+		SysModuleDir:       sysMod,
+		ProcModules:        procMod,
+		RPFilterPath:       rpFilter,
+		FirewallConfigPath: swFwCfg,
+		FW4ForwardRules:    "table inet fw4 {\n  chain forward {\n    meta l4proto { tcp, udp } flow add @ft comment \"!fw4: Handle flow offloading\"\n  }\n}\n",
+	})
+	foundGatedOK := false
+	for _, c := range gatedRep.Checks {
+		if c.Name == "flow_offload" && c.Status == StatusOK {
+			foundGatedOK = true
+		}
+	}
+	foundUngatedWarn := false
+	for _, c := range ungatedRep.Checks {
+		if c.Name == "flow_offload" && c.Status == StatusWarn {
+			foundUngatedWarn = true
+		}
+	}
+	if !foundGatedOK || !foundUngatedWarn {
+		t.Fatalf("expected gated flow_offload=ok (%v) and ungated flow_offload=warn (%v)", foundGatedOK, foundUngatedWarn)
 	}
 }

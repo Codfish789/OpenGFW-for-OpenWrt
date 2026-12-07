@@ -52,6 +52,7 @@ type Controller struct {
 	OnModeChange     func(protocol.Mode) error
 	OnBlockIP        func(net.IP, time.Duration)
 	OnUnblockIP      func(net.IP) bool
+	LANInterfaces    func() []string
 }
 
 // readMemMetrics reads heap and OS memory usage via runtime/metrics without triggering
@@ -927,7 +928,11 @@ func (s *Server) handleAutoListRemove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClients(w http.ResponseWriter, _ *http.Request) {
-	clients := sysinfo.DiscoverLANClients(nil, "")
+	var lanIfaces []string
+	if s.ctrl.LANInterfaces != nil {
+		lanIfaces = s.ctrl.LANInterfaces()
+	}
+	clients := sysinfo.DiscoverLANClientsForInterfaces(nil, "", lanIfaces)
 	if clients == nil {
 		clients = []sysinfo.LANClient{}
 	}

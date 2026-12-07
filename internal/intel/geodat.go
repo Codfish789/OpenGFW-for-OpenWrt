@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -574,11 +575,23 @@ func decodePBCIDR(msg []byte) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, int(prefix)).Masked(), true
 }
 
+type geoSiteSpan struct {
+	offset int64
+	length uint32
+}
+
 // GeoSiteDB provides lazy, memory-efficient matching against standard V2Ray
 // geosite.dat binary files, supporting Plain, Regex, RootDomain, Full rules and
 // `@attr` / `@!attr` attribute filtering with bounded LRU caching.
+// When loaded from disk via LoadGeoSiteFile, only a tiny tag->file-offset index
+// is kept in RAM (~0 MB payload resident) and individual tag payloads are read
+// on demand via ReadAt only when a policy rule actually queries that tag.
 type GeoSiteDB struct {
-	raw map[string][][]byte // lower(tag) -> raw GeoSite message payloads
+	filePath    string
+	fileSize    int64
+	fileModTime time.Time
+	spans       map[string][]geoSiteSpan // disk-backed immutable offset index (LoadGeoSiteFile)
+	raw         map[string][][]byte      // in-memory fallback (ParseGeoSiteData)
 
 	mu       sync.Mutex
 	lru      *list.List
@@ -616,17 +629,180 @@ func (m *geoSiteMatcher) match(host string) bool {
 	return false
 }
 
-// LoadGeoSiteFile reads and indexes a V2Ray geosite.dat file from disk.
+type geoFileCursor struct {
+	r     io.ReaderAt
+	pos   int64
+	limit int64
+}
+
+func (c *geoFileCursor) readVarint() (uint64, error) {
+	rem := c.limit - c.pos
+	if rem <= 0 {
+		return 0, errMalformedProtobuf
+	}
+	n := int64(binary.MaxVarintLen64)
+	if rem < n {
+		n = rem
+	}
+	var buf [binary.MaxVarintLen64]byte
+	readN, err := c.r.ReadAt(buf[:n], c.pos)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, err
+	}
+	if readN <= 0 {
+		return 0, errMalformedProtobuf
+	}
+	v, vn := binary.Uvarint(buf[:readN])
+	if vn <= 0 {
+		return 0, errMalformedProtobuf
+	}
+	c.pos += int64(vn)
+	return v, nil
+}
+
+func (c *geoFileCursor) readFieldHeader() (fieldNum, wireType uint64, err error) {
+	tag, err := c.readVarint()
+	if err != nil {
+		return 0, 0, err
+	}
+	fieldNum = tag >> 3
+	wireType = tag & 0x07
+	if fieldNum == 0 {
+		return 0, 0, errMalformedProtobuf
+	}
+	return fieldNum, wireType, nil
+}
+
+func (c *geoFileCursor) skipField(wireType uint64) error {
+	switch wireType {
+	case pbWireVarint:
+		_, err := c.readVarint()
+		return err
+	case pbWireFixed64:
+		if c.limit-c.pos < 8 {
+			return errMalformedProtobuf
+		}
+		c.pos += 8
+		return nil
+	case pbWireBytes:
+		length, err := c.readVarint()
+		if err != nil {
+			return err
+		}
+		if length > uint64(c.limit-c.pos) {
+			return errMalformedProtobuf
+		}
+		c.pos += int64(length)
+		return nil
+	case pbWireFixed32:
+		if c.limit-c.pos < 4 {
+			return errMalformedProtobuf
+		}
+		c.pos += 4
+		return nil
+	default:
+		return errMalformedProtobuf
+	}
+}
+
+func extractFirstStringFieldAt(r io.ReaderAt, start, end int64, targetField uint64) (string, error) {
+	sub := geoFileCursor{r: r, pos: start, limit: end}
+	for sub.pos < sub.limit {
+		fieldNum, wireType, err := sub.readFieldHeader()
+		if err != nil {
+			return "", err
+		}
+		if fieldNum == targetField && wireType == pbWireBytes {
+			length, err := sub.readVarint()
+			if err != nil {
+				return "", err
+			}
+			if length > uint64(sub.limit-sub.pos) || length > 4096 {
+				return "", errMalformedProtobuf
+			}
+			buf := make([]byte, int(length))
+			n, err := r.ReadAt(buf, sub.pos)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			if n != len(buf) {
+				return "", errMalformedProtobuf
+			}
+			return string(buf), nil
+		}
+		if err := sub.skipField(wireType); err != nil {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
+func indexGeoSiteReaderAt(r io.ReaderAt, fileSize int64) (map[string][]geoSiteSpan, error) {
+	spans := make(map[string][]geoSiteSpan, 64)
+	cur := geoFileCursor{r: r, pos: 0, limit: fileSize}
+	for cur.pos < cur.limit {
+		fieldNum, wireType, err := cur.readFieldHeader()
+		if err != nil {
+			return nil, err
+		}
+		if fieldNum == 1 && wireType == pbWireBytes {
+			length, err := cur.readVarint()
+			if err != nil {
+				return nil, err
+			}
+			if length > uint64(cur.limit-cur.pos) || length > uint64(maxGeoDownloadBytes) {
+				return nil, errMalformedProtobuf
+			}
+			entryStart := cur.pos
+			entryEnd := entryStart + int64(length)
+			tag, err := extractFirstStringFieldAt(r, entryStart, entryEnd, 1)
+			if err != nil {
+				return nil, err
+			}
+			tag = strings.ToLower(strings.TrimSpace(tag))
+			if tag != "" {
+				spans[tag] = append(spans[tag], geoSiteSpan{
+					offset: entryStart,
+					length: uint32(length),
+				})
+			}
+			cur.pos = entryEnd
+			continue
+		}
+		if err := cur.skipField(wireType); err != nil {
+			return nil, err
+		}
+	}
+	return spans, nil
+}
+
+// LoadGeoSiteFile builds a compact disk-offset index for a V2Ray geosite.dat file
+// without pinning the raw file contents in router RAM.
 func LoadGeoSiteFile(path string) (*GeoSiteDB, error) {
-	data, err := readBoundedGeoFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read geosite file %q: %w", path, err)
 	}
-	db, err := ParseGeoSiteData(data)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat geosite file %q: %w", path, err)
+	}
+	if fi.Size() > maxGeoDownloadBytes {
+		return nil, fmt.Errorf("read geosite file %q: file size %d exceeds %d byte safety cap", path, fi.Size(), maxGeoDownloadBytes)
+	}
+	spans, err := indexGeoSiteReaderAt(f, fi.Size())
 	if err != nil {
 		return nil, fmt.Errorf("parse geosite file %q: %w", path, err)
 	}
-	return db, nil
+	return &GeoSiteDB{
+		filePath:    path,
+		fileSize:    fi.Size(),
+		fileModTime: fi.ModTime(),
+		spans:       spans,
+		lru:         list.New(),
+		compiled:    make(map[string]*list.Element, 8),
+	}, nil
 }
 
 // ParseGeoSiteData indexes top-level GeoSiteList entries lazily for low router RAM overhead.
@@ -662,29 +838,99 @@ func (db *GeoSiteDB) TagsCount() int {
 	if db == nil {
 		return 0
 	}
+	if db.filePath != "" {
+		return len(db.spans)
+	}
 	return len(db.raw)
+}
+
+func (db *GeoSiteDB) readTagPayloads(tag string) [][]byte {
+	if db == nil {
+		return nil
+	}
+	if db.raw != nil {
+		return db.raw[tag]
+	}
+	spans := db.spans[tag]
+	if db.filePath == "" || len(spans) == 0 {
+		return nil
+	}
+	f, err := os.Open(db.filePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if fi, stErr := f.Stat(); stErr != nil || fi.Size() != db.fileSize {
+		return nil
+	}
+	payloads := make([][]byte, 0, len(spans))
+	for _, sp := range spans {
+		if sp.length == 0 || int64(sp.length) > maxGeoDownloadBytes {
+			continue
+		}
+		buf := make([]byte, sp.length)
+		n, rErr := f.ReadAt(buf, sp.offset)
+		if (rErr != nil && !errors.Is(rErr, io.EOF)) || n != len(buf) {
+			return nil
+		}
+		payloads = append(payloads, buf)
+	}
+	return payloads
 }
 
 // ValidateContent verifies inner domain protobuf records decode cleanly and contain usable rules.
 func (db *GeoSiteDB) ValidateContent() error {
-	if db == nil || len(db.raw) == 0 {
+	if db == nil || db.TagsCount() == 0 {
 		return fmt.Errorf("geosite database has no domain tag entries")
 	}
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	validateEntry := func(tag string, entry []byte) (int, error) {
+		count := 0
+		rem := entry
+		for len(rem) > 0 {
+			fieldNum, wireType, val, next, err := consumePBField(rem)
+			if err != nil {
+				return 0, fmt.Errorf("geosite %q malformed inner protobuf: %w", tag, err)
+			}
+			rem = next
+			if fieldNum == 2 && wireType == pbWireBytes && len(val) > 0 {
+				count++
+			}
+		}
+		return count, nil
+	}
 	totalDomains := 0
-	for tag, entries := range db.raw {
-		for _, entry := range entries {
-			rem := entry
-			for len(rem) > 0 {
-				fieldNum, wireType, val, next, err := consumePBField(rem)
-				if err != nil {
-					return fmt.Errorf("geosite %q malformed inner protobuf: %w", tag, err)
+	if db.filePath != "" {
+		f, err := os.Open(db.filePath)
+		if err != nil {
+			return fmt.Errorf("open geosite file %q: %w", db.filePath, err)
+		}
+		defer f.Close()
+		var scratch []byte
+		for tag, spans := range db.spans {
+			for _, sp := range spans {
+				if cap(scratch) < int(sp.length) {
+					scratch = make([]byte, sp.length)
 				}
-				rem = next
-				if fieldNum == 2 && wireType == pbWireBytes && len(val) > 0 {
-					totalDomains++
+				buf := scratch[:sp.length]
+				n, rErr := f.ReadAt(buf, sp.offset)
+				if (rErr != nil && !errors.Is(rErr, io.EOF)) || n != len(buf) {
+					return fmt.Errorf("geosite %q truncated span at offset %d", tag, sp.offset)
 				}
+				cnt, vErr := validateEntry(tag, buf)
+				if vErr != nil {
+					return vErr
+				}
+				totalDomains += cnt
+			}
+		}
+	} else {
+		for tag, entries := range db.raw {
+			for _, entry := range entries {
+				cnt, vErr := validateEntry(tag, entry)
+				if vErr != nil {
+					return vErr
+				}
+				totalDomains += cnt
 			}
 		}
 	}
@@ -712,11 +958,21 @@ func (db *GeoSiteDB) Match(domain, query string) bool {
 		db.mu.Unlock()
 		return m.match(host)
 	}
+	db.mu.Unlock()
+
 	tag, attr, negate := splitGeoSiteQuery(key)
-	payloads := db.raw[tag]
+	payloads := db.readTagPayloads(tag)
 	var built *geoSiteMatcher
 	if len(payloads) > 0 {
 		built = decodeGeoSiteMatcher(payloads, attr, negate)
+	}
+
+	db.mu.Lock()
+	if elem, ok := db.compiled[key]; ok {
+		db.lru.MoveToFront(elem)
+		m := elem.Value.(*geoSiteCacheEntry).matcher
+		db.mu.Unlock()
+		return m.match(host)
 	}
 	if db.lru == nil {
 		db.lru = list.New()

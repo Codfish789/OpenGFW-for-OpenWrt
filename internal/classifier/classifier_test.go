@@ -59,15 +59,16 @@ func TestLayer2ClassificationTaxonomy(t *testing.T) {
 		t.Fatalf("expected circumvention for obfuscated AmneziaWG, got %+v", res)
 	}
 
-	// 4. Domestic China non-accelerator encrypted TCP (FET) -> whitelisted out of circumvention, falls to other
+	// 4. Domestic China non-accelerator encrypted TCP (FET) -> excluded from circumvention
+	//    AND denoised out of default "other" so domestic high-entropy apps/IoT do not spam audit logs.
 	otherClient := net.ParseIP("192.168.1.99")
 	res = classifier.Classify(
 		protocol.FlowMeta{SrcIP: otherClient, DstIP: cnDomesticIP, DstPort: 80},
 		protocol.PropertyBag{"fet": protocol.Props{"yes": true}},
 		hub,
 	)
-	if !res.Detected || res.Category != protocol.CategoryOther || res.Protocol != "fet" {
-		t.Fatalf("expected other for domestic CN non-accelerator FET, got %+v", res)
+	if res.Detected {
+		t.Fatalf("expected domestic CN heuristic FET to be denoised (not circumvention/other), got %+v", res)
 	}
 
 	// 5. Overseas Shadowsocks / FET -> circumvention

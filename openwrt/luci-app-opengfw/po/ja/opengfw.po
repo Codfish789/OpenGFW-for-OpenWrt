@@ -1509,3 +1509,9 @@ msgstr "レイヤー 2 は、レイヤー 1 で検出されたプロトコルと
 
 msgid "Next-Hop IPv6 Gateway (Optional)"
 msgstr "次ホップ IPv6 ゲートウェイ（任意）"
+
+msgid "Environment Health Alert"
+msgstr "実行環境ヘルス警告"
+
+msgid "Full Diagnostics"
+msgstr "完全な診断を表示"

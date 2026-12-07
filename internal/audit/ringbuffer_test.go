@@ -3,8 +3,12 @@
 package audit
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
+	"time"
 
 	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
@@ -77,5 +81,78 @@ func TestTimeSeriesRingSamplingAndWraparound(t *testing.T) {
 	sub := rec.TimeSeries(5)
 	if len(sub) != 5 {
 		t.Fatalf("expected 5 points with limit=5, got %d", len(sub))
+	}
+}
+
+func TestRingRecorderSplitsEnforcedAndAuditOnlyAndRateLimitsSyslog(t *testing.T) {
+	rec := NewRingRecorder(8)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	rec.ConfigureEnforcedBlockLog(logger, true, time.Minute)
+
+	// 1. Record 3 real enforced blocks, then flood 200 audit-only events (e.g. FET noise).
+	baseTS := time.Now()
+	for i := 1; i <= 3; i++ {
+		rec.Record(pkgaudit.Event{
+			Timestamp:        baseTS,
+			Transport:        "tcp",
+			SrcIP:            "192.168.1.50",
+			DstIP:            "198.51.100.77",
+			DstPort:          443,
+			DetectedProtocol: "reality",
+			Category:         "circumvention",
+			RuleName:         "category-circumvention",
+			Action:           "block",
+			Enforced:         true,
+			Detail:           fmt.Sprintf("block-%d", i),
+		})
+	}
+	for i := 1; i <= 200; i++ {
+		rec.Record(pkgaudit.Event{
+			Timestamp:        baseTS.Add(time.Duration(i) * time.Millisecond),
+			Transport:        "udp",
+			SrcIP:            "192.168.1.224",
+			DstIP:            "120.27.224.14",
+			DstPort:          28443,
+			DetectedProtocol: "udp_fet",
+			Category:         "other",
+			RuleName:         "category-other",
+			Action:           "allow",
+			Enforced:         false,
+		})
+	}
+
+	// All 3 enforced blocks MUST survive untouched despite 200 audit-only events overflowing auditRing!
+	blocks := rec.Recent(10, pkgaudit.Filter{Action: "block"})
+	if len(blocks) != 3 || blocks[0].Detail != "block-3" || blocks[2].Detail != "block-1" {
+		t.Fatalf("audit-only flood evicted enforced blocks: got %+v", blocks)
+	}
+	enforced := rec.Recent(10, pkgaudit.Filter{Action: "enforced"})
+	if len(enforced) != 3 {
+		t.Fatalf("expected 3 enforced events, got %d", len(enforced))
+	}
+
+	// Rate-limited syslog: 3 identical blocks within 1 minute must emit exactly 1 warning line.
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "opengfw enforced block") {
+		t.Fatalf("expected exactly 1 rate-limited block syslog line, got %d: %q", len(lines), logBuf.String())
+	}
+
+	// Next block after cooldown expires must emit a second line reporting suppressed=2.
+	rec.Record(pkgaudit.Event{
+		Timestamp:        baseTS.Add(65 * time.Second),
+		Transport:        "tcp",
+		SrcIP:            "192.168.1.50",
+		DstIP:            "198.51.100.77",
+		DstPort:          443,
+		DetectedProtocol: "reality",
+		Category:         "circumvention",
+		RuleName:         "category-circumvention",
+		Action:           "block",
+		Enforced:         true,
+	})
+	lines = strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[1], "suppressed=2") {
+		t.Fatalf("expected second block syslog line with suppressed=2, got %q", logBuf.String())
 	}
 }

@@ -3,6 +3,7 @@
 package tuic
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
@@ -208,9 +209,16 @@ func (s *stream) evaluate() (*protocol.PropUpdate, bool) {
 	}
 
 	// DNS-SNI-IP mismatch on QUIC Initial.
+	upstreamOnly := strings.HasPrefix(consDetail, "sni_ip_mismatch_upstream") ||
+		strings.HasPrefix(consDetail, "cdn_ip_spoofed_non_cdn_sni")
 	switch consistency {
 	case pkgintel.SNIMismatch:
-		score += 70
+		if upstreamOnly {
+			// Upstream-only mismatch on UDP:443 stays suspect (< 70) without TUIC/non-443 corroboration.
+			score += 45
+		} else {
+			score += 70
+		}
 		if reason == "normal" {
 			reason = "quic_" + consDetail
 		}
@@ -279,9 +287,10 @@ func (s *stream) evaluate() (*protocol.PropUpdate, bool) {
 			"confidence":        conf,
 			"reason":            reason,
 			"sni":               s.sni,
-			"alpn":              s.alpn,
-			"sni_consistency":   string(consistency),
-			"non_standard_port": nonStdPort,
+			"alpn":                   s.alpn,
+			"sni_consistency":        string(consistency),
+			"sni_consistency_detail": consDetail,
+			"non_standard_port":      nonStdPort,
 		},
 	}, !deferVerify
 }

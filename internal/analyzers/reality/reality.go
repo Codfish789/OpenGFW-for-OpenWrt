@@ -268,9 +268,20 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 				s.consistency = c2
 				s.consistencyDetail = d2
 				if c2 == pkgintel.SNIMismatch {
-					s.score = 85
-					s.reason = d2
-					return s.buildProps(), true
+					if isUpstreamOnlyMismatch(d2) {
+						// Upstream DNS mismatch alone (vulnerable to DNS poisoning, CDN optimal-IP,
+						// DoH, or reverse proxies) stays suspect until corroborated by TLS 1.3
+						// forged cert flight, non-standard port echo, or ShadowTLS RTT anomaly.
+						s.score = 45
+						if s.tls13AuthSID {
+							s.score += 15
+						}
+						s.reason = d2
+					} else {
+						s.score = 85
+						s.reason = d2
+						return s.buildProps(), true
+					}
 				} else if c2 == pkgintel.SNIConsistent {
 					s.score = 0
 					s.reason = d2
@@ -310,6 +321,13 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		// the server's Certificate flight finishes so it never freezes serverCertBytes prematurely.
 		if isOnlyChangeCipherSpec(data) {
 			return nil, false
+		}
+		// If the client immediately sends a TLS Alert (0x15, e.g. bad_certificate when a
+		// DNS-poisoned IP served the wrong certificate), the TLS 1.3 handshake failed and
+		// this is NOT an established REALITY session — stop without boosting score.
+		if len(data) >= 2 && data[0] == 0x15 && data[1] == 0x03 {
+			s.certFlightDone = true
+			return s.buildProps(), true
 		}
 
 		// Client sent real post-handshake AppData -> Server Certificate Flight is now 100% complete!
@@ -382,21 +400,36 @@ func isOnlyChangeCipherSpec(data []byte) bool {
 	return pos == len(data)
 }
 
+func isUpstreamOnlyMismatch(detail string) bool {
+	return strings.HasPrefix(detail, "sni_ip_mismatch_upstream") ||
+		strings.HasPrefix(detail, "cdn_ip_spoofed_non_cdn_sni")
+}
+
 func (s *stream) applyServerEchoScoring() {
 	isDomestic := s.ctx.Intel != nil && s.ctx.Intel.IsDomesticCN(s.ctx.Flow.DstIP)
-	if !s.echoScored && s.serverSessionEcho && s.tls13AuthSID && s.consistency == pkgintel.SNIBareIP && s.nonStdPort {
-		s.echoScored = true
-		if isDomestic {
-			if s.score >= scoreDetectedThresh {
-				s.score = 55
+	if !s.echoScored && s.serverSessionEcho && s.tls13AuthSID && s.nonStdPort {
+		if s.consistency == pkgintel.SNIMismatch && isUpstreamOnlyMismatch(s.consistencyDetail) {
+			s.echoScored = true
+			if s.score < 80 {
+				s.score = 80
 			}
-			s.reason = "domestic_bare_ip_nonstd_tls13_suspect"
-		} else {
-			s.score += 15
-			if s.score > 100 {
-				s.score = 100
+			s.reason = "nonstd_tls13_echo_" + s.consistencyDetail
+			return
+		}
+		if s.consistency == pkgintel.SNIBareIP {
+			s.echoScored = true
+			if isDomestic {
+				if s.score >= scoreDetectedThresh {
+					s.score = 55
+				}
+				s.reason = "domestic_bare_ip_nonstd_tls13_suspect"
+			} else {
+				s.score += 15
+				if s.score > 100 {
+					s.score = 100
+				}
+				s.reason = "bare_ip_nonstd_tls13_server_echo"
 			}
-			s.reason = "bare_ip_nonstd_tls13_server_echo"
 		}
 	}
 }
@@ -499,7 +532,15 @@ func (s *stream) scoreClientHello() {
 
 	switch consistency {
 	case pkgintel.SNIMismatch:
-		score += 70
+		if isUpstreamOnlyMismatch(consistencyDetail) {
+			// Upstream-only SNI/IP mismatch can happen legitimately under China DNS poisoning
+			// (e.g. www.google.com -> poisoned Facebook IP), CDN optimal-IP, DoH, or reverse
+			// proxies. Keep as suspect (< 70) on ClientHello and require ServerHello/CertFlight/
+			// non-std-port/ShadowTLS corroboration before promoting to high-confidence detected.
+			score += 45
+		} else {
+			score += 70
+		}
 		reason = consistencyDetail
 	case pkgintel.SNIBareIP:
 		if s.ctx.Intel != nil && s.ctx.Intel.InWarmup() {
@@ -522,6 +563,12 @@ func (s *stream) scoreClientHello() {
 		if reason == "normal" {
 			reason = "non_standard_port_sni"
 		}
+	}
+
+	// Never promote upstream-only mismatch to detected (>= 70) on ClientHello alone;
+	// wait for TLS 1.3 ServerHello + CertFlight/echo corroboration first.
+	if consistency == pkgintel.SNIMismatch && isUpstreamOnlyMismatch(consistencyDetail) && score >= scoreDetectedThresh {
+		score = scoreDetectedThresh - 5
 	}
 
 	if ch.SNI == "" && tls13HighEntropySID && s.ctx.Intel != nil && !pkgintel.HasAnyDNSForClient(s.ctx.Intel, s.ctx.Flow.DstIP, s.ctx.Flow.SrcIP) {

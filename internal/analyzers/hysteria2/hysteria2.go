@@ -3,6 +3,7 @@
 package hysteria2
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
@@ -285,9 +286,18 @@ func (s *stream) emit() *protocol.PropUpdate {
 	}
 
 	if s.quicParsed {
+		upstreamOnly := strings.HasPrefix(s.sniDetail, "sni_ip_mismatch_upstream") ||
+			strings.HasPrefix(s.sniDetail, "cdn_ip_spoofed_non_cdn_sni")
 		switch s.sniConsistency {
 		case pkgintel.SNIMismatch:
-			score += 75
+			if upstreamOnly {
+				// Upstream DNS mismatch alone on UDP:443 is vulnerable to DNS poisoning,
+				// CDN optimal-IP, or DoH; keep as suspect (< 70) unless corroborated by
+				// non-443 port, port-hopping, or non-H3 proxy indicators.
+				score += 45
+			} else {
+				score += 75
+			}
 			mode = "quic_proxy"
 			reason = "quic_" + s.sniDetail
 		case pkgintel.SNIBareIP:
@@ -311,6 +321,8 @@ func (s *stream) emit() *protocol.PropUpdate {
 				mode = "quic_proxy"
 				reason = "h3_non_standard_port"
 			}
+		} else if nonStdPort && s.sniConsistency == pkgintel.SNIMismatch {
+			score += 25
 		}
 		// Hysteria 2 & MASQUE advertise RFC 9221 max_datagram_frame_size >= 1200 in QUIC Transport Parameters.
 		// Keep weight conservative on standard port 443 (WebTransport / iCloud Private Relay) and boost only
@@ -369,9 +381,10 @@ func (s *stream) emit() *protocol.PropUpdate {
 			"reason":            reason,
 			"quic":              s.quicParsed,
 			"sni":               s.sni,
-			"h3_alpn":           s.hasH3ALPN,
-			"sni_consistency":   string(s.sniConsistency),
-			"port_hopping":      s.portHopping,
+			"h3_alpn":                s.hasH3ALPN,
+			"sni_consistency":        string(s.sniConsistency),
+			"sni_consistency_detail": s.sniDetail,
+			"port_hopping":           s.portHopping,
 			"distinct_ports":    s.distinctPorts,
 			"salamander":        s.salamanderHits >= 3,
 			"non_standard_port": nonStdPort,

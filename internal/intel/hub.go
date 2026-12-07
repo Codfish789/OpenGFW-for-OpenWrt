@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,6 +80,7 @@ type ipRecord struct {
 
 type verifyEntry struct {
 	ips       map[string]struct{}
+	sampleIPs []string            // up to 3 sorted resolved IPs for forensic audit details
 	prefixes  map[string]struct{} // /24 for IPv4, /56 for IPv6
 	providers map[string]struct{} // verified multi-tenant edge/CDN providers only (no public IaaS VM pools)
 	hasV4     bool                // upstream returned at least one IPv4 A record
@@ -205,12 +207,13 @@ type Hub struct {
 	udpSockMu       sync.Mutex
 	udpSockTrackers map[string]*fanoutTracker
 
-	listMu          sync.RWMutex
-	ipLists         map[string]*IPSet
-	domainLists     map[string]*DomainTrie
-	whitelist       *accessList
-	blacklist       *accessList
-	geoIP           *GeoIPDB
+	listMu            sync.RWMutex
+	ipLists           map[string]*IPSet
+	domainLists       map[string]*DomainTrie
+	whitelist         *accessList
+	blacklist         *accessList
+	onWhitelistChange func()
+	geoIP             *GeoIPDB
 	geoIPPath       string
 	geoIPSize       int64
 	geoIPModTime    time.Time
@@ -267,8 +270,19 @@ func buildCDNNets(extra []string) []*net.IPNet {
 	return cdnNets
 }
 
-// NewHub constructs a bounded cross-layer intelligence hub.
+// NewHub constructs a bounded cross-layer intelligence hub and eagerly loads configured lists and Geo databases.
 func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
+	h := NewHubDeferred(cfg, protectedDial)
+	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)
+	_ = h.ReloadAccessLists(cfg.WhitelistEntries, cfg.BlacklistEntries, cfg.WhitelistFile, cfg.BlacklistFile)
+	_ = h.ReloadGeoData(cfg.GeoIPFile, cfg.GeoSiteFile)
+	return h
+}
+
+// NewHubDeferred constructs a bounded cross-layer intelligence hub without eagerly loading
+// lists or Geo databases so callers that explicitly call ReloadLists/ReloadAccessLists/ReloadGeoData
+// (such as opengfwd startup/validate) avoid duplicate peak heap allocations.
+func NewHubDeferred(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 	if cfg.DNSCacheMaxEntries <= 0 {
 		cfg.DNSCacheMaxEntries = 8192
 	}
@@ -332,9 +346,6 @@ func NewHub(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		fanoutTrackers:   make(map[string]*fanoutTracker, 64),
 		udpSockTrackers:  make(map[string]*fanoutTracker, 64),
 	}
-	_ = h.ReloadLists(cfg.IPLists, cfg.DomainLists)
-	_ = h.ReloadAccessLists(cfg.WhitelistEntries, cfg.BlacklistEntries, cfg.WhitelistFile, cfg.BlacklistFile)
-	_ = h.ReloadGeoData(cfg.GeoIPFile, cfg.GeoSiteFile)
 	return h
 }
 
@@ -1522,7 +1533,7 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 					dstProv := h.cloudProviderForIP(dstIP)
 					if dstProv != "" {
 						if _, same := ent.providers[dstProv]; !same && len(ent.ips) > 0 {
-							return pkgintel.SNIMismatch, "cdn_ip_spoofed_non_cdn_sni"
+							return pkgintel.SNIMismatch, upstreamMismatchDetail("cdn_ip_spoofed_non_cdn_sni", ent)
 						}
 					}
 				}
@@ -1537,12 +1548,12 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 	for _, obs := range clientObs {
 		if domainsShareRegistrableOrMatch(dom, obs) {
 			if upstreamEnabled {
-				tier, verified := h.lookupUpstreamVerifiedTier(dom, dstIP)
+				tier, verified, ent := h.lookupUpstreamVerifiedTier(dom, dstIP)
 				if verified {
 					if tier != verifyMatchNone {
 						return pkgintel.SNIConsistent, verifyTierReason(tier)
 					}
-					return pkgintel.SNIMismatch, "sni_ip_mismatch_upstream"
+					return pkgintel.SNIMismatch, upstreamMismatchDetail("sni_ip_mismatch_upstream", ent)
 				}
 			}
 			return pkgintel.SNIConsistent, "client_dns_cache_match"
@@ -1558,7 +1569,7 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 	if len(observed) > 0 {
 		// Double-check upstream resolution of SNI in case it is a legitimate virtual-hosted alias.
 		if upstreamEnabled {
-			if tier, verified := h.lookupUpstreamVerifiedTier(dom, dstIP); verified && tier != verifyMatchNone {
+			if tier, verified, _ := h.lookupUpstreamVerifiedTier(dom, dstIP); verified && tier != verifyMatchNone {
 				return pkgintel.SNIConsistent, verifyTierReason(tier)
 			}
 		}
@@ -1567,17 +1578,45 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 
 	// No local DNS record for dstIP at all (bare-IP connection or bypassed DNS/DoH/HTTPDNS).
 	if upstreamEnabled {
-		tier, verified := h.lookupUpstreamVerifiedTier(dom, dstIP)
+		tier, verified, ent := h.lookupUpstreamVerifiedTier(dom, dstIP)
 		if verified {
 			if tier != verifyMatchNone {
 				return pkgintel.SNIConsistent, verifyTierReason(tier)
 			}
 			// Upstream returned legitimate IPs for SNI, and dstIP is nowhere near them.
-			return pkgintel.SNIMismatch, "sni_ip_mismatch_upstream"
+			return pkgintel.SNIMismatch, upstreamMismatchDetail("sni_ip_mismatch_upstream", ent)
 		}
 	}
 
 	return pkgintel.SNIBareIP, "no_dns_record"
+}
+
+func formatVerifySampleIPs(ent *verifyEntry) string {
+	if ent == nil {
+		return ""
+	}
+	if len(ent.sampleIPs) > 0 {
+		return strings.Join(ent.sampleIPs, ",")
+	}
+	if len(ent.ips) == 0 {
+		return ""
+	}
+	ips := make([]string, 0, len(ent.ips))
+	for ip := range ent.ips {
+		ips = append(ips, ip)
+	}
+	sort.Strings(ips)
+	if len(ips) > 3 {
+		ips = ips[:3]
+	}
+	return strings.Join(ips, ",")
+}
+
+func upstreamMismatchDetail(base string, ent *verifyEntry) string {
+	if ips := formatVerifySampleIPs(ent); ips != "" {
+		return base + "(upstream=" + ips + ")"
+	}
+	return base
 }
 
 func verifyTierReason(tier verifyMatchTier) string {
@@ -1593,22 +1632,22 @@ func verifyTierReason(tier verifyMatchTier) string {
 	}
 }
 
-func (h *Hub) lookupUpstreamVerifiedTier(dom string, dstIP net.IP) (tier verifyMatchTier, verified bool) {
+func (h *Hub) lookupUpstreamVerifiedTier(dom string, dstIP net.IP) (tier verifyMatchTier, verified bool, entry *verifyEntry) {
 	now := time.Now()
-	entry, ok := h.resolveVerifyEntry(dom, now)
-	if !ok || entry == nil || entry.failed {
-		return verifyMatchNone, false
+	ent, ok := h.resolveVerifyEntry(dom, now)
+	if !ok || ent == nil || ent.failed {
+		return verifyMatchNone, false, nil
 	}
-	if t := h.matchVerifyEntryTier(entry, dstIP); t != verifyMatchNone {
-		return t, true
+	if t := h.matchVerifyEntryTier(ent, dstIP); t != verifyMatchNone {
+		return t, true, ent
 	}
 
 	// IP-family guard: if the client connected over IPv4 but upstream DNS returned ONLY
 	// IPv6 AAAA records (or vice versa), do not falsely declare SNIMismatch against a
 	// different address family — leave unverified (SNIBareIP) instead.
 	isV4 := dstIP.To4() != nil
-	if (isV4 && !entry.hasV4) || (!isV4 && !entry.hasV6) {
-		return verifyMatchNone, false
+	if (isV4 && !ent.hasV4) || (!isV4 && !ent.hasV6) {
+		return verifyMatchNone, false, ent
 	}
 
 	// Unforgeable destination PTR fallback: if upstream proved the SNI is hosted on a
@@ -1617,19 +1656,19 @@ func (h *Hub) lookupUpstreamVerifiedTier(dom string, dstIP net.IP) (tier verifyM
 	// provider-equivalent even if the CDN recently allocated a new edge prefix.
 	// On a cold PTR cache miss, return unverified (false) while the async PTR lookup
 	// completes instead of firing a premature SNIMismatch false positive!
-	if hasPTRVerifiableProvider(entry.providers) {
+	if hasPTRVerifiableProvider(ent.providers) {
 		ptrProv, ptrReady := h.lookupPTRProviderReady(dstIP, now)
 		if !ptrReady {
-			return verifyMatchNone, false
+			return verifyMatchNone, false, ent
 		}
 		if ptrProv != "" {
-			if _, same := entry.providers[ptrProv]; same {
-				return verifyMatchProvider, true
+			if _, same := ent.providers[ptrProv]; same {
+				return verifyMatchProvider, true, ent
 			}
 		}
 	}
 
-	return verifyMatchNone, true
+	return verifyMatchNone, true, ent
 }
 
 func hasPTRVerifiableProvider(providers map[string]struct{}) bool {
@@ -1724,6 +1763,17 @@ func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool)
 			if prov := h.cloudProviderForIP(a.IP); prov != "" {
 				built.providers[prov] = struct{}{}
 			}
+		}
+		if len(built.ips) > 0 {
+			samples := make([]string, 0, len(built.ips))
+			for ipStr := range built.ips {
+				samples = append(samples, ipStr)
+			}
+			sort.Strings(samples)
+			if len(samples) > 3 {
+				samples = samples[:3]
+			}
+			built.sampleIPs = samples
 		}
 		h.storeVerifyEntry(targetDom, built, ts)
 	}(dom, res, timeout)

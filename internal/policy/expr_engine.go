@@ -907,6 +907,10 @@ func summarizeDetail(protoTag string, bag protocol.PropertyBag) string {
 	if reason := sanitizeAuditText(p.String("reason")); reason != "" && reason != "normal" {
 		parts = append(parts, "reason="+reason)
 	}
+	if sniDetail := sanitizeAuditText(p.String("sni_consistency_detail")); sniDetail != "" &&
+		strings.Contains(sniDetail, "upstream=") && !strings.Contains(p.String("reason"), "upstream=") {
+		parts = append(parts, "dns_verify="+sniDetail)
+	}
 	if mode := sanitizeAuditText(p.String("mode")); mode != "" && mode != "none" {
 		parts = append(parts, "mode="+mode)
 	}

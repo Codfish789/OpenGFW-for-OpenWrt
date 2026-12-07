@@ -1509,3 +1509,9 @@ msgstr ""
 
 msgid "Next-Hop IPv6 Gateway (Optional)"
 msgstr ""
+
+msgid "Environment Health Alert"
+msgstr ""
+
+msgid "Full Diagnostics"
+msgstr ""

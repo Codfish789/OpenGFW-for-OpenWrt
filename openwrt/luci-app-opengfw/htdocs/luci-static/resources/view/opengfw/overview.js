@@ -310,6 +310,46 @@ function renderDoctorBox(rep) {
 	].concat(rows));
 }
 
+function renderDoctorAlertBanner(rep) {
+	if (!rep || !Array.isArray(rep.checks)) return null;
+	var issues = rep.checks.filter(function(c) {
+		return c && (c.status === 'error' || c.status === 'warn');
+	});
+	if (issues.length === 0) return null;
+	var hasError = issues.some(function(c) { return c.status === 'error'; });
+	var accent = hasError ? '#c62828' : '#ed6c02';
+	var bg = hasError ? 'rgba(198,40,40,0.10)' : 'rgba(237,108,2,0.10)';
+	var rows = issues.map(function(c) {
+		var col = c.status === 'error' ? '#c62828' : '#ed6c02';
+		return E('div', { 'style': 'margin:4px 0; font-size:12px; line-height:1.45;' }, [
+			E('span', {
+				'style': 'display:inline-block;min-width:46px;text-align:center;padding:1px 5px;border-radius:3px;color:#fff;font-weight:700;margin-right:6px;font-size:11px;background:' + col + ';'
+			}, [ String(c.status).toUpperCase() ]),
+			E('strong', { 'style': 'margin-right:6px;' }, [ String(c.name || '') + ':' ]),
+			E('span', {}, [ String(c.detail || '') ])
+		]);
+	});
+	return E('div', {
+		'class': 'cbi-section',
+		'style': 'padding:10px 14px; border-left:4px solid ' + accent + '; background:' + bg + ';'
+	}, [
+		E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px;' }, [
+			E('strong', { 'style': 'color:' + accent + '; font-size:13px;' }, [ _('Environment Health Alert') + ' (' + String(issues.length) + ')' ]),
+			E('button', {
+				'class': 'cbi-button cbi-button-neutral',
+				'style': 'padding:2px 8px; font-size:11px;',
+				'click': function() {
+					var box = document.getElementById('opengfw-doctor-box');
+					if (!box) return;
+					box.style.display = 'block';
+					box.innerHTML = '';
+					box.appendChild(renderDoctorBox(rep));
+				}
+			}, _('Full Diagnostics'))
+		])
+	].concat(rows));
+}
+
 function renderTrendSVG(points) {
 	var pts = Array.isArray(points) ? points : [];
 	if (pts.length === 0) {
@@ -447,9 +487,10 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			fetchDashboard(30),
-			uci.load('opengfw')
+			uci.load('opengfw'),
+			callDoctor().catch(function() { return null; })
 		]).then(function(res) {
-			return [res[0][0], res[1], res[0][1]];
+			return [res[0][0], res[1], res[0][1], res[2]];
 		});
 	},
 
@@ -543,6 +584,19 @@ return view.extend({
 			});
 		};
 
+		function renderDoctorAlert(rep) {
+			var el = document.getElementById('opengfw-doctor-alert');
+			if (!el) return;
+			el.innerHTML = '';
+			var banner = renderDoctorAlertBanner(rep);
+			if (banner) {
+				el.style.display = 'block';
+				el.appendChild(banner);
+			} else {
+				el.style.display = 'none';
+			}
+		}
+
 		actions.onServiceAction = function(cmd) {
 			return callServiceAction(cmd).then(function(res) {
 				if (res && res.error) {
@@ -550,11 +604,18 @@ return view.extend({
 				} else if (cmd === 'reload') {
 					ui.addNotification(null, E('p', _('Configuration reloaded without interrupting LAN.')));
 				}
+				callDoctor().then(renderDoctorAlert).catch(function() {});
 				return refreshOverview();
 			}).catch(function(err) {
 				ui.addNotification(null, E('p', {}, [ String((err && err.message) || err) ]), 'error');
 			});
 		};
+
+		var initialBanner = renderDoctorAlertBanner(data[3]);
+		var doctorAlertBox = E('div', {
+			'id': 'opengfw-doctor-alert',
+			'style': initialBanner ? 'display:block;' : 'display:none;'
+		}, initialBanner ? [ initialBanner ] : []);
 
 		var statusBox = E('div', { 'id': 'opengfw-status-box' }, [
 			renderPipelineStrip(data[0]),
@@ -649,7 +710,7 @@ return view.extend({
 
 		return m.render().then(function(mapEl) {
 			var doctorBox = E('div', { 'id': 'opengfw-doctor-box', 'style': 'display:none;' });
-			return E('div', {}, [header, statusBox, doctorBox, mapEl]);
+			return E('div', {}, [header, doctorAlertBox, statusBox, doctorBox, mapEl]);
 		});
 	}
 });
