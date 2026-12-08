@@ -443,7 +443,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	b.WriteString("# HELP opengfw_uptime_seconds Daemon uptime in seconds.\n")
 	b.WriteString("# TYPE opengfw_uptime_seconds gauge\n")
 	b.WriteString("opengfw_uptime_seconds " + strconv.FormatInt(st.UptimeSeconds, 10) + "\n")
-	b.WriteString("# HELP opengfw_packets_total Total packets inspected by NFQUEUE engine.\n")
+	b.WriteString("# HELP opengfw_packets_total Total packets inspected by the OpenGFW DPI engine.\n")
 	b.WriteString("# TYPE opengfw_packets_total counter\n")
 	b.WriteString("opengfw_packets_total " + strconv.FormatUint(st.PacketsTotal, 10) + "\n")
 	b.WriteString("# HELP opengfw_streams_total Total TCP/UDP flows created.\n")

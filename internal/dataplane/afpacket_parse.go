@@ -13,7 +13,7 @@ import (
 
 const nftBlockTableName = "opengfw_block"
 
-// ParsedPacketMeta holds L3/L4 metadata extracted from a raw IPv4/IPv6 packet.
+// ParsedPacketMeta holds L3/L4 (and optional L2 Ethernet) metadata extracted from a captured packet.
 type ParsedPacketMeta struct {
 	StreamID     uint32
 	SrcIP        net.IP
@@ -23,6 +23,9 @@ type ParsedPacketMeta struct {
 	Proto        uint8
 	L4Offset     int
 	NonFirstFrag bool
+	SrcMAC       [6]byte
+	DstMAC       [6]byte
+	HasMAC       bool
 }
 
 // CanonicalFlowKey uniquely identifies a bidirectional L3/L4 5-tuple without 32-bit hash collisions.
@@ -106,21 +109,32 @@ func ParseRawIP(payload []byte) ([]byte, bool) {
 // QinQ 0x9100 VLAN tags and optional PPPoE Session 0x8864 framing) and returns an
 // owned copy of the enclosed IPv4 or IPv6 packet.
 func ParseEthernetToIP(frame []byte) ([]byte, bool) {
+	ipPayload, _, _, _, ok := ParseEthernetToIPWithMAC(frame)
+	return ipPayload, ok
+}
+
+// ParseEthernetToIPWithMAC strips Ethernet/VLAN/PPPoE framing and returns the owned L3
+// IPv4/IPv6 payload together with the outer Ethernet source and destination MAC addresses.
+func ParseEthernetToIPWithMAC(frame []byte) ([]byte, [6]byte, [6]byte, bool, bool) {
+	var zero [6]byte
 	if len(frame) < 14 {
-		return nil, false
+		return nil, zero, zero, false, false
 	}
+	var dstMAC, srcMAC [6]byte
+	copy(dstMAC[:], frame[0:6])
+	copy(srcMAC[:], frame[6:12])
 	ethType := binary.BigEndian.Uint16(frame[12:14])
 	off := 14
 	for tags := 0; tags < 4 && (ethType == 0x8100 || ethType == 0x88A8 || ethType == 0x9100); tags++ {
 		if len(frame) < off+4 {
-			return nil, false
+			return nil, zero, zero, false, false
 		}
 		ethType = binary.BigEndian.Uint16(frame[off+2 : off+4])
 		off += 4
 	}
 	if ethType == 0x8864 { // PPPoE Session Stage (6B PPPoE header + 2B PPP protocol)
 		if len(frame) < off+8 {
-			return nil, false
+			return nil, zero, zero, false, false
 		}
 		pppProto := binary.BigEndian.Uint16(frame[off+6 : off+8])
 		off += 8
@@ -130,7 +144,7 @@ func ParseEthernetToIP(frame []byte) ([]byte, bool) {
 		case 0x0057:
 			ethType = 0x86DD
 		default:
-			return nil, false
+			return nil, zero, zero, false, false
 		}
 	}
 
@@ -138,7 +152,7 @@ func ParseEthernetToIP(frame []byte) ([]byte, bool) {
 	switch ethType {
 	case 0x0800: // IPv4
 		if len(payload) < 20 || (payload[0]>>4) != 4 {
-			return nil, false
+			return nil, zero, zero, false, false
 		}
 		totalLen := int(binary.BigEndian.Uint16(payload[2:4]))
 		if totalLen >= 20 && totalLen <= len(payload) {
@@ -146,14 +160,14 @@ func ParseEthernetToIP(frame []byte) ([]byte, bool) {
 		}
 	case 0x86DD: // IPv6
 		if len(payload) < 40 || (payload[0]>>4) != 6 {
-			return nil, false
+			return nil, zero, zero, false, false
 		}
 		pLen := int(binary.BigEndian.Uint16(payload[4:6]))
 		if pLen > 0 && 40+pLen <= len(payload) {
 			payload = payload[:40+pLen]
 		}
 	default:
-		return nil, false
+		return nil, zero, zero, false, false
 	}
 
 	cp := make([]byte, len(payload))
@@ -161,7 +175,7 @@ func ParseEthernetToIP(frame []byte) ([]byte, bool) {
 	if (cp[0]>>4) == 6 && binary.BigEndian.Uint16(cp[4:6]) == 0 && len(cp) > 40 && len(cp)-40 <= 65535 {
 		binary.BigEndian.PutUint16(cp[4:6], uint16(len(cp)-40))
 	}
-	return cp, true
+	return cp, srcMAC, dstMAC, true, true
 }
 
 // ComputeCanonicalStreamID computes a symmetric bidirectional stream hash so both

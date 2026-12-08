@@ -344,10 +344,15 @@ func (rc *runtimeController) Reload() error {
 	// Commit remaining in-memory subsystems atomically.
 	if rc.hub != nil && intelSnap != nil {
 		rc.hub.CommitConfigReload(intelSnap)
+		wl := rc.hub.SnapshotWhitelistIPs()
 		if wlSync, ok := rc.pktIO.(dataplane.WhitelistSyncer); ok {
-			wl := rc.hub.SnapshotWhitelistIPs()
 			if err := wlSync.SyncWhitelist(wl.SrcV4, wl.SrcV6, wl.DstV4, wl.DstV6); err != nil && rc.logger != nil {
 				rc.logger.Warn("failed to sync NFQUEUE kernel whitelist sets after reload", slog.Any("err", err))
+			}
+		}
+		if macSync, ok := rc.pktIO.(dataplane.WhitelistMACSyncer); ok {
+			if err := macSync.SyncWhitelistMACs(wl.SrcMACs); err != nil && rc.logger != nil {
+				rc.logger.Warn("failed to sync dataplane MAC whitelist after reload", slog.Any("err", err))
 			}
 		}
 	}
@@ -496,10 +501,15 @@ func cmdRun(args []string) error {
 		_ = pktIO.Close()
 		return fmt.Errorf("load global whitelist/blacklist: %w", err)
 	}
+	wl := hub.SnapshotWhitelistIPs()
 	if wlSync, ok := pktIO.(dataplane.WhitelistSyncer); ok {
-		wl := hub.SnapshotWhitelistIPs()
 		if err := wlSync.SyncWhitelist(wl.SrcV4, wl.SrcV6, wl.DstV4, wl.DstV6); err != nil {
 			logger.Warn("failed to initialize dataplane kernel whitelist", slog.Any("err", err))
+		}
+	}
+	if macSync, ok := pktIO.(dataplane.WhitelistMACSyncer); ok {
+		if err := macSync.SyncWhitelistMACs(wl.SrcMACs); err != nil {
+			logger.Warn("failed to initialize dataplane MAC whitelist", slog.Any("err", err))
 		}
 	}
 	if err := hub.ReloadGeoData(cfg.Intel.GeoIPFile, cfg.Intel.GeoSiteFile); err != nil {

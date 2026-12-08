@@ -1515,3 +1515,18 @@ msgstr "執行環境健康告警"
 
 msgid "Full Diagnostics"
 msgstr "檢視完整診斷"
+
+msgid "IP, CIDR, MAC (aa:bb:cc:dd:ee:ff), or Domain"
+msgstr "IP、CIDR、MAC (aa:bb:cc:dd:ee:ff) 或網域"
+
+msgid "MAC Address (Dual-Stack)"
+msgstr "MAC 位址（IPv4/IPv6 雙堆疊）"
+
+msgid "IP / CIDR / MAC / Domain"
+msgstr "IP / CIDR / MAC / 網域"
+
+msgid "Dual-Stack IPv4+IPv6"
+msgstr "IPv4+IPv6 雙堆疊"
+
+msgid "Edit one IP, CIDR, MAC, or domain per line. Prefix with src:, dst:, mac:, or full: for exact matching. Invalid syntax triggers automatic rollback."
+msgstr "每行填寫一個 IP、CIDR、MAC 或網域。可使用 src:、dst:、mac: 或 full: 前綴進行精確比對。語法無效將自動還原。"

@@ -37,10 +37,12 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	cfg.WhitelistSrcV6 = []string{"fd00::116"}
 	cfg.WhitelistDstV4 = []string{"203.0.113.50"}
 	cfg.WhitelistDstV6 = []string{"2001:db8::/32"}
+	cfg.WhitelistSrcMAC = []string{"AA:BB:CC:DD:EE:02", "02:11:22:33:44:55", "ff:ff:ff:ff:ff:ff"}
 
 	script := BuildNFTScript(cfg)
 
-	// Kernel whitelist sets must be defined in table inet opengfw_dpi with interval+auto-merge.
+	// Kernel whitelist sets must be defined in table inet opengfw_dpi with interval+auto-merge
+	// for IPv4/IPv6 and exact ether_addr set for dual-stack MACs (excluding multicast/broadcast).
 	for _, wantSet := range []string{
 		"set wl_src_v4 {",
 		"elements = { 10.20.0.0/16, 192.168.1.116 }",
@@ -50,10 +52,16 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 		"elements = { 203.0.113.50 }",
 		"set wl_dst_v6 {",
 		"elements = { 2001:db8::/32 }",
+		"set wl_src_mac {",
+		"type ether_addr",
+		"elements = { 02:11:22:33:44:55, aa:bb:cc:dd:ee:02 }",
 	} {
 		if !strings.Contains(script, wantSet) {
 			t.Fatalf("missing kernel whitelist set definition %q:\n%s", wantSet, script)
 		}
+	}
+	if strings.Contains(script, "ff:ff:ff:ff:ff:ff") {
+		t.Fatalf("broadcast MAC must be stripped from wl_src_mac:\n%s", script)
 	}
 
 	// NET-01: prerouting must NEVER contain `reject`, `oifname`, or `ct state invalid ... drop`,
@@ -73,7 +81,8 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	if strings.Contains(preBody, "ct state invalid counter drop") {
 		t.Fatalf("prerouting must NOT drop conntrack-invalid packets (delegate drops to native fw4):\n%s", preBody)
 	}
-	if !strings.Contains(preBody, "ip saddr @wl_src_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
+	if !strings.Contains(preBody, "ether saddr @wl_src_mac ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
+		!strings.Contains(preBody, "ip saddr @wl_src_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
 		!strings.Contains(preBody, "ip6 saddr @wl_src_v6 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
 		!strings.Contains(preBody, "ip daddr @wl_dst_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") ||
 		!strings.Contains(preBody, "ip6 daddr @wl_dst_v6 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept") {
@@ -144,8 +153,9 @@ func TestBuildNFTScriptKernelHookInvariants(t *testing.T) {
 	if strings.Contains(extractChainBody(t, localScript, "input"), "oifname") {
 		t.Fatalf("illegal oifname in input chain")
 	}
-	if strings.Contains(extractChainBody(t, localScript, "output"), "iifname") {
-		t.Fatalf("illegal iifname in output chain")
+	if strings.Contains(extractChainBody(t, localScript, "output"), "iifname") ||
+		strings.Contains(extractChainBody(t, localScript, "output"), "ether saddr") {
+		t.Fatalf("illegal iifname or ether saddr in output chain")
 	}
 	if !strings.Contains(extractChainBody(t, localScript, "input_post"), "$OGFW_ACCEPT_COMMIT") ||
 		!strings.Contains(extractChainBody(t, localScript, "output_post"), "$OGFW_ACCEPT_COMMIT") {
@@ -209,6 +219,7 @@ func TestBuildNFTScriptKernelNFTCheck(t *testing.T) {
 				c.WhitelistSrcV6 = []string{"fd00::116"}
 				c.WhitelistDstV4 = []string{"203.0.113.10"}
 				c.WhitelistDstV6 = []string{"2001:db8::/32"}
+				c.WhitelistSrcMAC = []string{"02:11:22:33:44:55"}
 				return c
 			}(),
 		},

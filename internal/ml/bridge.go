@@ -117,9 +117,15 @@ func NewBridge(cfg config.MLConfig, logger *slog.Logger) *Bridge {
 	}
 	b.observedTier.Store(pkgml.TierM1)
 	b.modelVersion.Store("builtin-m1-fallback")
-	b.backendName.Store("builtin-fallback")
-	b.degradedFlag.Store(true)
-	b.degradedReason.Store("sidecar_not_connected")
+	if cfg.Mode == pkgml.ModeOff {
+		b.backendName.Store("disabled")
+		b.degradedFlag.Store(false)
+		b.degradedReason.Store("")
+	} else {
+		b.backendName.Store("builtin-fallback")
+		b.degradedFlag.Store(true)
+		b.degradedReason.Store("sidecar_not_connected")
+	}
 	b.bundleSHA256.Store("")
 	b.loadPrototypes(cfg.PrototypeFile)
 	return b
@@ -468,6 +474,13 @@ func (b *Bridge) Telemetry() pkgml.TelemetrySnapshot {
 	mv, _ := b.modelVersion.Load().(string)
 	bn, _ := b.backendName.Load().(string)
 	dr, _ := b.degradedReason.Load().(string)
+	degraded := b.degradedFlag.Load()
+	sidecarConn := b.sidecarOK.Load()
+	if cfg.Mode == pkgml.ModeOff {
+		bn = "disabled"
+		degraded = false
+		dr = ""
+	}
 	bsha, _ := b.bundleSHA256.Load().(string)
 	actualTier, _ := b.observedTier.Load().(pkgml.Tier)
 	if actualTier == "" {
@@ -485,9 +498,9 @@ func (b *Bridge) Telemetry() pkgml.TelemetrySnapshot {
 		ActiveTier:                  actualTier,
 		EscalatePolicy:              cfg.EscalatePolicy,
 		BlockScope:                  cfg.BlockScope,
-		SidecarConnected:            b.sidecarOK.Load(),
+		SidecarConnected:            sidecarConn,
 		Backend:                     bn,
-		Degraded:                    b.degradedFlag.Load(),
+		Degraded:                    degraded,
 		DegradedReason:              dr,
 		BundleSHA256:                bsha,
 		ModelVersion:                mv,

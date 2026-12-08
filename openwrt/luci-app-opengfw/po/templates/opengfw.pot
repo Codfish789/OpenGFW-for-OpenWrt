@@ -1515,3 +1515,18 @@ msgstr ""
 
 msgid "Full Diagnostics"
 msgstr ""
+
+msgid "IP, CIDR, MAC (aa:bb:cc:dd:ee:ff), or Domain"
+msgstr ""
+
+msgid "MAC Address (Dual-Stack)"
+msgstr ""
+
+msgid "IP / CIDR / MAC / Domain"
+msgstr ""
+
+msgid "Dual-Stack IPv4+IPv6"
+msgstr ""
+
+msgid "Edit one IP, CIDR, MAC, or domain per line. Prefix with src:, dst:, mac:, or full: for exact matching. Invalid syntax triggers automatic rollback."
+msgstr ""

@@ -42,6 +42,7 @@ var (
 	_ AuditStateCleaner  = (*NFQueueIO)(nil)
 	_ RouteMarkSyncer    = (*NFQueueIO)(nil)
 	_ WhitelistSyncer    = (*NFQueueIO)(nil)
+	_ WhitelistMACSyncer = (*NFQueueIO)(nil)
 )
 
 type nfPacket struct {
@@ -407,6 +408,39 @@ func (n *NFQueueIO) SyncWhitelist(srcV4, srcV6, dstV4, dstV6 []string) error {
 	return n.installIPTablesRules()
 }
 
+// SyncWhitelistMACs atomically synchronizes dual-stack Layer-2 MAC whitelist entries into
+// kernel opengfw_dpi (`set wl_src_mac`) so whitelisted devices bypass NFQUEUE across both
+// IPv4 and rotating SLAAC IPv6 addresses with zero userspace copies.
+func (n *NFQueueIO) SyncWhitelistMACs(macs []string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	nextMACs := sanitizeNFTMACList(macs)
+	if slices.Equal(n.cfg.WhitelistSrcMAC, nextMACs) {
+		return nil
+	}
+	n.cfg.WhitelistSrcMAC = nextMACs
+	if !n.cfg.ManageFirewall || !n.rulesInstalled {
+		return nil
+	}
+	if n.useNFT {
+		var b strings.Builder
+		fmt.Fprintf(&b, "flush set inet %s wl_src_mac\n", nftTableName)
+		if len(nextMACs) > 0 {
+			fmt.Fprintf(&b, "add element inet %s wl_src_mac { %s }\n", nftTableName, strings.Join(nextMACs, ", "))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(b.String())
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("nft MAC whitelist sync failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	return n.installIPTablesRules()
+}
+
 func (n *NFQueueIO) Close() error {
 	n.mu.Lock()
 	if n.rulesInstalled {
@@ -572,6 +606,12 @@ func (n *NFQueueIO) installIPTablesRules() error {
 		}
 		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "--mark", accMark, "-j", "RETURN"); err != nil {
 			return err
+		}
+		if !isOutput {
+			for _, mac := range n.cfg.WhitelistSrcMAC {
+				_ = runIPT(bin, "-t", table, "-A", chain, "-m", "mac", "--mac-source", mac, "-j", "CONNMARK", "--set-xmark", accMark)
+				_ = runIPT(bin, "-t", table, "-A", chain, "-m", "mac", "--mac-source", mac, "-j", "RETURN")
+			}
 		}
 		wlSrc := n.cfg.WhitelistSrcV4
 		wlDst := n.cfg.WhitelistDstV4

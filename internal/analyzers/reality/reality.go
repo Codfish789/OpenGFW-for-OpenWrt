@@ -215,7 +215,7 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 		// Never skip server inspection just because GREASE ECH (0xfe0d) was sent to a non-CDN VPS!
 		isVerifiedECHExempt := s.reason == "ech_outer_sni_exempt"
 		needServerInspect := s.ch.SupportsTLS13() && !isVerifiedECHExempt &&
-			(s.score >= 30 || (!s.hasPSK && isSameCloudFallback && isKnownBigTechCertDomain(s.ch.SNI)))
+			(s.score >= 30 || s.consistencyDetail == "dns_conflict_verifying" || (!s.hasPSK && isSameCloudFallback && isKnownBigTechCertDomain(s.ch.SNI)))
 		if s.score >= scoreDetectedThresh || !needServerInspect {
 			return s.buildProps(), true
 		}

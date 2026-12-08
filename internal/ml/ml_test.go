@@ -547,3 +547,28 @@ func TestRealtimeTimeoutDoesNotTripGlobalCircuitBreaker(t *testing.T) {
 		t.Fatalf("streaming request must succeed against live sidecar after realtime timeouts, got %+v", pStream)
 	}
 }
+
+func TestMLModeOffNotDegraded(t *testing.T) {
+	cfg := config.Default().ML
+	cfg.Mode = pkgml.ModeOff
+	b := NewBridge(cfg, nil)
+	snap := b.Telemetry()
+	if snap.Degraded || snap.DegradedReason != "" || snap.Backend != "disabled" {
+		t.Fatalf("ml.mode=off must report degraded=false, reason='', backend='disabled', got %+v", snap)
+	}
+
+	// Switching from streaming (degraded without sidecar) back to off must also clear degraded!
+	cfg.Mode = pkgml.ModeStreaming
+	b.UpdateConfig(cfg)
+	b.degradedFlag.Store(true)
+	b.degradedReason.Store("sidecar_not_connected")
+	if !b.Telemetry().Degraded {
+		t.Fatalf("expected degraded=true while streaming without sidecar")
+	}
+	cfg.Mode = pkgml.ModeOff
+	b.UpdateConfig(cfg)
+	snapOff := b.Telemetry()
+	if snapOff.Degraded || snapOff.DegradedReason != "" || snapOff.Backend != "disabled" {
+		t.Fatalf("toggling back to ml.mode=off must clear degraded state, got %+v", snapOff)
+	}
+}

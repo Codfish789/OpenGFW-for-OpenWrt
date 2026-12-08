@@ -619,22 +619,39 @@ func (s *tcpStream) feedTLSTunnel(dir pkganalyzer.Direction, data []byte) (*prot
 
 	// 1. Encrypted XHTTP / SplitHTTP over TLS paired-stream check:
 	//    When a stream crosses >= 6 post-HS records and >= 1.5KB total with extreme directionality
-	//    (>=85% upload or >=85% download) to a non-CDN server, correlate against sibling stream on same (src,dst,sni).
+	//    (>=85% upload or >=85% download) to a non-CDN, non-major-provider server, correlate
+	//    against a sibling stream on the same (src,dst,sni).
 	isCDN := s.ctx.Intel != nil && s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)
+	isTrustedProvider, _ := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, sni)
+	isTrusted := isCDN || isTrustedProvider
 	totalBytes := cBytes + sBytes
-	if !s.splitReported && !isCDN && len(recs) >= 6 && totalBytes >= 1500 && s.ctx.Intel != nil {
+	if !s.splitReported && !isTrusted && len(recs) >= 6 && totalBytes >= 1500 && s.ctx.Intel != nil {
 		upRatio := float64(cBytes) / float64(totalBytes)
 		if upRatio >= 0.85 || upRatio <= 0.15 {
 			s.splitReported = true
 			if s.ctx.Intel.RecordTLSSplitStream(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, sni, upRatio >= 0.85, time.Now()) {
+				// Standard port 443 with DNS-consistent SNI can legitimately exhibit separate
+				// upload + long-poll download connections (e.g. Outlook/Exchange/ActiveSync/SSE);
+				// keep as suspect (strict-only) unless on a non-standard port or bare/mismatched IP.
+				sniConsistent := false
+				if sni != "" {
+					c, _ := pkgintel.VerifySNIForClient(s.ctx.Intel, sni, s.ctx.Flow.DstIP, s.ctx.Flow.SrcIP)
+					sniConsistent = (c == pkgintel.SNIConsistent)
+				}
+				splitScore := 85
+				splitConf := "high"
+				if s.ctx.Flow.DstPort == 443 && sniConsistent {
+					splitScore = 60
+					splitConf = "low"
+				}
 				s.mode = 3
 				return &protocol.PropUpdate{
 					Op: protocol.UpdateReplace,
 					Props: protocol.Props{
-						"detected":   true,
+						"detected":   splitScore >= detectedThreshold,
 						"suspect":    true,
-						"score":      85,
-						"confidence": "high",
+						"score":      splitScore,
+						"confidence": splitConf,
 						"variant":    "vless_xhttp_tls",
 						"sni":        sni,
 						"reason":     "encrypted_xhttp_split_stream_pair",
@@ -661,6 +678,8 @@ func (s *tcpStream) feedTLSTunnel(dir pkganalyzer.Direction, data []byte) (*prot
 
 func (s *tcpStream) evaluateTLSTunnelBehavior(recs []pkganalyzer.TLSRecordObs, sni string, cBytes, sBytes int) (*protocol.PropUpdate, bool) {
 	isCDN := s.ctx.Intel != nil && s.ctx.Intel.IsKnownCDN(s.ctx.Flow.DstIP)
+	isTrustedProvider, _ := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, sni)
+	isTrusted := isCDN || isTrustedProvider
 
 	// Skip the very first client Finished record (typically 50..80B) if present.
 	start := 0
@@ -743,8 +762,8 @@ func (s *tcpStream) evaluateTLSTunnelBehavior(recs []pkganalyzer.TLSRecordObs, s
 	if cPaddedInit >= 2 && sPaddedInit >= 1 && postDropSeen && dirFlips >= 4 {
 		score += 50
 		// Strong single-flow bidirectional Vision padding burst (>=3 C->S + >=2 S->C padded
-		// records followed by abrupt unpadded transition & >=6 flips on a non-CDN host).
-		if !isCDN && cPaddedInit >= 3 && sPaddedInit >= 2 && dirFlips >= 6 {
+		// records followed by abrupt unpadded transition & >=6 flips on a non-CDN/non-major host).
+		if !isTrusted && cPaddedInit >= 3 && sPaddedInit >= 2 && dirFlips >= 6 {
 			score += 20
 		}
 		if variant == "" {
@@ -763,10 +782,10 @@ func (s *tcpStream) evaluateTLSTunnelBehavior(recs []pkganalyzer.TLSRecordObs, s
 
 	// Cross-layer modifiers: non-standard port, bare-IP, and cross-flow endpoint aggregation.
 	nonStdPort := s.ctx.Flow.DstPort != 443 && s.ctx.Flow.DstPort != 8443
-	if nonStdPort && !isCDN {
+	if nonStdPort && !isTrusted {
 		score += 15
 	}
-	if s.ctx.Intel != nil && !isCDN && !pkgintel.HasAnyDNSForClient(s.ctx.Intel, s.ctx.Flow.DstIP, s.ctx.Flow.SrcIP) && !s.ctx.Intel.InWarmup() {
+	if s.ctx.Intel != nil && !isTrusted && !pkgintel.HasAnyDNSForClient(s.ctx.Intel, s.ctx.Flow.DstIP, s.ctx.Flow.SrcIP) && !s.ctx.Intel.InWarmup() {
 		score += 15
 	}
 	if s.ctx.Intel != nil && signalName != "" && !s.epSignalRecorded {
@@ -775,12 +794,15 @@ func (s *tcpStream) evaluateTLSTunnelBehavior(recs []pkganalyzer.TLSRecordObs, s
 			s.ctx.Intel, s.ctx.Flow.StreamID, s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, signalName, score, time.Now(),
 		)
 		// Multi-flow or multi-signal corroboration on the same endpoint upgrades cleanly to high confidence.
-		if !isCDN && (flows >= 2 || distSigs >= 2) && epScore > score {
+		if !isTrusted && (flows >= 2 || distSigs >= 2) && epScore > score {
 			score = epScore
 		}
 	}
-	// Shared CDNs require strong combined Vision+XUDP evidence to avoid any FP on WebSockets.
-	if isCDN && !(cPaddedInit >= 2 && cLargeQUIC >= 2 && cSmallUDP >= 2) && score >= detectedThreshold {
+	// Shared CDNs and verified first-party major providers (Google Firestore gRPC, M365, Apple,
+	// Fastly, Cloudflare) must never be hard-blocked by pure statistical TLS heuristics.
+	if isTrustedProvider && score >= detectedThreshold {
+		score = suspectThreshold + 10
+	} else if isCDN && !(cPaddedInit >= 2 && cLargeQUIC >= 2 && cSmallUDP >= 2) && score >= detectedThreshold {
 		score = suspectThreshold + 10
 	}
 	if score > 100 {

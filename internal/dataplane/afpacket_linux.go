@@ -27,6 +27,7 @@ var (
 	_ CapabilityProvider = (*AFPacketIO)(nil)
 	_ FlowBlocker        = (*AFPacketIO)(nil)
 	_ IPBlocker          = (*AFPacketIO)(nil)
+	_ WhitelistMACSyncer = (*AFPacketIO)(nil)
 )
 
 type afPacket struct {
@@ -36,11 +37,19 @@ type afPacket struct {
 	csumPartial bool
 }
 
-func (p *afPacket) StreamID() uint32       { return p.meta.StreamID }
-func (p *afPacket) Data() []byte           { return p.data }
-func (p *afPacket) Timestamp() time.Time   { return p.ts }
+func (p *afPacket) StreamID() uint32         { return p.meta.StreamID }
+func (p *afPacket) Data() []byte             { return p.data }
+func (p *afPacket) Timestamp() time.Time     { return p.ts }
 func (p *afPacket) ChecksumIncomplete() bool { return p.csumPartial }
+func (p *afPacket) PacketMACs() ([6]byte, [6]byte, bool) {
+	return p.meta.SrcMAC, p.meta.DstMAC, p.meta.HasMAC
+}
 func (p *afPacket) WithReassembledMeta(meta ParsedPacketMeta, data []byte) protocol.Packet {
+	if !meta.HasMAC && p.meta.HasMAC {
+		meta.SrcMAC = p.meta.SrcMAC
+		meta.DstMAC = p.meta.DstMAC
+		meta.HasMAC = true
+	}
 	return &afPacket{
 		meta:        meta,
 		ts:          p.ts,
@@ -77,6 +86,38 @@ type AFPacketIO struct {
 	// (no 32-bit FNV collision risk).
 	fastMu        sync.RWMutex
 	fastSkipFlows map[CanonicalFlowKey]int64
+
+	// Dual-stack Layer-2 MAC whitelist fast-bypass table (covers IPv4 + rotating SLAAC IPv6).
+	wlMACMu sync.RWMutex
+	wlMACs  map[[6]byte]struct{}
+}
+
+// SyncWhitelistMACs atomically updates the L2 Ethernet MAC fast-bypass table on AF_PACKET.
+func (a *AFPacketIO) SyncWhitelistMACs(macs []string) error {
+	next := make(map[[6]byte]struct{}, len(macs))
+	for _, s := range sanitizeNFTMACList(macs) {
+		if hw, err := net.ParseMAC(s); err == nil && len(hw) == 6 {
+			var b [6]byte
+			copy(b[:], hw)
+			next[b] = struct{}{}
+		}
+	}
+	a.wlMACMu.Lock()
+	a.wlMACs = next
+	a.wlMACMu.Unlock()
+	return nil
+}
+
+func (a *AFPacketIO) isWhitelistedMAC(srcMAC, dstMAC [6]byte) bool {
+	a.wlMACMu.RLock()
+	if len(a.wlMACs) == 0 {
+		a.wlMACMu.RUnlock()
+		return false
+	}
+	_, sOK := a.wlMACs[srcMAC]
+	_, dOK := a.wlMACs[dstMAC]
+	a.wlMACMu.RUnlock()
+	return sOK || dOK
 }
 
 // SetBlockNotifier registers a callback invoked whenever an explicit global IP block is inserted.
@@ -420,13 +461,15 @@ func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP 
 			}
 		}
 		var (
-			ipPayload []byte
-			ok        bool
+			ipPayload      []byte
+			srcMAC, dstMAC [6]byte
+			hasMAC         bool
+			ok             bool
 		)
 		if rawIP {
 			ipPayload, ok = ParseRawIP(buf[:n])
 		} else {
-			ipPayload, ok = ParseEthernetToIP(buf[:n])
+			ipPayload, srcMAC, dstMAC, hasMAC, ok = ParseEthernetToIPWithMAC(buf[:n])
 		}
 		if !ok {
 			continue
@@ -435,11 +478,21 @@ func (a *AFPacketIO) readLoop(ctx context.Context, fd int, ifName string, rawIP 
 		if !ok {
 			continue
 		}
+		if hasMAC {
+			meta.SrcMAC = srcMAC
+			meta.DstMAC = dstMAC
+			meta.HasMAC = true
+		}
 		if a.isRouterMgmtPacket(meta) || a.isBypassedSubnet(meta) {
 			continue
 		}
 		// Never fast-skip DNS (port 53), non-first fragments, or TCP SYN (new connection on reused 5-tuple).
 		isDNS := meta.SrcPort == 53 || meta.DstPort == 53
+		// Dual-stack Layer-2 MAC whitelist fast-bypass (covers both IPv4 & rotating SLAAC IPv6)
+		// while still permitting port-53 DNS responses through DNSAnalyzer to keep DNS cache warm.
+		if hasMAC && !isDNS && a.isWhitelistedMAC(srcMAC, dstMAC) {
+			continue
+		}
 		isTCPSYN := false
 		if meta.Proto == 6 && !meta.NonFirstFrag && len(ipPayload) >= meta.L4Offset+14 && (ipPayload[meta.L4Offset+13]&0x02) != 0 {
 			isTCPSYN = true

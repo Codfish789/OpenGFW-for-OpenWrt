@@ -28,6 +28,9 @@ type workerPacket struct {
 	streamID        uint32
 	packet          gopacket.Packet
 	skipTCPChecksum bool
+	srcMAC          [6]byte
+	dstMAC          [6]byte
+	hasMAC          bool
 	setVerdict      func(protocol.VerdictDecision) error
 }
 
@@ -118,6 +121,9 @@ type worker struct {
 	deferSyncAudit bool
 	pendingSync    *pendingAuditCommit
 	inIdleFlush    bool
+	curSrcMAC      [6]byte
+	curDstMAC      [6]byte
+	curHasMAC      bool
 
 	activeTCP map[uint64]*tcpStream
 	activeUDP map[uint64]*udpStream
@@ -533,7 +539,11 @@ func (w *worker) run(ctx context.Context) {
 			}
 			w.deferSyncAudit = true
 			w.pendingSync = nil
+			w.curSrcMAC = wp.srcMAC
+			w.curDstMAC = wp.dstMAC
+			w.curHasMAC = wp.hasMAC
 			dec := w.safeProcess(wp.streamID, wp.packet, wp.skipTCPChecksum)
+			w.curHasMAC = false
 			pending := w.pendingSync
 			w.pendingSync = nil
 			w.deferSyncAudit = false
@@ -753,6 +763,9 @@ func (w *worker) handleL3Tunnel(ipFlow gopacket.Flow, netLayer gopacket.NetworkL
 		Proto:     trProto,
 		SrcIP:     srcIP,
 		DstIP:     dstIP,
+		SrcMAC:    w.curSrcMAC,
+		DstMAC:    w.curDstMAC,
+		HasMAC:    w.curHasMAC,
 		FirstSeen: time.Now(),
 	}
 	pol := w.getPolicy()
@@ -818,27 +831,47 @@ func (w *worker) checkDynamicBlock(meta protocol.FlowMeta, mode protocol.Mode) (
 	if w.intel == nil {
 		return protocol.VerdictDecision{}, false
 	}
+	if meta.HasMAC {
+		pkgintel.ObserveIPMAC(w.intel, meta.SrcIP, meta.SrcMAC, meta.FirstSeen)
+		pkgintel.ObserveIPMAC(w.intel, meta.DstIP, meta.DstMAC, meta.FirstSeen)
+	}
 	// 1. Global Whitelist ALWAYS takes highest priority (overrides blacklist, dynamic blocklist, and all DPI shields).
 	// Keep port-53 DNS traffic flowing through DNSAnalyzer so local DNS-SNI cache stays warm.
-	if w.intel.IsWhitelistedIP(meta.SrcIP, meta.DstIP) {
+	wlByMAC := meta.HasMAC && (pkgintel.IsWhitelistedMAC(w.intel, meta.SrcMAC) || pkgintel.IsWhitelistedMAC(w.intel, meta.DstMAC))
+	if wlByMAC || w.intel.IsWhitelistedIP(meta.SrcIP, meta.DstIP) {
 		if meta.SrcPort == 53 || meta.DstPort == 53 {
 			return protocol.VerdictDecision{}, false
 		}
+		ruleName := "global-whitelist-ip"
+		if wlByMAC {
+			ruleName = "global-whitelist-mac"
+		}
 		dec := pkgpolicy.Decision{
 			Action:           protocol.ActionAllow,
-			RuleName:         "global-whitelist-ip",
+			RuleName:         ruleName,
 			DetectedProtocol: "whitelist",
 			Log:              false,
 		}
 		return w.resolveDisposition(meta, dec, mode)
 	}
 	// 2. Global Persistent Blacklist blocks immediately on first packet.
-	if w.intel.IsBlacklistedIP(meta.SrcIP, meta.DstIP) {
+	blByMAC := meta.HasMAC && (pkgintel.IsBlacklistedMAC(w.intel, meta.SrcMAC) || pkgintel.IsBlacklistedMAC(w.intel, meta.DstMAC))
+	if blByMAC || w.intel.IsBlacklistedIP(meta.SrcIP, meta.DstIP) {
+		ruleName := "global-blacklist-ip"
+		detail := "src=" + meta.SrcIP.String() + " dst=" + meta.DstIP.String()
+		if blByMAC {
+			ruleName = "global-blacklist-mac"
+			macStr := net.HardwareAddr(meta.SrcMAC[:]).String()
+			if pkgintel.IsBlacklistedMAC(w.intel, meta.DstMAC) {
+				macStr = net.HardwareAddr(meta.DstMAC[:]).String()
+			}
+			detail = "mac=" + macStr + " " + detail
+		}
 		dec := pkgpolicy.Decision{
 			Action:           protocol.ActionBlock,
-			RuleName:         "global-blacklist-ip",
+			RuleName:         ruleName,
 			DetectedProtocol: "blacklist",
-			Detail:           "src=" + meta.SrcIP.String() + " dst=" + meta.DstIP.String(),
+			Detail:           detail,
 			Log:              true,
 		}
 		return w.resolveDisposition(meta, dec, mode)

@@ -123,6 +123,9 @@ func (m *udpStreamManager) newStreamAt(ipFlow, udpFlow gopacket.Flow, udp *layer
 		DstIP:     dstIP,
 		SrcPort:   uint16(udp.SrcPort),
 		DstPort:   uint16(udp.DstPort),
+		SrcMAC:    m.worker.curSrcMAC,
+		DstMAC:    m.worker.curDstMAC,
+		HasMAC:    m.worker.curHasMAC,
 		FirstSeen: ts,
 	}
 	if m.worker.audit != nil {

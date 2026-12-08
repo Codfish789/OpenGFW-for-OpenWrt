@@ -30,8 +30,9 @@ clear_ipt() {
 	done
 }
 
-# Single-process awk validator for IPv4 & IPv6 source CIDRs (avoids O(N) subshell forks on large whitelists).
-# Input lines: "<scope>\t<raw_token>" -> Output lines: "v4 <cidr>" or "v6 <cidr>".
+# Single-process awk validator for IPv4, IPv6 source CIDRs, and Layer-2 MAC addresses
+# (avoids O(N) subshell forks on large whitelists).
+# Input lines: "<scope>\t<raw_token>" -> Output lines: "v4 <cidr>", "v6 <cidr>", or "mac <aa:bb:cc:dd:ee:ff>".
 filter_whitelist_tokens() {
 	awk -F'\t' '
 	function valid_v4(s,    parts, np, o, no, i) {
@@ -68,17 +69,38 @@ filter_whitelist_tokens() {
 		if (cc == 1 && nonempty > 7) return 0
 		return 1
 	}
+	function norm_mac(s,    t, b0) {
+		t = tolower(s)
+		gsub(/-/, ":", t)
+		if (t !~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/) return ""
+		if (t == "00:00:00:00:00:00") return ""
+		# Reject multicast/broadcast MACs (LSB of first octet == 1)
+		b0 = substr(t, 2, 1)
+		if (b0 ~ /[13579bdf]/) return ""
+		return t
+	}
 	{
 		scope = $1
 		raw = $2
 		sub(/#.*/, "", raw)
 		gsub(/[ \t\r\n]/, "", raw)
 		if (raw == "") next
-		if (raw ~ /^src:/) {
-			sub(/^src:/, "", raw)
+		if (raw ~ /^[sS][rR][cC]:/) {
+			sub(/^[sS][rR][cC]:/, "", raw)
 			scope = "src"
-		} else if (raw ~ /^(dst|domain|full):/) {
+		} else if (raw ~ /^[mM][aA][cC]:/) {
+			sub(/^[mM][aA][cC]:/, "", raw)
+			scope = "mac"
+		} else if (raw ~ /^([dD][sS][tT]|[dD][oO][mM][aA][iI][nN]|[fF][uU][lL][lL]):/) {
 			next
+		}
+		if (scope == "mac" || scope == "auto") {
+			m = norm_mac(raw)
+			if (m != "") {
+				if (!(m in seenm)) { seenm[m] = 1; print "mac " m }
+				next
+			}
+			if (scope == "mac") next
 		}
 		if (scope != "auto" && scope != "src") next
 		if (raw ~ /[^0-9a-fA-F.:\/]/) next
@@ -137,8 +159,8 @@ flush_audit_kernel_sets() {
 }
 
 apply_rules() {
-	local enabled mode fw_backend force_dns block_dot block_quic lan_ifaces wl_file iface ip nft_err
-	local wl_v4_csv="" wl_v6_csv="" wl_v4_list="" wl_v6_list="" fam val
+	local enabled mode fw_backend force_dns block_dot block_quic lan_ifaces wl_file iface ip mac nft_err
+	local wl_v4_csv="" wl_v6_csv="" wl_mac_csv="" wl_v4_list="" wl_v6_list="" wl_mac_list="" fam val
 	config_load opengfw
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" -ne 1 ]; then
@@ -170,6 +192,9 @@ apply_rules() {
 		elif [ "$fam" = "v6" ]; then
 			wl_v6_list="${wl_v6_list} ${val}"
 			[ -n "$wl_v6_csv" ] && wl_v6_csv="${wl_v6_csv}, ${val}" || wl_v6_csv="${val}"
+		elif [ "$fam" = "mac" ]; then
+			wl_mac_list="${wl_mac_list} ${val}"
+			[ -n "$wl_mac_csv" ] && wl_mac_csv="${wl_mac_csv}, ${val}" || wl_mac_csv="${val}"
 		fi
 	done <<EOF
 $(filter_whitelist_tokens < "$WL_RAW_TMP")
@@ -222,9 +247,16 @@ EOF
 					echo "    elements = { ${wl_v6_csv} }"
 					echo "  }"
 				fi
+				if [ -n "$wl_mac_csv" ]; then
+					echo "  set wl_src_mac {"
+					echo "    type ether_addr"
+					echo "    elements = { ${wl_mac_csv} }"
+					echo "  }"
+				fi
 				if [ "$force_dns" -eq 1 ]; then
 					echo "  chain prerouting_dns {"
 					echo "    type nat hook prerouting priority dstnat; policy accept;"
+					[ -n "$wl_mac_csv" ] && echo "    ether saddr @wl_src_mac return"
 					[ -n "$wl_v4_csv" ] && echo "    ip saddr @wl_src_v4 return"
 					[ -n "$wl_v6_csv" ] && echo "    ip6 saddr @wl_src_v6 return"
 					for iface in $lan_ifaces; do
@@ -239,6 +271,7 @@ EOF
 				if [ "$block_dot" -eq 1 ] || [ "$block_quic" -eq 1 ]; then
 					echo "  chain forward_guard {"
 					echo "    type filter hook forward priority filter - 10; policy accept;"
+					[ -n "$wl_mac_csv" ] && echo "    ether saddr @wl_src_mac accept"
 					[ -n "$wl_v4_csv" ] && echo "    ip saddr @wl_src_v4 accept"
 					[ -n "$wl_v6_csv" ] && echo "    ip6 saddr @wl_src_v6 accept"
 					if [ "$block_dot" -eq 1 ]; then
@@ -264,6 +297,9 @@ EOF
 			for bin in iptables ip6tables; do
 				command -v "$bin" >/dev/null 2>&1 || continue
 				"$bin" -t nat -N "$IPT_NAT_CHAIN" 2>/dev/null || true
+				for mac in $wl_mac_list; do
+					"$bin" -t nat -A "$IPT_NAT_CHAIN" -m mac --mac-source "$mac" -j RETURN 2>/dev/null || true
+				done
 				if [ "$bin" = "iptables" ]; then
 					for ip in $wl_v4_list; do
 						"$bin" -t nat -A "$IPT_NAT_CHAIN" -s "$ip" -j RETURN
@@ -287,6 +323,9 @@ EOF
 			for bin in iptables ip6tables; do
 				command -v "$bin" >/dev/null 2>&1 || continue
 				"$bin" -t filter -N "$IPT_FWD_CHAIN" 2>/dev/null || true
+				for mac in $wl_mac_list; do
+					"$bin" -t filter -A "$IPT_FWD_CHAIN" -m mac --mac-source "$mac" -j RETURN 2>/dev/null || true
+				done
 				if [ "$bin" = "iptables" ]; then
 					for ip in $wl_v4_list; do
 						"$bin" -t filter -A "$IPT_FWD_CHAIN" -s "$ip" -j RETURN

@@ -71,8 +71,10 @@ type GeoStats struct {
 	AccelCustomCIDRs   int    `json:"accel_custom_cidrs"`
 	WhitelistIPs       int    `json:"whitelist_ips"`
 	WhitelistDomains   int    `json:"whitelist_domains"`
+	WhitelistMACs      int    `json:"whitelist_macs,omitempty"`
 	BlacklistIPs       int    `json:"blacklist_ips"`
 	BlacklistDomains   int    `json:"blacklist_domains"`
+	BlacklistMACs      int    `json:"blacklist_macs,omitempty"`
 	AutoWhitelistIPs   int    `json:"auto_whitelist_ips"`
 	AutoBlacklistIPs   int    `json:"auto_blacklist_ips"`
 }
@@ -340,4 +342,97 @@ type DistinctDNSTunnelRecorder interface {
 // distinct remote /24 (IPv4) or /56 (IPv6) destination subnets contacted by each LAN client.
 type ClientPeerFanoutReader interface {
 	GetClientPeerSubnets24(srcIP net.IP, now time.Time) int
+}
+
+// TrustedProviderClassifier is optionally implemented by intelligence hubs to identify
+// verified first-party major technology/CDN provider IP ranges (Google, Microsoft M365/
+// FrontDoor, Apple, Fastly, Cloudflare, CloudFront, Akamai, etc.) so pure statistical
+// heuristics (VLESS XUDP/XHTTP over TLS, Trojan TLS-in-TLS, Mieru/FET) do not false-positive
+// on official push/sync/gRPC services while deterministic signatures remain fully active.
+type TrustedProviderClassifier interface {
+	IsTrustedMajorProvider(ip net.IP, sni string) (bool, string)
+}
+
+// IsTrustedMajorProvider reports whether ip belongs to a verified first-party major cloud/CDN
+// provider (excluding generic rented IaaS VM pools) so statistical heuristics can dampen FPs.
+func IsTrustedMajorProvider(hub Hub, ip net.IP, sni string) (bool, string) {
+	if hub == nil || ip == nil {
+		return false, ""
+	}
+	if tc, ok := hub.(TrustedProviderClassifier); ok {
+		return tc.IsTrustedMajorProvider(ip, sni)
+	}
+	if hub.IsKnownCDN(ip) {
+		return true, "cdn"
+	}
+	return false, ""
+}
+
+// P2PActivityTracker is optionally implemented by intelligence hubs that remember LAN clients
+// with recently observed BitTorrent / DHT / uTP / P2P swarm activity so concurrent encrypted
+// BitTorrent MSE/PE peer connections are downgraded to suspect instead of hard-blocked as Mieru/FET.
+type P2PActivityTracker interface {
+	RecordP2PClient(srcIP net.IP, now time.Time)
+	IsActiveP2PClient(srcIP net.IP, now time.Time) bool
+}
+
+// RecordP2PClient records verified BitTorrent/DHT/uTP/P2P swarm activity for srcIP.
+func RecordP2PClient(hub Hub, srcIP net.IP, now time.Time) {
+	if hub == nil || srcIP == nil {
+		return
+	}
+	if tr, ok := hub.(P2PActivityTracker); ok {
+		tr.RecordP2PClient(srcIP, now)
+	}
+}
+
+// IsActiveP2PClient reports whether srcIP has recently demonstrated active BitTorrent/P2P swarm traffic.
+func IsActiveP2PClient(hub Hub, srcIP net.IP, now time.Time) bool {
+	if hub == nil || srcIP == nil {
+		return false
+	}
+	if tr, ok := hub.(P2PActivityTracker); ok {
+		return tr.IsActiveP2PClient(srcIP, now)
+	}
+	return false
+}
+
+// MACAccessListChecker is optionally implemented by intelligence hubs that support
+// dual-stack Layer-2 MAC address whitelist/blacklist matching (covering IPv4 + rotating SLAAC IPv6).
+type MACAccessListChecker interface {
+	IsWhitelistedMAC(mac [6]byte) bool
+	IsBlacklistedMAC(mac [6]byte) bool
+	ObserveIPMAC(ip net.IP, mac [6]byte, now time.Time)
+}
+
+// IsWhitelistedMAC reports whether mac matches the global MAC whitelist.
+func IsWhitelistedMAC(hub Hub, mac [6]byte) bool {
+	if hub == nil {
+		return false
+	}
+	if mc, ok := hub.(MACAccessListChecker); ok {
+		return mc.IsWhitelistedMAC(mac)
+	}
+	return false
+}
+
+// IsBlacklistedMAC reports whether mac matches the global persistent MAC blacklist.
+func IsBlacklistedMAC(hub Hub, mac [6]byte) bool {
+	if hub == nil {
+		return false
+	}
+	if mc, ok := hub.(MACAccessListChecker); ok {
+		return mc.IsBlacklistedMAC(mac)
+	}
+	return false
+}
+
+// ObserveIPMAC records an observed L2 MAC <-> L3 IPv4/IPv6 mapping into the intelligence hub.
+func ObserveIPMAC(hub Hub, ip net.IP, mac [6]byte, now time.Time) {
+	if hub == nil || ip == nil {
+		return
+	}
+	if mc, ok := hub.(MACAccessListChecker); ok {
+		mc.ObserveIPMAC(ip, mac, now)
+	}
 }

@@ -1515,3 +1515,18 @@ msgstr "実行環境ヘルス警告"
 
 msgid "Full Diagnostics"
 msgstr "完全な診断を表示"
+
+msgid "IP, CIDR, MAC (aa:bb:cc:dd:ee:ff), or Domain"
+msgstr "IP、CIDR、MAC (aa:bb:cc:dd:ee:ff)、またはドメイン"
+
+msgid "MAC Address (Dual-Stack)"
+msgstr "MAC アドレス（IPv4/IPv6 デュアルスタック）"
+
+msgid "IP / CIDR / MAC / Domain"
+msgstr "IP / CIDR / MAC / ドメイン"
+
+msgid "Dual-Stack IPv4+IPv6"
+msgstr "IPv4+IPv6 デュアルスタック"
+
+msgid "Edit one IP, CIDR, MAC, or domain per line. Prefix with src:, dst:, mac:, or full: for exact matching. Invalid syntax triggers automatic rollback."
+msgstr "1行に1つの IP、CIDR、MAC、またはドメインを入力してください。完全一致には src:、dst:、mac:、full: プレフィックスを使用できます。構文エラー時は自動的にロールバックされます。"

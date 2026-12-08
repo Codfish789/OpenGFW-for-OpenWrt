@@ -69,17 +69,17 @@ function formatBytesMB(b) {
 
 function renderMLPanel(st, actions) {
 	var uciTier = uci.get('opengfw', 'ml', 'active_tier') || 'auto';
-	var ml = (st && st.ml) || { mode: 'off', shadow: true, requested_tier: uciTier, active_tier: 'M1', sidecar_connected: false, backend: 'disabled', degraded: true };
+	var ml = (st && st.ml) || { mode: 'off', shadow: true, requested_tier: uciTier, active_tier: 'M1', sidecar_connected: false, backend: 'disabled', degraded: false };
 	var mode = ml.mode || 'off';
 	var shadow = ml.shadow !== false;
 	var reqTier = String(ml.requested_tier || uciTier || 'auto').toLowerCase();
 	var actTier = String(ml.active_tier || 'm1').toLowerCase();
 	var dropPct = ((ml.window_drop_rate || 0) * 100).toFixed(2) + '%';
 	var backendLabel = ml.backend || (ml.sidecar_connected ? 'sidecar' : 'builtin-fallback');
-	var degraded = !!ml.degraded;
-	var connBadge = ml.sidecar_connected
-		? (_('Sidecar') + ': ' + backendLabel)
-		: _('M1 Built-in Fallback');
+	var degraded = mode !== 'off' && !!ml.degraded;
+	var connBadge = mode === 'off'
+		? _('Disabled')
+		: (ml.sidecar_connected ? (_('Sidecar') + ': ' + backendLabel) : _('M1 Built-in Fallback'));
 	var connColor = (ml.sidecar_connected && !degraded) ? '#2e7d32' : (ml.sidecar_connected ? '#ed6c02' : '#757575');
 	var shadowColor = shadow ? '#ed6c02' : '#1976d2';
 	var shadowLabel = shadow ? _('Shadow Audit') : _('Policy Enforcing');

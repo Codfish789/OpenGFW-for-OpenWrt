@@ -7,6 +7,7 @@ import (
 
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 )
 
@@ -151,6 +152,9 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 			if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, ""); matched {
 				return nil, true
 			}
+			if matched, _ := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, ""); matched {
+				return nil, true
+			}
 		}
 		// Keep cTrack aligned from byte 0 through fragmented ClientHello!
 		_, _, _ = s.cTrack.consume(data)
@@ -212,33 +216,65 @@ func (s *stream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []byt
 	if s.turns[lastIdx].dir == dir {
 		s.turns[lastIdx].bytes += appBytes
 		s.turns[lastIdx].recCount += recCount
-		if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
-			return s.emit(true, score, reason, window), true
+		if detected, score, reason, window, winIdx := evaluateSlidingTurns(s.turns); detected {
+			return s.emitWindow(score, reason, window, winIdx), true
 		}
 		return nil, false
 	}
 
 	// Direction flipped -> evaluate completed turns before appending new turn.
-	if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
-		return s.emit(true, score, reason, window), true
+	if detected, score, reason, window, winIdx := evaluateSlidingTurns(s.turns); detected {
+		return s.emitWindow(score, reason, window, winIdx), true
 	}
 	if len(s.turns) >= maxTurns {
-		return s.emit(false, 0, "normal", lastFourSlice(s.turns)), true
+		return s.emit(false, false, 0, "normal", lastFourSlice(s.turns)), true
 	}
 	s.turns = append(s.turns, turnEntry{dir: dir, bytes: appBytes, firstRec: firstRec, recCount: recCount})
-	if detected, score, reason, window := evaluateSlidingTurns(s.turns); detected {
-		return s.emit(true, score, reason, window), true
+	if detected, score, reason, window, winIdx := evaluateSlidingTurns(s.turns); detected {
+		return s.emitWindow(score, reason, window, winIdx), true
 	}
 	return nil, false
 }
 
-func (s *stream) emit(detected bool, score int, reason string, win []int) *protocol.PropUpdate {
+func (s *stream) emitWindow(score int, reason string, win []int, winIdx int) *protocol.PropUpdate {
+	sni := ""
+	if s.ctx.Shared != nil && s.ctx.Shared.TLS.ClientHelloParsed {
+		sni = s.ctx.Shared.TLS.SNI
+	}
+	if s.ctx.Intel != nil {
+		if matched, _ := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, sni); matched {
+			return s.emit(false, false, 0, "exempt_trusted_provider", win)
+		}
+		if sni != "" {
+			if matched, _ := s.ctx.Intel.ClassifyGameAccelerator(s.ctx.Flow.DstIP, sni); matched {
+				return s.emit(false, false, 0, "exempt_game_accel", win)
+			}
+		}
+	}
+	// Standard mobile push notification ports (Google FCM 5228, Apple APNs 5223) exchange
+	// multi-turn protobuf/binary auth frames right after TLS handshake that mimic TLS-in-TLS.
+	if s.ctx.Flow.DstPort == 5228 || s.ctx.Flow.DstPort == 5223 {
+		return s.emit(false, true, 50, reason+"_push_port_suspect", win)
+	}
+	// Mid-session delayed windows (winIdx >= 2) on standard port 443 with a DNS-verified domain
+	// are prone to coincidental turn-size collisions on HTTP/2 sync/API connections; keep as
+	// suspect (strict-only) unless on a non-standard port or bare/mismatched IP.
+	if winIdx >= 2 && s.ctx.Flow.DstPort == 443 && s.ctx.Intel != nil && sni != "" {
+		if c, _ := pkgintel.VerifySNIForClient(s.ctx.Intel, sni, s.ctx.Flow.DstIP, s.ctx.Flow.SrcIP); c == pkgintel.SNIConsistent {
+			return s.emit(false, true, 55, reason+"_dns_consistent_suspect", win)
+		}
+	}
+	return s.emit(true, true, score, reason, win)
+}
+
+func (s *stream) emit(detected, suspect bool, score int, reason string, win []int) *protocol.PropUpdate {
 	s.emitted = true
 	return &protocol.PropUpdate{
 		Op: protocol.UpdateReplace,
 		Props: protocol.Props{
 			"yes":      detected,
 			"detected": detected,
+			"suspect":  suspect,
 			"score":    score,
 			"reason":   reason,
 			"turns":    win,
@@ -248,8 +284,11 @@ func (s *stream) emit(detected bool, score int, reason string, win []int) *proto
 
 func (s *stream) Close(_ bool) *protocol.PropUpdate {
 	if !s.emitted && len(s.turns) >= 4 {
-		detected, score, reason, win := evaluateSlidingTurns(s.turns)
-		return s.emit(detected, score, reason, win)
+		detected, score, reason, win, winIdx := evaluateSlidingTurns(s.turns)
+		if detected {
+			return s.emitWindow(score, reason, win, winIdx)
+		}
+		return s.emit(false, false, score, reason, win)
 	}
 	return nil
 }
@@ -269,9 +308,9 @@ func lastFourSlice(turns []turnEntry) []int {
 // evaluateSlidingTurns scans all C->S aligned 4-turn windows (C1, S1, C2, S2) across Turns 0..12.
 // This catches classic direct Trojan (window at i=0), Trojan after TLS 1.3 NewSessionTicket,
 // and VMess/VLESS+WS/gRPC+TLS (inner TLS handshake at i=2..6 after WS Upgrade / gRPC SETTINGS).
-func evaluateSlidingTurns(turns []turnEntry) (bool, int, string, []int) {
+func evaluateSlidingTurns(turns []turnEntry) (bool, int, string, []int, int) {
 	if len(turns) < 4 {
-		return false, 0, "normal", nil
+		return false, 0, "normal", nil, -1
 	}
 	for i := 0; i+3 < len(turns); i++ {
 		if turns[i].dir != pkganalyzer.DirClientToServer {
@@ -287,10 +326,10 @@ func evaluateSlidingTurns(turns []turnEntry) (bool, int, string, []int) {
 			if i > 0 {
 				reason = reason + "_delayed"
 			}
-			return true, sc, reason, arr[:]
+			return true, sc, reason, arr[:], i
 		}
 	}
-	return false, 0, "normal", nil
+	return false, 0, "normal", nil, -1
 }
 
 // evaluateTLSInTLSTurns identifies the classic inner-TLS-handshake turn signature

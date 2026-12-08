@@ -3,6 +3,7 @@
 package analyzers_test
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -10,10 +11,15 @@ import (
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/anytls"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/fet"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/hysteria2"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/mieru"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/reality"
+	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/trojan"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tuic"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/vless"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/vpn"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/classifier"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -338,5 +344,200 @@ func TestUpstreamSNIMismatchDNSPoisoningZeroFP(t *testing.T) {
 	uH2Real, _ := h2Real.Feed(pkganalyzer.DirClientToServer, quicPkt)
 	if uH2Real == nil || !uH2Real.Props.Bool("detected") {
 		t.Fatalf("Hysteria 2 on UDP:8443 with upstream mismatch must still detect: %+v", uH2Real)
+	}
+}
+
+func TestBurnInFalsePositiveFixes(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	srcIP := net.ParseIP("192.168.1.206")
+
+	// 1. Google firestore.googleapis.com:443 multi-flow gRPC push must NOT trigger vless detected!
+	googleIP := net.ParseIP("142.250.190.46")
+	hub.RecordDNS("firestore.googleapis.com", []net.IP{googleIP}, 300)
+	va := &vless.Analyzer{}
+	for flowIdx := 0; flowIdx < 3; flowIdx++ {
+		shState := &pkganalyzer.SharedFlowState{}
+		ctx := pkganalyzer.Context{
+			Flow:   protocol.FlowMeta{StreamID: int64(100 + flowIdx), SrcIP: srcIP, DstIP: googleIP, SrcPort: uint16(52000 + flowIdx), DstPort: 443},
+			Intel:  hub,
+			Shared: shState,
+		}
+		tSt := (&tlsanalyzer.Analyzer{}).NewTCPStream(ctx)
+		vlSt := va.NewTCPStream(ctx)
+		ch := buildTLS13ClientHello("firestore.googleapis.com", []string{"h2"}, true)
+		sid := ch[5+4+2+32+1 : 5+4+2+32+1+32]
+		sh := append(buildTLS13ServerHelloRecord(sid), makeTLSAppData(2200)...)
+		tSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+		vlSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+		tSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sh)
+		vlSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sh)
+		tSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(53))
+		vlSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(53))
+		seq := []struct {
+			dir pkganalyzer.Direction
+			n   int
+		}{
+			{pkganalyzer.DirClientToServer, 82}, {pkganalyzer.DirServerToClient, 118},
+			{pkganalyzer.DirClientToServer, 1260}, {pkganalyzer.DirServerToClient, 1310},
+			{pkganalyzer.DirClientToServer, 96}, {pkganalyzer.DirServerToClient, 128},
+			{pkganalyzer.DirClientToServer, 1340}, {pkganalyzer.DirServerToClient, 1290},
+			{pkganalyzer.DirClientToServer, 110}, {pkganalyzer.DirServerToClient, 145},
+			{pkganalyzer.DirClientToServer, 1280}, {pkganalyzer.DirServerToClient, 1320},
+		}
+		for _, rec := range seq {
+			b := makeTLSAppData(rec.n)
+			tSt.Feed(rec.dir, false, false, 0, b)
+			if u, _ := vlSt.Feed(rec.dir, false, false, 0, b); u != nil && u.Props.Bool("detected") {
+				t.Fatalf("Google firestore.googleapis.com:443 falsely triggered vless detected: %+v", u)
+			}
+		}
+	}
+
+	// 2. Microsoft outlook.office365.com:443 split upload+download sync streams must NOT trigger vless detected!
+	for _, msIP := range []net.IP{net.ParseIP("40.99.10.34"), net.ParseIP("2620:1ec:33::11")} {
+		hub.RecordDNS("outlook.office365.com", []net.IP{msIP}, 300)
+		for flowIdx, uploadHeavy := range []bool{true, false} {
+			shState := &pkganalyzer.SharedFlowState{}
+			ctx := pkganalyzer.Context{
+				Flow:   protocol.FlowMeta{StreamID: int64(200 + flowIdx), SrcIP: srcIP, DstIP: msIP, SrcPort: uint16(53000 + flowIdx), DstPort: 443},
+				Intel:  hub,
+				Shared: shState,
+			}
+			tSt := (&tlsanalyzer.Analyzer{}).NewTCPStream(ctx)
+			vlSt := va.NewTCPStream(ctx)
+			ch := buildTLS13ClientHello("outlook.office365.com", []string{"h2"}, true)
+			sid := ch[5+4+2+32+1 : 5+4+2+32+1+32]
+			sh := append(buildTLS13ServerHelloRecord(sid), makeTLSAppData(1800)...)
+			tSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+			vlSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+			tSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sh)
+			vlSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sh)
+			dir := pkganalyzer.DirServerToClient
+			if uploadHeavy {
+				dir = pkganalyzer.DirClientToServer
+			}
+			for i := 0; i < 8; i++ {
+				b := makeTLSAppData(400)
+				tSt.Feed(dir, false, false, 0, b)
+				if u, _ := vlSt.Feed(dir, false, false, 0, b); u != nil && u.Props.Bool("detected") {
+					t.Fatalf("Microsoft outlook.office365.com (%s) falsely triggered vless xhttp split pair: %+v", msIP, u)
+				}
+			}
+		}
+	}
+
+	// 3. Trojan exemptions: Google FCM TCP 5228, Microsoft FrontDoor/M365, Fastly IPv6, and
+	//    delayed mid-session HTTP/2 turns on DNS-consistent port 443!
+	trojanCases := []struct {
+		name    string
+		dstIP   net.IP
+		dstPort uint16
+		sni     string
+		delayed bool
+	}{
+		{"Google FCM 173.194", net.ParseIP("173.194.43.188"), 5228, "mtalk.google.com", false},
+		{"Google FCM 74.125", net.ParseIP("74.125.142.188"), 5228, "mtalk.google.com", false},
+		{"Google FCM 192.179", net.ParseIP("192.179.26.188"), 5228, "mtalk.google.com", false},
+		{"Microsoft FrontDoor IPv6", net.ParseIP("2620:1ec:33::11"), 443, "outlook.office365.com", true},
+		{"Microsoft M365 IPv4", net.ParseIP("40.99.10.34"), 443, "outlook.office365.com", true},
+		{"Fastly CDN IPv6", net.ParseIP("2606:50c0:8001::215"), 443, "fastly-site.example", false},
+		{"Generic DNS-consistent delayed H2", net.ParseIP("198.51.100.215"), 443, "api.legit-corp.example", true},
+	}
+	for _, tc := range trojanCases {
+		hub.RecordDNS(tc.sni, []net.IP{tc.dstIP}, 300)
+		shState := &pkganalyzer.SharedFlowState{}
+		ctx := pkganalyzer.Context{
+			Flow:   protocol.FlowMeta{SrcIP: srcIP, DstIP: tc.dstIP, DstPort: tc.dstPort},
+			Intel:  hub,
+			Shared: shState,
+		}
+		tSt := (&tlsanalyzer.Analyzer{}).NewTCPStream(ctx)
+		trSt := (&trojan.Analyzer{}).NewTCPStream(ctx)
+		ch := buildTLS13ClientHello(tc.sni, []string{"h2"}, true)
+		sid := ch[5+4+2+32+1 : 5+4+2+32+1+32]
+		sh := append(buildTLS13ServerHelloRecord(sid), makeTLSAppData(1200)...)
+		tSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+		trSt.Feed(pkganalyzer.DirClientToServer, true, false, 0, ch)
+		tSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sh)
+		trSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, sh)
+		trSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(53))
+		if tc.delayed {
+			trSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(180))
+			trSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(150))
+		}
+		trSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(620))
+		trSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(3100))
+		trSt.Feed(pkganalyzer.DirClientToServer, false, false, 0, makeTLSAppData(95))
+		if u, _ := trSt.Feed(pkganalyzer.DirServerToClient, false, false, 0, makeTLSAppData(340)); u != nil && u.Props.Bool("detected") {
+			t.Fatalf("Trojan FP on %s (%s:%d): %+v", tc.name, tc.dstIP, tc.dstPort, u)
+		}
+	}
+
+	// 4. BitTorrent qBittorrent client (after DHT/uTP/BT activity) must downgrade encrypted MSE/PE
+	//    peers on high ports to suspect (not hard detected mieru), while non-P2P Mieru VPS still detects!
+	btClient := net.ParseIP("192.168.1.117")
+	dhtPkt := []byte("d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe")
+	fetUDP := (&fet.UDPAnalyzer{}).NewUDPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: btClient, DstIP: net.ParseIP("203.0.113.50"), SrcPort: 6881, DstPort: 6881},
+		Intel: hub,
+	})
+	fetUDP.Feed(pkganalyzer.DirClientToServer, dhtPkt)
+	if !hub.IsActiveP2PClient(btClient, time.Now()) {
+		t.Fatalf("expected BitTorrent DHT packet to mark %s as active P2P client", btClient)
+	}
+	randC := make([]byte, 160)
+	randS := make([]byte, 160)
+	_, _ = rand.Read(randC)
+	_, _ = rand.Read(randS)
+	randC[0] = 0x7a // avoid 0x00 VLESS / 0x16 TLS
+	randS[0] = 0x8b
+	btMieru := (&mieru.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: btClient, DstIP: net.ParseIP("198.51.100.77"), SrcPort: 44120, DstPort: 60988},
+		Intel: hub,
+	})
+	btMieru.Feed(pkganalyzer.DirClientToServer, true, false, 0, randC)
+	uBT, doneBT := btMieru.Feed(pkganalyzer.DirServerToClient, false, false, 0, randS)
+	if !doneBT || uBT == nil || uBT.Props.Bool("detected") || uBT.Props.String("reason") != "p2p_pcdn_fanout" {
+		t.Fatalf("encrypted BitTorrent MSE/PE peer from active BT host falsely blocked as Mieru: done=%v upd=%+v", doneBT, uBT)
+	}
+	// Non-P2P client to Mieru VPS MUST still detect!
+	cleanClient := net.ParseIP("192.168.1.155")
+	realMieru := (&mieru.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: cleanClient, DstIP: net.ParseIP("198.51.100.78"), SrcPort: 45120, DstPort: 2012},
+		Intel: hub,
+	})
+	realMieru.Feed(pkganalyzer.DirClientToServer, true, false, 0, randC)
+	uRealM, doneRealM := realMieru.Feed(pkganalyzer.DirServerToClient, false, false, 0, randS)
+	if !doneRealM || uRealM == nil || !uRealM.Props.Bool("detected") {
+		t.Fatalf("real Mieru bidirectional encrypted TCP from non-P2P client must still detect: done=%v upd=%+v", doneRealM, uRealM)
+	}
+
+	// 5. Shared public BitTorrent tracker IPv6 (2001:1af8:40e0:a010:4::1):
+	//    (a) Multi-domain shared IP (>=2 distinct zones in DNS cache) downgrades 3rd domain to
+	//        suspect-only sni_ip_mismatch_upstream instead of hard resolved_as_* block.
+	trackerV6 := net.ParseIP("2001:1af8:40e0:a010:4::1")
+	hub.RecordDNS("tracker.edkj.club", []net.IP{trackerV6}, 300)
+	hub.RecordDNS("track3r.site", []net.IP{trackerV6}, 300)
+	cons, detail := hub.VerifySNIConsistencyForClient("tracker.aburaya.live", trackerV6, btClient)
+	if cons != pkgintel.SNIMismatch || !strings.HasPrefix(detail, "sni_ip_mismatch_upstream") {
+		t.Fatalf("expected shared multi-domain tracker IPv6 to downgrade to sni_ip_mismatch_upstream, got (%v, %q)", cons, detail)
+	}
+	realTracker := (&reality.Analyzer{}).NewTCPStream(pkganalyzer.Context{
+		Flow:  protocol.FlowMeta{SrcIP: btClient, DstIP: trackerV6, DstPort: 443},
+		Intel: hub,
+	})
+	chTr := buildTLS13ClientHello("tracker.aburaya.live", []string{"h2"}, true)
+	uTr, doneTr := realTracker.Feed(pkganalyzer.DirClientToServer, true, false, 0, chTr)
+	if doneTr || (uTr != nil && uTr.Props.Bool("detected")) {
+		t.Fatalf("shared BT tracker IPv6 must NOT hard-block on ClientHello: done=%v upd=%+v", doneTr, uTr)
+	}
+
+	//    (b) Cold async upstream cache race with EnableUpstreamVerify=true defers Packet #1 as
+	//        (SNIBareIP, "dns_conflict_verifying") instead of immediate resolved_as_*.
+	hubAsync := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: true, UpstreamDNS: "127.0.0.1:1", VerifyTimeout: 50 * time.Millisecond}, nil)
+	hubAsync.RecordDNS("tracker.edkj.club", []net.IP{trackerV6}, 300)
+	consAsync, detAsync := hubAsync.VerifySNIConsistencyForClient("track3r.site", trackerV6, btClient)
+	if consAsync != pkgintel.SNIBareIP || detAsync != "dns_conflict_verifying" {
+		t.Fatalf("expected cold async upstream DNS race to defer as (SNIBareIP, dns_conflict_verifying), got (%v, %q)", consAsync, detAsync)
 	}
 }

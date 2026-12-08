@@ -161,7 +161,7 @@ type WANTarget struct {
 	Granularity       RouteGranularity `yaml:"granularity,omitempty" json:"granularity,omitempty"`
 }
 
-// FlowMeta carries immutable flow metadata extracted from L3/L4 headers.
+// FlowMeta carries immutable flow metadata extracted from L3/L4 (and optional L2 Ethernet) headers.
 type FlowMeta struct {
 	StreamID  int64
 	Proto     TransportProto
@@ -169,6 +169,9 @@ type FlowMeta struct {
 	DstIP     net.IP
 	SrcPort   uint16
 	DstPort   uint16
+	SrcMAC    [6]byte
+	DstMAC    [6]byte
+	HasMAC    bool
 	FirstSeen time.Time
 }
 

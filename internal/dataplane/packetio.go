@@ -69,6 +69,19 @@ type WhitelistSyncer interface {
 	SyncWhitelist(srcV4, srcV6, dstV4, dstV6 []string) error
 }
 
+// WhitelistMACSyncer is optionally implemented by dataplane backends (both NFQUEUE nftables
+// `wl_src_mac` and AF_PACKET L2 Ethernet capture) to fast-bypass whitelisted MAC addresses
+// across both IPv4 and rotating SLAAC IPv6 addresses.
+type WhitelistMACSyncer interface {
+	SyncWhitelistMACs(macs []string) error
+}
+
+// MACMetadataProvider is optionally implemented by L2-captured packets (e.g. AF_PACKET)
+// to expose the source and destination Ethernet MAC addresses to the DPI engine.
+type MACMetadataProvider interface {
+	PacketMACs() (srcMAC, dstMAC [6]byte, ok bool)
+}
+
 // ChecksumPartialPacket is optionally implemented by packets captured from Linux TX-offloaded
 // interfaces (e.g., AF_PACKET PACKET_OUTGOING with CHECKSUM_PARTIAL) where L4 checksums are
 // computed later by the NIC hardware and must not be discarded as invalid chaff.

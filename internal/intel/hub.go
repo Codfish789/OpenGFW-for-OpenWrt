@@ -25,6 +25,9 @@ var (
 	_ pkgintel.ScopedDNSRecorder         = (*Hub)(nil)
 	_ pkgintel.DistinctDNSTunnelRecorder = (*Hub)(nil)
 	_ pkgintel.ClientPeerFanoutReader    = (*Hub)(nil)
+	_ pkgintel.TrustedProviderClassifier = (*Hub)(nil)
+	_ pkgintel.P2PActivityTracker        = (*Hub)(nil)
+	_ pkgintel.MACAccessListChecker      = (*Hub)(nil)
 )
 
 const maxDomainsPerIP = 32
@@ -46,7 +49,8 @@ var defaultSharedCDNCIDRs = []string{
 	// Fastly
 	"23.235.32.0/20", "43.249.72.0/22", "103.244.50.0/24", "104.156.80.0/20",
 	"146.75.0.0/17", "151.101.0.0/16", "157.52.64.0/18", "167.82.0.0/17",
-	"185.31.16.0/22", "199.27.72.0/21", "199.232.0.0/16", "2a04:4e40::/32", "2a04:4e42::/32",
+	"185.31.16.0/22", "199.27.72.0/21", "199.232.0.0/16",
+	"2a04:4e40::/32", "2a04:4e42::/32", "2606:50c0::/32",
 }
 
 var privateNets []*net.IPNet
@@ -157,8 +161,12 @@ type Hub struct {
 	protectedDial DialFunc
 	resolver      *net.Resolver
 	cdnNets       []*net.IPNet
-	ifaceMu       sync.RWMutex
-	localIfaceIPs map[string]struct{} // router's own interface IPs (protected from blacklist_src lockout)
+	ifaceMu        sync.RWMutex
+	localIfaceIPs  map[string]struct{}  // router's own interface IPs (protected from blacklist_src lockout)
+	localIfaceMACs map[[6]byte]struct{} // router's own interface MACs (protected from blacklist MAC lockout)
+	neighMu          sync.RWMutex
+	ipToMAC          map[string]ipMACEntry
+	neighLastRefresh time.Time
 	verifySem     chan struct{}       // caps concurrent upstream SNI/PTR lookups
 	lookupSem     chan struct{}       // isolated concurrency cap for policy lookup() calls
 
@@ -207,6 +215,9 @@ type Hub struct {
 	udpSockMu       sync.Mutex
 	udpSockTrackers map[string]*fanoutTracker
 
+	p2pClientsMu sync.RWMutex
+	p2pClients   map[string]time.Time
+
 	listMu            sync.RWMutex
 	ipLists           map[string]*IPSet
 	domainLists       map[string]*DomainTrie
@@ -231,6 +242,11 @@ type Hub struct {
 	autoListMu    sync.RWMutex
 	autoWhitelist *autoAccessLRU
 	autoBlacklist *autoAccessLRU
+}
+
+type ipMACEntry struct {
+	mac       [6]byte
+	expiresAt time.Time
 }
 
 type lookupEntry struct {
@@ -315,6 +331,8 @@ func NewHubDeferred(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		resolver:         res,
 		cdnNets:          cdnNets,
 		localIfaceIPs:    discoverLocalInterfaceIPs(),
+		localIfaceMACs:   discoverLocalInterfaceMACs(),
+		ipToMAC:          make(map[string]ipMACEntry, 64),
 		verifySem:        make(chan struct{}, 8),
 		lookupSem:        make(chan struct{}, 4),
 		ipIndex:          make(map[string]*ipRecord, 256),
@@ -345,6 +363,7 @@ func NewHubDeferred(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		dnsTunTrackers:   make(map[string]*dnsTunnelEntry, 64),
 		fanoutTrackers:   make(map[string]*fanoutTracker, 64),
 		udpSockTrackers:  make(map[string]*fanoutTracker, 64),
+		p2pClients:       make(map[string]time.Time, 32),
 	}
 	return h
 }
@@ -510,11 +529,11 @@ func (h *Hub) PrepareConfigReload(cfg config.IntelConfig) (*ReloadSnapshot, erro
 		}
 		nextDom[name] = trie
 	}
-	wl, err := compileAccessList(cfg.WhitelistEntries, cfg.WhitelistFile, nil)
+	wl, err := compileAccessList(cfg.WhitelistEntries, cfg.WhitelistFile, nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	bl, err := compileAccessList(cfg.BlacklistEntries, cfg.BlacklistFile, h.blacklistIPGuard)
+	bl, err := compileAccessList(cfg.BlacklistEntries, cfg.BlacklistFile, h.blacklistIPGuard, h.blacklistMACGuard)
 	if err != nil {
 		return nil, err
 	}
@@ -685,10 +704,12 @@ func (h *Hub) GeoStats() pkgintel.GeoStats {
 	if h.whitelist != nil {
 		st.WhitelistIPs = h.whitelist.ipCount
 		st.WhitelistDomains = h.whitelist.domainCount
+		st.WhitelistMACs = h.whitelist.macCount
 	}
 	if h.blacklist != nil {
 		st.BlacklistIPs = h.blacklist.ipCount
 		st.BlacklistDomains = h.blacklist.domainCount
+		st.BlacklistMACs = h.blacklist.macCount
 	}
 	autoWL, autoBL := h.countActiveAutoLists()
 	st.AutoWhitelistIPs = autoWL
@@ -1562,16 +1583,38 @@ func (h *Hub) VerifySNIConsistencyForClient(sni string, dstIP, clientIP net.IP) 
 
 	// Fast path 3: destination IP WAS resolved locally, but for a DIFFERENT domain!
 	// Example: client resolved my-vps.example.com -> 1.2.3.4, then sent SNI=www.microsoft.com.
+	// Guard against legitimate multi-tenant shared IPs (virtual hosts, reverse proxies, public
+	// BitTorrent trackers) where multiple distinct domains share one IPv4/IPv6 address:
+	//   1) When upstream verification is enabled and cold (async lookup in flight), defer 1 RTT
+	//      as SNIBareIP so Reality re-checks on ServerHello once upstream confirms or refutes.
+	//   2) Once confirmed consistent upstream, also cache dom -> dstIP in ipIndex so subsequent
+	//      connections hit Fast Path 1 immediately.
+	//   3) When dstIP already has >= 2 distinct locally observed registrable zones (proven
+	//      shared host), downgrade mismatches to suspect-only sni_ip_mismatch_upstream instead
+	//      of firing a hard Packet-1 resolved_as_* block.
 	observed := trustedObs
 	if len(observed) == 0 {
 		observed = clientObs
 	}
 	if len(observed) > 0 {
-		// Double-check upstream resolution of SNI in case it is a legitimate virtual-hosted alias.
+		sharedMultiZone := countDistinctBaseZones(observed) >= 2
 		if upstreamEnabled {
-			if tier, verified, _ := h.lookupUpstreamVerifiedTier(dom, dstIP); verified && tier != verifyMatchNone {
+			tier, verified, ent := h.lookupUpstreamVerifiedTier(dom, dstIP)
+			if !verified {
+				return pkgintel.SNIBareIP, "dns_conflict_verifying"
+			}
+			if tier != verifyMatchNone {
+				if tier == verifyMatchExact {
+					h.recordVerifiedAlias(dom, dstIP)
+				}
 				return pkgintel.SNIConsistent, verifyTierReason(tier)
 			}
+			if sharedMultiZone {
+				return pkgintel.SNIMismatch, upstreamMismatchDetail("sni_ip_mismatch_upstream", ent)
+			}
+		}
+		if sharedMultiZone {
+			return pkgintel.SNIMismatch, "sni_ip_mismatch_upstream(shared_ip:" + observed[0] + ")"
 		}
 		return pkgintel.SNIMismatch, "resolved_as_" + observed[0]
 	}
@@ -2140,7 +2183,90 @@ func (h *Hub) RecordP2PFanout(srcIP, dstIP net.IP, dstPort uint16, now time.Time
 		kept = kept[len(kept)-64:]
 	}
 	tr.obs = kept
-	return len(tr.obs) >= 5
+	fanout := len(tr.obs) >= 5
+	if fanout {
+		h.RecordP2PClient(srcIP, now)
+	}
+	return fanout
+}
+
+// RecordP2PClient marks a LAN client as running active BitTorrent/DHT/uTP/P2P swarm traffic
+// for a bounded 10-minute sliding window so concurrent encrypted BitTorrent MSE/PE peers
+// are downgraded to suspect instead of falsely blocked as Mieru/FET proxies.
+func (h *Hub) RecordP2PClient(srcIP net.IP, now time.Time) {
+	if h == nil || srcIP == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	key := srcIP.String()
+	exp := now.Add(10 * time.Minute)
+	h.p2pClientsMu.Lock()
+	if h.p2pClients == nil {
+		h.p2pClients = make(map[string]time.Time, 32)
+	}
+	if len(h.p2pClients) >= 1024 {
+		for k, v := range h.p2pClients {
+			if now.After(v) {
+				delete(h.p2pClients, k)
+			}
+		}
+		if len(h.p2pClients) >= 1024 {
+			dropped := 0
+			for k := range h.p2pClients {
+				delete(h.p2pClients, k)
+				dropped++
+				if dropped >= 128 {
+					break
+				}
+			}
+		}
+	}
+	h.p2pClients[key] = exp
+	h.p2pClientsMu.Unlock()
+}
+
+// IsActiveP2PClient reports whether srcIP has recently demonstrated verified BitTorrent/P2P activity.
+func (h *Hub) IsActiveP2PClient(srcIP net.IP, now time.Time) bool {
+	if h == nil || srcIP == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	h.p2pClientsMu.RLock()
+	exp, ok := h.p2pClients[srcIP.String()]
+	h.p2pClientsMu.RUnlock()
+	return ok && now.Before(exp)
+}
+
+func countDistinctBaseZones(domains []string) int {
+	if len(domains) <= 1 {
+		return len(domains)
+	}
+	seen := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		z := baseZone(d)
+		if z == "" {
+			z = d
+		}
+		seen[z] = struct{}{}
+	}
+	return len(seen)
+}
+
+func (h *Hub) recordVerifiedAlias(dom string, dstIP net.IP) {
+	if h == nil || dom == "" || dstIP == nil {
+		return
+	}
+	h.RecordDNSObservation(pkgintel.DNSObservation{
+		Domain:       dom,
+		IPs:          []net.IP{dstIP},
+		TTL:          5 * time.Minute,
+		Trusted:      true,
+		QueryMatched: true,
+	})
 }
 
 func peerPrefix24(ip net.IP) string {
@@ -2214,7 +2340,11 @@ func (h *Hub) RecordUDPSocketPeer(srcIP net.IP, srcPort uint16, dstIP net.IP, no
 		kept = kept[len(kept)-32:]
 	}
 	tr.obs = kept
-	return len(tr.obs) >= 3
+	fanout := len(tr.obs) >= 3
+	if fanout {
+		h.RecordP2PClient(srcIP, now)
+	}
+	return fanout
 }
 
 // Well-known global and regional multi-tenant CDN / cloud front-door CNAME suffixes.
@@ -2263,7 +2393,7 @@ func init() {
 		}},
 		{"fastly", []string{
 			"23.235.32.0/20", "151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/17",
-			"2a04:4e40::/32", "2a04:4e42::/32",
+			"2a04:4e40::/32", "2a04:4e42::/32", "2606:50c0::/32",
 		}},
 		{"cloudfront", []string{
 			"3.160.0.0/12", "13.32.0.0/15", "13.224.0.0/14", "18.64.0.0/14", "18.154.0.0/15",
@@ -2281,17 +2411,19 @@ func init() {
 			"2600:1400::/24", "2a02:26f0::/32",
 		}},
 		{"microsoft", []string{
-			// Dedicated Microsoft first-party edge / FrontDoor / M365 / Xbox Live prefixes ONLY.
-			// Public Azure customer VM allocations (20.0.0.0/8, 4.144.0.0/12, 4.192.0.0/10,
-			// 40.64.0.0/10, 48.192.0.0/10, 52.96.0.0/11, 172.160.0.0/11) are excluded so rented
-			// Azure proxy VMs can NEVER spoof microsoft.com / office.com SNIs.
-			"13.104.0.0/14", "52.120.0.0/14", "131.253.0.0/16", "150.171.0.0/16",
-			"204.79.197.0/24", "216.220.208.0/20", "2620:1ec::/32",
+			// Dedicated Microsoft first-party edge / FrontDoor / M365 Exchange Online / Xbox Live
+			// prefixes ONLY. Public Azure customer VM allocations (20.0.0.0/8, 4.144.0.0/12,
+			// 4.192.0.0/10, 40.64.0.0/11, 40.112.0.0/12, 48.192.0.0/10, 52.100.0.0/14+,
+			// 172.160.0.0/11) remain excluded so rented Azure proxy VMs cannot spoof microsoft.com.
+			"13.104.0.0/14", "40.96.0.0/13", "52.96.0.0/14", "52.120.0.0/14",
+			"131.253.0.0/16", "150.171.0.0/16", "204.79.197.0/24", "216.220.208.0/20",
+			"2603:1006::/36", "2603:1016::/36", "2603:1026::/36", "2603:1036::/36",
+			"2603:1046::/36", "2603:1056::/36", "2620:1ec::/32",
 		}},
 		{"google", []string{
 			"74.125.0.0/16", "142.250.0.0/15", "172.217.0.0/16", "173.194.0.0/16",
-			"209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
-			"2404:6800::/32", "2607:f8b0::/32", "2a00:1450::/32", "2800:3f0::/32",
+			"192.178.0.0/15", "209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
+			"2001:4860::/32", "2404:6800::/32", "2607:f8b0::/32", "2a00:1450::/32", "2800:3f0::/32",
 		}},
 		{"apple", []string{
 			"17.0.0.0/8", "2620:149::/32", "2403:300::/32", "2a01:b740::/32",
@@ -2334,10 +2466,18 @@ func (h *Hub) IsKnownCDN(ip net.IP) bool {
 	}
 	h.listMu.RLock()
 	cdnNets := h.cdnNets
+	geoDB := h.geoIP
 	h.listMu.RUnlock()
 	for _, n := range cdnNets {
 		if n.Contains(ip) {
 			return true
+		}
+	}
+	if geoDB != nil {
+		for _, code := range []string{"cloudflare", "fastly", "cloudfront"} {
+			if geoDB.Match(ip, code) {
+				return true
+			}
 		}
 	}
 	// Check locally learned regional multi-tenant CDN /24 (or /56) prefixes (e.g. Alikunlun/Wangsu/ByteDance PoPs).
@@ -2366,6 +2506,37 @@ func (h *Hub) IsKnownCDN(ip net.IP) bool {
 	}
 	h.dnsMu.RUnlock()
 	return false
+}
+
+// IsTrustedMajorProvider reports whether ip belongs to a verified first-party major technology
+// or CDN provider (Google, Microsoft M365/FrontDoor, Apple, Fastly, Cloudflare, CloudFront,
+// Akamai, Facebook, Netflix — never generic customer IaaS VM pools) so pure statistical
+// heuristics dampen false positives on legitimate push, gRPC, and sync connections.
+func (h *Hub) IsTrustedMajorProvider(ip net.IP, _ string) (bool, string) {
+	if ip == nil {
+		return false, ""
+	}
+	for _, entry := range majorCloudProviders {
+		if entry.net.Contains(ip) {
+			return true, entry.provider
+		}
+	}
+	if h != nil {
+		if h.IsKnownCDN(ip) {
+			return true, "cdn"
+		}
+		h.listMu.RLock()
+		geoDB := h.geoIP
+		h.listMu.RUnlock()
+		if geoDB != nil {
+			for _, code := range []string{"google", "fastly", "cloudflare", "cloudfront", "apple", "facebook", "netflix"} {
+				if geoDB.Match(ip, code) {
+					return true, code
+				}
+			}
+		}
+	}
+	return false, ""
 }
 
 func (h *Hub) IsPrivateOrLocal(ip net.IP) bool {
@@ -2441,6 +2612,25 @@ func discoverLocalInterfaceIPs() map[string]struct{} {
 	for _, a := range addrs {
 		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
 			out[ipNet.IP.String()] = struct{}{}
+		}
+	}
+	return out
+}
+
+func discoverLocalInterfaceMACs() map[[6]byte]struct{} {
+	out := make(map[[6]byte]struct{}, 8)
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, ifc := range ifaces {
+		if len(ifc.HardwareAddr) == 6 {
+			var mac [6]byte
+			copy(mac[:], ifc.HardwareAddr)
+			var zero [6]byte
+			if mac != zero {
+				out[mac] = struct{}{}
+			}
 		}
 	}
 	return out

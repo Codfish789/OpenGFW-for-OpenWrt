@@ -502,7 +502,7 @@ EOF
 				json_get_var note note ""
 				entry="$(printf '%s' "$entry" | tr -cd 'a-zA-Z0-9_.:/*-')"
 				note="$(printf '%s' "$note" | tr -cd 'a-zA-Z0-9_.:/ -')"
-				case "$scope" in auto|src|dst|domain) ;; *) scope="auto" ;; esac
+				case "$scope" in auto|src|dst|domain|mac) ;; *) scope="auto" ;; esac
 				do_add_access_entry() {
 					case "$kind" in
 						whitelist|blacklist)
@@ -750,9 +750,9 @@ EOF
 				;;
 			ml_status)
 				if is_running; then
-					"$PROG" ctl -s "$SOCK" ml-status 2>/dev/null || echo '{"mode":"off","shadow":true,"requested_tier":"M2","active_tier":"M1","backend":"disabled","degraded":true,"degraded_reason":"sidecar_not_connected","sidecar_connected":false}'
+					"$PROG" ctl -s "$SOCK" ml-status 2>/dev/null || echo '{"mode":"off","shadow":true,"requested_tier":"M2","active_tier":"M1","backend":"disabled","degraded":false,"degraded_reason":"","sidecar_connected":false}'
 				else
-					echo '{"mode":"off","shadow":true,"requested_tier":"M2","active_tier":"M1","backend":"disabled","degraded":true,"degraded_reason":"service_stopped","sidecar_connected":false}'
+					echo '{"mode":"off","shadow":true,"requested_tier":"M2","active_tier":"M1","backend":"disabled","degraded":false,"degraded_reason":"","sidecar_connected":false}'
 				fi
 				;;
 			ml_set_config)

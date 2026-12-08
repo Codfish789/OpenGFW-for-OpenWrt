@@ -4,6 +4,7 @@ package dataplane
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -81,6 +82,38 @@ func writeNFTIPSet(b *strings.Builder, name, addrType string, elems []string) {
 	b.WriteString("  }\n")
 }
 
+func sanitizeNFTMACList(entries []string) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if len(s) != 17 {
+			continue
+		}
+		hw, err := net.ParseMAC(s)
+		if err != nil || len(hw) != 6 {
+			continue
+		}
+		if (hw[0]&0x01) != 0 || (hw[0]|hw[1]|hw[2]|hw[3]|hw[4]|hw[5]) == 0 {
+			continue
+		}
+		out = append(out, strings.ToLower(hw.String()))
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func writeNFTMACSet(b *strings.Builder, name string, elems []string) {
+	fmt.Fprintf(b, "  set %s {\n", name)
+	b.WriteString("    type ether_addr\n")
+	if len(elems) > 0 {
+		fmt.Fprintf(b, "    elements = { %s }\n", strings.Join(elems, ", "))
+	}
+	b.WriteString("  }\n")
+}
+
 // BuildNFTScript generates the Linux nftables ruleset for NFQUEUE interception.
 // Kept platform-independent so unit tests verify kernel rule validity on every OS:
 //   - Uses ONLY constant-RHS bitwise OR (`NFT_BITWISE_BOOL`), guaranteeing full compatibility
@@ -103,6 +136,7 @@ func BuildNFTScript(cfg config.IOConfig) string {
 	wlSrcV6 := sanitizeNFTIPList(cfg.WhitelistSrcV6, true)
 	wlDstV4 := sanitizeNFTIPList(cfg.WhitelistDstV4, false)
 	wlDstV6 := sanitizeNFTIPList(cfg.WhitelistDstV6, true)
+	wlSrcMAC := sanitizeNFTMACList(cfg.WhitelistSrcMAC)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "define OGFW_QUEUE = %d\n", cfg.QueueNum)
@@ -122,6 +156,7 @@ func BuildNFTScript(cfg config.IOConfig) string {
 	writeNFTIPSet(&b, "wl_src_v6", "ipv6_addr", wlSrcV6)
 	writeNFTIPSet(&b, "wl_dst_v4", "ipv4_addr", wlDstV4)
 	writeNFTIPSet(&b, "wl_dst_v6", "ipv6_addr", wlDstV6)
+	writeNFTMACSet(&b, "wl_src_mac", wlSrcMAC)
 
 	writeCommonHeader := func(sb *strings.Builder, hasIif, hasOif bool) {
 		if hasIif {
@@ -155,8 +190,11 @@ func BuildNFTScript(cfg config.IOConfig) string {
 		sb.WriteString("    meta mark & $OGFW_MASK == $OGFW_ACCEPT ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT accept\n")
 		// Already accepted streams fast-path straight to kernel forwarding / flow offload.
 		sb.WriteString("    ct mark & $OGFW_MASK == $OGFW_ACCEPT counter accept\n")
-		// Kernel IP whitelist fast-path: stamp $OGFW_ACCEPT on packet #1 so whitelisted flows
-		// bypass NFQUEUE with 100% zero-copy direct handoff into fw4 flowtable.
+		// Kernel IP & dual-stack L2 MAC whitelist fast-path: stamp $OGFW_ACCEPT on packet #1
+		// so whitelisted flows bypass NFQUEUE with 100% zero-copy direct handoff into fw4 flowtable.
+		if hasIif {
+			sb.WriteString("    ether saddr @wl_src_mac ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")
+		}
 		sb.WriteString("    ip saddr @wl_src_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")
 		sb.WriteString("    ip6 saddr @wl_src_v6 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")
 		sb.WriteString("    ip daddr @wl_dst_v4 ct mark set (ct mark & $OGFW_INVMASK) | $OGFW_ACCEPT counter accept\n")

@@ -400,4 +400,17 @@ func TestParsePPPoEQinQRawIPAndIPv6AH(t *testing.T) {
 	if !ok || m6.Proto != 6 || m6.SrcPort != 55555 || m6.DstPort != 443 {
 		t.Fatalf("IPv6 AH traversal failed: ok=%v meta=%+v", ok, m6)
 	}
+
+	// 4. ParseEthernetToIPWithMAC extracts exact outer L2 source & destination MACs.
+	dstMACExp := [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	srcMACExp := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+	ethV6 := make([]byte, 14+len(v6))
+	copy(ethV6[0:6], dstMACExp[:])
+	copy(ethV6[6:12], srcMACExp[:])
+	binary.BigEndian.PutUint16(ethV6[12:14], 0x86DD)
+	copy(ethV6[14:], v6)
+	payloadV6, gotSrc, gotDst, hasMAC, okMAC := ParseEthernetToIPWithMAC(ethV6)
+	if !okMAC || !hasMAC || len(payloadV6) != len(v6) || gotSrc != srcMACExp || gotDst != dstMACExp {
+		t.Fatalf("ParseEthernetToIPWithMAC mismatch: ok=%v has=%v src=%x dst=%x", okMAC, hasMAC, gotSrc, gotDst)
+	}
 }

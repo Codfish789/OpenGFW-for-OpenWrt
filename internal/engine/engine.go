@@ -962,11 +962,19 @@ func (e *Engine) dispatch(ctx context.Context, pkt protocol.Packet) (keep bool) 
 	if cp, ok := pkt.(dataplane.ChecksumPartialPacket); ok && cp.ChecksumIncomplete() {
 		skipTCPChecksum = true
 	}
+	var srcMAC, dstMAC [6]byte
+	var hasMAC bool
+	if mp, ok := pkt.(dataplane.MACMetadataProvider); ok {
+		srcMAC, dstMAC, hasMAC = mp.PacketMACs()
+	}
 	idx := int(streamID % uint32(len(e.workers)))
 	wp := &workerPacket{
 		streamID:        streamID,
 		packet:          gp,
 		skipTCPChecksum: skipTCPChecksum,
+		srcMAC:          srcMAC,
+		dstMAC:          dstMAC,
+		hasMAC:          hasMAC,
 		setVerdict: func(dec protocol.VerdictDecision) error {
 			return e.io.SetVerdict(pkt, dec)
 		},

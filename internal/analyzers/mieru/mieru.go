@@ -69,6 +69,9 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 		if matched, _ := s.ctx.Intel.ClassifyClientAcceleratorRelay(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort); matched {
 			return nil, true
 		}
+		if matched, _ := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, ""); matched {
+			return nil, true
+		}
 	}
 
 	if dir == pkganalyzer.DirClientToServer {
@@ -99,6 +102,11 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 			}, true
 		}
 		s.cHighEnt = true
+		// Record high-port encrypted TCP peer fan-out on client handshake (before server reply)
+		// so concurrent BitTorrent MSE/PE peer dials accumulate P2P fanout without killing early peers.
+		if s.ctx.Intel != nil && s.ctx.Flow.DstPort > 1024 {
+			s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now())
+		}
 		return nil, false
 	}
 
@@ -120,7 +128,11 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	score := 0
 	reason := "normal"
 	if ms.IsFullyEncrypted && ms.ShannonEntropy >= 5.0 {
-		if s.ctx.Intel != nil && s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()) {
+		now := time.Now()
+		p2pFanout := s.ctx.Intel != nil && s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now)
+		activeP2P := s.ctx.Intel != nil && s.ctx.Flow.DstPort > 1024 && s.ctx.Flow.DstPort != 8443 &&
+			pkgintel.IsActiveP2PClient(s.ctx.Intel, s.ctx.Flow.SrcIP, now)
+		if p2pFanout || activeP2P {
 			score = 50
 			reason = "p2p_pcdn_fanout"
 		} else {
@@ -176,6 +188,12 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
 				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "exempt_game_accel_" + vendor},
+			}, true
+		}
+		if matched, prov := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, ""); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"detected": false, "suspect": false, "score": 0, "reason": "exempt_trusted_provider_" + prov},
 			}, true
 		}
 	}

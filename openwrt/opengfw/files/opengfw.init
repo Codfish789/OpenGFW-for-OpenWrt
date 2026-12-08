@@ -611,9 +611,9 @@ append_access_entry_yaml() {
 	scope="$(sanitize_val "$scope")"
 	[ -n "$entry" ] || return 0
 	case "$scope" in
-		src|dst|domain)
+		src|dst|domain|mac)
 			case "$entry" in
-				src:*|dst:*|domain:*) formatted="$entry" ;;
+				src:*|dst:*|domain:*|mac:*) formatted="$entry" ;;
 				*) formatted="${scope}:${entry}" ;;
 			esac
 			;;

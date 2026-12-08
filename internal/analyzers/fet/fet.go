@@ -10,6 +10,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/gameaccel"
 	tlsanalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/internal/analyzers/tls"
 	pkganalyzer "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/analyzer"
+	pkgintel "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 )
 
@@ -347,6 +348,12 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 				Props: protocol.Props{"yes": false, "reason": "exempt_game_accel_" + vendor},
 			}, true
 		}
+		if matched, prov := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, ""); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "suspect": false, "reason": "exempt_trusted_provider_" + prov},
+			}, true
+		}
 	}
 
 	// Accumulate small split TCP segments (anti-evasion against tiny first-chunk splitting)
@@ -362,7 +369,9 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 	if len(s.buf) < 64 {
 		if len(s.buf) >= 5 && isKnownTCPProtocol(s.buf) {
 			if len(s.buf) >= 20 && s.buf[0] == 19 && bytes.HasPrefix(s.buf[1:], []byte("BitTorrent protocol")) && s.ctx.Intel != nil {
-				s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now())
+				now := time.Now()
+				s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now)
+				pkgintel.RecordP2PClient(s.ctx.Intel, s.ctx.Flow.SrcIP, now)
 			}
 			return &protocol.PropUpdate{
 				Op:    protocol.UpdateReplace,
@@ -374,15 +383,21 @@ func (s *tcpStream) Feed(dir pkganalyzer.Direction, _, _ bool, skip int, data []
 
 	m := AnalyzeTCP(s.buf)
 	if !m.IsFullyEncrypted && len(s.buf) >= 20 && s.buf[0] == 19 && bytes.HasPrefix(s.buf[1:], []byte("BitTorrent protocol")) && s.ctx.Intel != nil {
-		s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now())
+		now := time.Now()
+		s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now)
+		pkgintel.RecordP2PClient(s.ctx.Intel, s.ctx.Flow.SrcIP, now)
 	}
 	yes := m.IsFullyEncrypted
 	reason := ""
-	if yes && s.ctx.Intel != nil && s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, time.Now()) {
-		// High-port encrypted TCP burst to >= 5 distinct /16 peer subnets in 15s is
-		// characteristic of domestic PCDN / BitTorrent MSE rather than a dedicated proxy VPS.
-		yes = false
-		reason = "p2p_pcdn_fanout"
+	if yes && s.ctx.Intel != nil {
+		now := time.Now()
+		if s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now) ||
+			(s.ctx.Flow.DstPort > 1024 && s.ctx.Flow.DstPort != 8443 && pkgintel.IsActiveP2PClient(s.ctx.Intel, s.ctx.Flow.SrcIP, now)) {
+			// High-port encrypted TCP burst to >= 5 distinct /24 peer subnets or from a host
+			// actively participating in BitTorrent/DHT/uTP swarms is P2P/BT MSE rather than a proxy VPS.
+			yes = false
+			reason = "p2p_pcdn_fanout"
+		}
 	}
 	return &protocol.PropUpdate{
 		Op: protocol.UpdateReplace,
@@ -652,6 +667,12 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 				Props: protocol.Props{"yes": false, "suspect": false, "reason": "exempt_game_accel_" + vendor},
 			}, true
 		}
+		if matched, prov := pkgintel.IsTrustedMajorProvider(s.ctx.Intel, s.ctx.Flow.DstIP, ""); matched {
+			return &protocol.PropUpdate{
+				Op:    protocol.UpdateReplace,
+				Props: protocol.Props{"yes": false, "suspect": false, "reason": "exempt_trusted_provider_" + prov},
+			}, true
+		}
 	}
 	if dir == pkganalyzer.DirClientToServer {
 		s.sawClient = true
@@ -698,10 +719,21 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 	}
 	// Stateful SRTP video & bidirectional BitTorrent uTP exemption (prevents 1200B high-entropy FPs).
 	if reason, ok := s.exemptTracker.TrackDir(dir, payload); ok {
+		if reason == "bittorrent_utp_seq" && s.ctx.Intel != nil {
+			now := time.Now()
+			pkgintel.RecordP2PClient(s.ctx.Intel, s.ctx.Flow.SrcIP, now)
+			s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now)
+		}
 		return &protocol.PropUpdate{
 			Op:    protocol.UpdateReplace,
 			Props: protocol.Props{"yes": false, "suspect": false, "known": true, "reason": reason},
 		}, true
+	}
+	// Mark active BitTorrent P2P clients on first BEP-15 UDP tracker, Mainline DHT KRPC, or uTP SYN/STATE.
+	if s.ctx.Intel != nil && isBitTorrentUDP(payload) {
+		now := time.Now()
+		pkgintel.RecordP2PClient(s.ctx.Intel, s.ctx.Flow.SrcIP, now)
+		s.ctx.Intel.RecordP2PFanout(s.ctx.Flow.SrcIP, s.ctx.Flow.DstIP, s.ctx.Flow.DstPort, now)
 	}
 	// RFC 9000 / RFC 9287 QUIC 1-RTT Short Header invariant on UDP 443:
 	// Standard QUIC sets bit7=0, bit6=1 (0x40..0x7F); RFC 9287 Fixed-Bit Greasing on major CDNs
@@ -778,3 +810,17 @@ func (s *udpStream) Feed(dir pkganalyzer.Direction, payload []byte) (*protocol.P
 }
 
 func (s *udpStream) Close(_ bool) *protocol.PropUpdate { return nil }
+
+func isBitTorrentUDP(b []byte) bool {
+	if len(b) >= 16 && bytes.Equal(b[:8], []byte{0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80}) {
+		return true
+	}
+	if len(b) >= 24 && b[len(b)-1] == 'e' &&
+		(bytes.HasPrefix(b, []byte("d1:ad2:id20:")) ||
+			bytes.HasPrefix(b, []byte("d1:rd2:id20:")) ||
+			bytes.HasPrefix(b, []byte("d1:el")) ||
+			(bytes.HasPrefix(b, []byte("d1:")) && bytes.Contains(b[:minInt(len(b), 32)], []byte("1:y1:")))) {
+		return true
+	}
+	return IsBitTorrentUTP(b)
+}

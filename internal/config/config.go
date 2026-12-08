@@ -127,12 +127,13 @@ type IOConfig struct {
 	// RouteMarks is populated during Config.Validate() from Routing.Targets so nftables
 	// post-verdict commit chains can emit portable constant-RHS rules on all Linux kernels (>= 5.4).
 	RouteMarks []uint32 `yaml:"-" json:"-"`
-	// WhitelistSrcV4/V6 and WhitelistDstV4/V6 are synchronized from Hub static + runtime
-	// IP whitelists so opengfw_dpi can zero-copy fast-path whitelisted flows straight into fw4.
-	WhitelistSrcV4 []string `yaml:"-" json:"-"`
-	WhitelistSrcV6 []string `yaml:"-" json:"-"`
-	WhitelistDstV4 []string `yaml:"-" json:"-"`
-	WhitelistDstV6 []string `yaml:"-" json:"-"`
+	// WhitelistSrcV4/V6, WhitelistDstV4/V6, and WhitelistSrcMAC are synchronized from Hub
+	// static + runtime whitelists so opengfw_dpi / AF_PACKET fast-path whitelisted flows (IPv4 + IPv6).
+	WhitelistSrcV4  []string `yaml:"-" json:"-"`
+	WhitelistSrcV6  []string `yaml:"-" json:"-"`
+	WhitelistDstV4  []string `yaml:"-" json:"-"`
+	WhitelistDstV6  []string `yaml:"-" json:"-"`
+	WhitelistSrcMAC []string `yaml:"-" json:"-"`
 }
 
 // CommitBit returns the highest spare bit inside mask not used by acceptMark or dropMark.

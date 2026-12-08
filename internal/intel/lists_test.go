@@ -58,3 +58,53 @@ func TestOfflineIPSetAndDomainTrie(t *testing.T) {
 		t.Fatalf("unexpected domain match")
 	}
 }
+
+func TestDualStackMACAccessList(t *testing.T) {
+	hub := NewHub(config.IntelConfig{}, nil)
+	if err := hub.ReloadAccessLists(
+		[]string{"mac:AA:BB:CC:DD:EE:02", "02-11-22-33-44-55", "src:192.168.1.116"},
+		[]string{"mac:02:99:88:77:66:55"},
+		"", "",
+	); err != nil {
+		t.Fatalf("ReloadAccessLists failed: %v", err)
+	}
+
+	mac1, canon1, ok1 := ParseCanonicalMAC("AA:BB:CC:DD:EE:02")
+	if !ok1 || canon1 != "aa:bb:cc:dd:ee:02" {
+		t.Fatalf("ParseCanonicalMAC failed: ok=%v canon=%q", ok1, canon1)
+	}
+	mac2, _, ok2 := ParseCanonicalMAC("02-11-22-33-44-55")
+	if !ok2 {
+		t.Fatalf("ParseCanonicalMAC hyphen form failed")
+	}
+	blMAC, _, _ := ParseCanonicalMAC("02:99:88:77:66:55")
+
+	if !hub.IsWhitelistedMAC(mac1) || !hub.IsWhitelistedMAC(mac2) {
+		t.Fatalf("expected both explicit mac: and auto-detected MAC to be whitelisted")
+	}
+	if !hub.IsBlacklistedMAC(blMAC) {
+		t.Fatalf("expected blacklisted MAC to match")
+	}
+	snap := hub.SnapshotWhitelistIPs()
+	if len(snap.SrcMACs) != 2 || snap.SrcMACs[0] != "02:11:22:33:44:55" || snap.SrcMACs[1] != "aa:bb:cc:dd:ee:02" {
+		t.Fatalf("unexpected SnapshotWhitelistIPs.SrcMACs: %+v", snap.SrcMACs)
+	}
+	if st := hub.GeoStats(); st.WhitelistMACs != 2 || st.BlacklistMACs != 1 {
+		t.Fatalf("unexpected GeoStats MAC counts: %+v", st)
+	}
+
+	// Dual-stack SLAAC IPv6 rotation mapped to whitelisted MAC via ObserveIPMAC!
+	slaacV6 := net.ParseIP("240e:3b4:1234:5678:a1b2:c3d4:e5f6:1234")
+	hub.ObserveIPMAC(slaacV6, mac1, time.Now())
+	if !hub.IsWhitelistedIP(slaacV6, net.ParseIP("1.1.1.1")) {
+		t.Fatalf("expected rotating SLAAC IPv6 bound to whitelisted MAC to match IsWhitelistedIP")
+	}
+
+	// Reject multicast/broadcast and invalid MACs for explicit mac: scope.
+	if err := hub.ReloadAccessLists([]string{"mac:ff:ff:ff:ff:ff:ff"}, nil, "", ""); err == nil {
+		t.Fatalf("expected broadcast MAC to be rejected")
+	}
+	if err := hub.ReloadAccessLists([]string{"mac:01:00:5e:00:00:01"}, nil, "", ""); err == nil {
+		t.Fatalf("expected multicast MAC to be rejected")
+	}
+}

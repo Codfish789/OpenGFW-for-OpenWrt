@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -287,5 +288,18 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	tcpH.ServeHTTP(w, req)
 	if w.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("expected 415 on text/plain POST CSRF, got %d", w.Code)
+	}
+
+	// 15. Prometheus /metrics HELP text must be backend-neutral (valid for both NFQUEUE and AF_PACKET).
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /metrics, got %d", w.Code)
+	}
+	metricsBody := w.Body.String()
+	if strings.Contains(metricsBody, "by NFQUEUE engine") || !strings.Contains(metricsBody, "Total packets inspected by the OpenGFW DPI engine.") {
+		t.Fatalf("unexpected opengfw_packets_total HELP text in /metrics:\n%s", metricsBody)
 	}
 }

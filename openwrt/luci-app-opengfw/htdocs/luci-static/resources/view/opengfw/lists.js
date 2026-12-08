@@ -96,13 +96,19 @@ function renderLayerStepper(active) {
 }
 
 function renderSummary(geo, dynEntries, autoEntries) {
-	var wlTotal = (geo.whitelist_ips || 0) + (geo.whitelist_domains || 0);
-	var blTotal = (geo.blacklist_ips || 0) + (geo.blacklist_domains || 0);
+	var wlTotal = (geo.whitelist_ips || 0) + (geo.whitelist_macs || 0) + (geo.whitelist_domains || 0);
+	var blTotal = (geo.blacklist_ips || 0) + (geo.blacklist_macs || 0) + (geo.blacklist_domains || 0);
 	var autoTotal = Array.isArray(autoEntries) ? autoEntries.length : ((geo.auto_whitelist_ips || 0) + (geo.auto_blacklist_ips || 0));
 	var dynTotal = Array.isArray(dynEntries) ? dynEntries.length : 0;
+	var wlSub = (geo.whitelist_ips || 0) + ' ' + _('IP') +
+		((geo.whitelist_macs || 0) > 0 ? (' / ' + (geo.whitelist_macs || 0) + ' MAC') : '') +
+		' / ' + (geo.whitelist_domains || 0) + ' ' + _('Domain');
+	var blSub = (geo.blacklist_ips || 0) + ' ' + _('IP') +
+		((geo.blacklist_macs || 0) > 0 ? (' / ' + (geo.blacklist_macs || 0) + ' MAC') : '') +
+		' / ' + (geo.blacklist_domains || 0) + ' ' + _('Domain');
 	return E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px;' }, [
-		statCard(_('Whitelist Total'), wlTotal + ' (' + (geo.whitelist_ips || 0) + ' ' + _('IP') + ' / ' + (geo.whitelist_domains || 0) + ' ' + _('Domain') + ')', '#2e7d32'),
-		statCard(_('Blacklist Total'), blTotal + ' (' + (geo.blacklist_ips || 0) + ' ' + _('IP') + ' / ' + (geo.blacklist_domains || 0) + ' ' + _('Domain') + ')', '#c62828'),
+		statCard(_('Whitelist Total'), wlTotal + ' (' + wlSub + ')', '#2e7d32'),
+		statCard(_('Blacklist Total'), blTotal + ' (' + blSub + ')', '#c62828'),
 		statCard(_('Layer 3 Auto-Added (Runtime)'), autoTotal, '#1976d2'),
 		statCard(_('Runtime Dynamic Blocklist'), dynTotal, '#ed6c02')
 	]);
@@ -308,13 +314,14 @@ return view.extend({
 				E('input', {
 					'id': 'qa-entry',
 					'class': 'cbi-input-text',
-					'style': 'min-width:220px;',
-					'placeholder': _('IP, CIDR, or Domain (e.g. 192.168.1.50 or *.example.com)')
+					'style': 'min-width:250px;',
+					'placeholder': _('IP, CIDR, MAC (aa:bb:cc:dd:ee:ff), or Domain')
 				}),
-				E('select', { 'id': 'qa-scope', 'class': 'cbi-input-select', 'style': 'width:150px;' }, [
+				E('select', { 'id': 'qa-scope', 'class': 'cbi-input-select', 'style': 'width:185px;' }, [
 					E('option', { 'value': 'auto' }, _('Auto Detect')),
 					E('option', { 'value': 'src' }, _('Source IP / CIDR')),
 					E('option', { 'value': 'dst' }, _('Destination IP / CIDR')),
+					E('option', { 'value': 'mac' }, _('MAC Address (Dual-Stack)')),
 					E('option', { 'value': 'domain' }, _('Domain / Wildcard'))
 				]),
 				E('input', {
@@ -378,12 +385,19 @@ return view.extend({
 			o.default = '1';
 			o.editable = true;
 
-			o = s.option(form.Value, 'entry', _('IP / CIDR / Domain'));
-			o.placeholder = '192.168.1.50 / 203.0.113.0/24 / *.example.com';
+			o = s.option(form.Value, 'entry', _('IP / CIDR / MAC / Domain'));
+			o.placeholder = '192.168.1.50 / mac:aa:bb:cc:dd:ee:ff / *.example.com';
 			o.rmempty = false;
 			if (withClients) {
+				var seenMAC = {};
 				clients.forEach(function(c) {
 					var safeHost = String(c.hostname || '').replace(/[<>&"']/g, '');
+					var macStr = String(c.mac || '').toLowerCase();
+					if (/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/.test(macStr) && !seenMAC[macStr]) {
+						seenMAC[macStr] = true;
+						var macLbl = 'mac:' + macStr + (safeHost ? ' (' + safeHost + ')' : '') + ' [' + _('Dual-Stack IPv4+IPv6') + ']';
+						o.value('mac:' + macStr, macLbl);
+					}
 					var lbl = String(c.ip || '') + (safeHost ? ' (' + safeHost + ')' : '') + (c.online ? ' [' + _('Online') + ']' : '');
 					o.value(c.ip, lbl);
 				});
@@ -393,6 +407,7 @@ return view.extend({
 			o.value('auto', _('Auto Detect'));
 			o.value('src', _('Source IP / CIDR'));
 			o.value('dst', _('Destination IP / CIDR'));
+			o.value('mac', _('MAC Address (Dual-Stack)'));
 			o.value('domain', _('Domain / Wildcard'));
 			o.default = 'auto';
 
@@ -408,7 +423,7 @@ return view.extend({
 		// Bulk File Editors (whitelist.txt & blacklist.txt)
 		var bulkBox = E('div', { 'class': 'cbi-section', 'style': 'padding:12px 16px;' }, [
 			E('h3', {}, _('Bulk Whitelist & Blacklist Files')),
-			E('p', { 'style': 'opacity:0.85;' }, _('Edit one IP, CIDR, or domain per line. Prefix with src:, dst:, or full: for exact matching. Invalid syntax triggers automatic rollback.')),
+			E('p', { 'style': 'opacity:0.85;' }, _('Edit one IP, CIDR, MAC, or domain per line. Prefix with src:, dst:, mac:, or full: for exact matching. Invalid syntax triggers automatic rollback.')),
 			E('div', { 'style': 'display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px;' }, [
 				E('div', {}, [
 					E('h4', { 'style': 'margin:4px 0 6px; color:#2e7d32;' }, _('Whitelist File') + ' (' + WHITELIST_PATH + ')'),

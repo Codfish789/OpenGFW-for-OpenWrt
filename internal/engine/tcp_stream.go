@@ -46,6 +46,9 @@ func (f *tcpStreamFactory) New(ipFlow, _ gopacket.Flow, tcp *layers.TCP, ac reas
 		DstIP:     dstIP,
 		SrcPort:   uint16(tcp.SrcPort),
 		DstPort:   uint16(tcp.DstPort),
+		SrcMAC:    f.worker.curSrcMAC,
+		DstMAC:    f.worker.curDstMAC,
+		HasMAC:    f.worker.curHasMAC,
 		FirstSeen: firstSeen,
 	}
 	if f.worker.audit != nil {
