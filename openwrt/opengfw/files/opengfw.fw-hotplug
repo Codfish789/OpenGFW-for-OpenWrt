@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Restore OpenGFW nftables/iptables DPI, PBR, and guard tables after fw4/fw3 firewall reloads.
 # OpenWrt's fw4 reload runs `nft flush ruleset`, which deletes opengfw_dpi, opengfw_block,
 # opengfw_pbr, and opengfw_guard unless re-applied from /etc/hotplug.d/firewall/.

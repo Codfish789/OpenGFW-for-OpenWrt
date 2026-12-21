@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 cmake_minimum_required(VERSION 3.16)
 project(opengfw-ml VERSION 0.8.0 LANGUAGES CXX)
 

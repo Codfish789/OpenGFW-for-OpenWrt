@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 // po2lmo compiles GNU gettext .po files into OpenWrt LuCI binary .lmo catalogs
 // using Paul Hsieh's SuperFastHash (exact compatibility with LuCI template_lmo.c).

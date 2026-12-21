@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 // ogml-extract is the zero-skew offline feature extraction CLI for OpenGFW ML training.
 // It replays .pcap / .pcapng captures (using pure-Go gopacket/pcapgo, zero libpcap CGO)

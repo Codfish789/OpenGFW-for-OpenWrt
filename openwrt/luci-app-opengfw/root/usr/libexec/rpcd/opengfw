@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # rpcd/ubus bridge for OpenGFW-for-OpenWrt — zero external curl/jq dependencies.
 
 . /usr/share/libubox/jshn.sh

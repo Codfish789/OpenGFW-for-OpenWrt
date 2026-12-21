@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Exports trained checkpoints to ARM64 ONNX INT8 + signed .ogml2 bundle.
 
 Fixes Mandate 5:

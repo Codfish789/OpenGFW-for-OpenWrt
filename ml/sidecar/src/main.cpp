@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //
 // opengfw-ml: Decoupled C++20 ML Encrypted Traffic Recognition Sidecar for OpenGFW.
 // Target minimum router hardware: Qualcomm IPQ9570 (Quad Cortex-A73 @ 2.2 GHz, 2 GB RAM, 8 GB ROM).

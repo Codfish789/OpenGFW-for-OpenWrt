@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Gateway hardening firewall helper for OpenWrt (fw4/nftables & fw3/iptables),
 # iStoreOS, ImmortalWrt, and LEDE.
 

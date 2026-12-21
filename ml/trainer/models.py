@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Progressive protocol-aware multi-modal traffic recognition models (BF16 / FP32).
 
 Key architectural improvements:

@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Universal installer for OpenWrt (23.05/24.10/25.12+), iStoreOS, ImmortalWrt, and LEDE.
 # Auto-detects distribution, package manager (apk / opkg), firewall (fw4 / fw3), and CPU architecture.
 

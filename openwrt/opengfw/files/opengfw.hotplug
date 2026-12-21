@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Sync multi-WAN policy routing tables whenever a relevant network interface changes state.
 
 case "${ACTION:-}" in

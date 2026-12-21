@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Zero-skew streaming dataset loader & Raw-Flow/Session-Atomic Group+Temporal splitter.
 
 Enforces three strict scientific anti-leakage guarantees:

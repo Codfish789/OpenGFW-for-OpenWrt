@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 START=94
 STOP=11

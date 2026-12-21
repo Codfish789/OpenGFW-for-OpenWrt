@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Automated dual-hop tc-netem capture orchestrator -> ogml-extract JSONL shards.
 
 Sweeps realistic WAN network profiles (fiber, transoceanic, lossy LTE) across

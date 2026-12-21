@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """End-to-end automated 4-container Docker dual-hop real traffic capture lab.
 
 Generates genuine wire-level PCAPs at `ogml-router-tap` (eth0) under multiple physical

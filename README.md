@@ -4,7 +4,7 @@
 
 **An L3–L7 Deep Packet Inspection (DPI), programmable traffic classification, and Multi-WAN / side-router Policy-Based Routing firewall for OpenWrt and OpenWrt-derived router distributions — built on a decoupled 4-stage pipeline.**
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg)](go.mod)
 
 ---
@@ -130,10 +130,10 @@ opengfwd ctl reload                       # Hot-reload configuration and rules w
 
 - **No Affiliation with GFW**: This project is an independent open-source software project for local router traffic inspection and policy-based routing. Despite the name, this project and its authors have **no affiliation, association, or relationship whatsoever** with the Great Firewall (GFW) or any government agency, telecommunications operator, or censorship authority.
 - **Lawful Use Only**: This software is provided solely for legitimate local network administration, home/lab router observability, multi-WAN routing, and educational or research study of network protocols. Users are solely responsible for ensuring that their deployment and use comply with all applicable laws, regulations, and network policies in their jurisdiction.
-- **No Warranty & Assumption of Risk**: This software is provided **"AS IS"**, without warranty of any kind, express or implied (see [GPL-3.0-or-later](LICENSE), Sections 15–16). Any consequences arising from installing, configuring, modifying, or running this software—including but not limited to network disruptions, false positives/negatives, blocked traffic, configuration lockouts, data loss, or legal/compliance disputes—are **solely the user's responsibility**. The authors and contributors assume **zero liability** for any direct, indirect, incidental, or consequential damages.
+- **No Warranty & Assumption of Risk**: This software is provided **"AS IS"**, without warranty of any kind, express or implied (see [MITNC-1.0](LICENSE), Section 3). Any consequences arising from installing, configuring, modifying, or running this software—including but not limited to network disruptions, false positives/negatives, blocked traffic, configuration lockouts, data loss, or legal/compliance disputes—are **solely the user's responsibility**. The authors and contributors assume **zero liability** for any direct, indirect, incidental, or consequential damages.
 
 ---
 
 ## License
 
-Licensed under the **GNU General Public License v3.0 or later ([`GPL-3.0-or-later`](LICENSE))**.
+Licensed under the **MIT + NO CLAUDE License ([`MITNC-1.0` / `LicenseRef-MITNC-1.0`](LICENSE))** ([upstream](https://github.com/the-shop/mitnc)).

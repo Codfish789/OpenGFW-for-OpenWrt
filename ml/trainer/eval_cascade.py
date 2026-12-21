@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Side-by-Side Real Cascade Cost-Benefit, Real Go M0 Delta & Anti-Shortcut Stress Evaluator.
 
 Directly answers Mandates 3 & 4 on the IDENTICAL blind test split under exact sidecar gates

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Public encrypted traffic dataset registry & downloader for OpenGFW ML.
 
 Supports large-scale, real-world benign and VPN/proxy academic corpora required to pass

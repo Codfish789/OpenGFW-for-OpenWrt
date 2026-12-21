@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Cross-builds static CGO_ENABLED=0 release bundles AND buildroot-free .ipk packages
 # for all mainstream OpenWrt / iStoreOS / ImmortalWrt / LEDE architectures.
 

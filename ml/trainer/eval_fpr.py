@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Rigorous Connection-Level Stratified FPR, ECE & Clopper-Pearson 95% Upper Bound Evaluator.
 
 Enforces EXACT sidecar parity (`min_prob=0.90, min_margin=0.25`) across ALL families

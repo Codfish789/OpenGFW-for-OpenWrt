@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Converts Zenodo EncryptedVPN (7301756) JSON packet-burst captures (WireGuard, OpenVPN, SSTP)
 into CESNET-compatible PPI CSV.gz files for zero-skew extraction by Go `ogml-extract`.
 """

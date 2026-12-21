@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Leak-Free, Anti-Shortcut Progressive Ablation Trainer (Real Go M0 -> M1 -> M2 -> M3 -> M4).
 
 Fixes every audit finding:

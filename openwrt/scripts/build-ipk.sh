@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Buildroot-free OpenWrt / iStoreOS / ImmortalWrt / LEDE .ipk package builder.
 # Produces opkg-compliant gzipped-tar .ipk archives using standard POSIX tar/gzip.
 #
@@ -114,7 +114,7 @@ Section: net
 Architecture: ${arch}
 Installed-Size: ${installed_size}
 Maintainer: Codfish789 <codfish@codfish.top>
-License: GPL-3.0-or-later
+License: LicenseRef-MITNC-1.0
 Source: https://github.com/Codfish789/OpenGFW-for-OpenWrt
 Description: Enterprise DPI and Multi-WAN Policy-Based Routing firewall for OpenWrt, iStoreOS, ImmortalWrt, and LEDE (supports inline NFQUEUE and zero-kmod AF_PACKET+nftables fallback).
 EOF
@@ -233,7 +233,7 @@ Section: luci
 Architecture: all
 Installed-Size: ${installed_size}
 Maintainer: Codfish789 <codfish@codfish.top>
-License: GPL-3.0-or-later
+License: LicenseRef-MITNC-1.0
 Source: https://github.com/Codfish789/OpenGFW-for-OpenWrt
 Description: Modern LuCI web interface for OpenGFW-for-OpenWrt (Shields, Multi-WAN PBR, Rules, Live Audit).
 EOF
@@ -310,7 +310,7 @@ Section: net
 Architecture: ${arch}
 Installed-Size: ${installed_size}
 Maintainer: Codfish789 <codfish@codfish.top>
-License: GPL-3.0-or-later
+License: LicenseRef-MITNC-1.0
 Source: https://github.com/Codfish789/OpenGFW-for-OpenWrt
 Description: Decoupled C++20 ML encrypted traffic recognition sidecar for OpenGFW (Ed25519 verified .ogml2 M1 LightGBM + M2 ONNX Runtime).
 EOF

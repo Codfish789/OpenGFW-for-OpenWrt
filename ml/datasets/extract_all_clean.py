@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Reproducible, strictly label-blind extraction orchestrator for OpenGFW ML v2.
 
 Runs Go `ml/ogml-extract.exe` (zero-fabrication, label-invariant, ORIG_FLOW_ID preserving)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Fast HTTP-Range shard streamer for Zenodo public encrypted traffic datasets.
 
 Reads ONLY the remote ZIP Central Directory via HTTP Range requests and streams
