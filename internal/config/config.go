@@ -459,7 +459,7 @@ func (c *Config) Validate() error {
 	if c.Audit.BlockLogInterval <= 0 {
 		c.Audit.BlockLogInterval = 60 * time.Second
 	}
-	if c.Notify.Enabled && c.Notify.WebhookURL != "" {
+	if strings.TrimSpace(c.Notify.WebhookURL) != "" {
 		u, err := url.Parse(strings.TrimSpace(c.Notify.WebhookURL))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
 			return fmt.Errorf("notify.webhook_url must be a valid http:// or https:// URL with non-empty host")

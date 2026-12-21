@@ -84,7 +84,7 @@ LuCI の **サービス → OpenGFW** を開くと、4 層パイプライン順�
    - **ホットリロード**、**再起動**、**停止**、**環境診断（Doctor）**、ML パネル、基本グローバル設定（`enabled`、`mode`、`hook_mode`、`firewall_backend`、`rst`、`enable_dns_snoop`）。
 2. **Layer 0 · アクセスリスト**
    - すべての DPI より先に評価されるグローバル許可／拒否リスト。
-   - クイック追加バー（`auto`、`src`、`dst`、`domain`）、構造化 UCI テーブル、Layer 3 自動追加 IP 管理、`/etc/opengfw/whitelist.txt` および `/etc/opengfw/blacklist.txt` の一括エディタ（構文エラー時は自動ロールバック）。
+   - クイック追加バー（`auto`、`src`、`dst`、`domain`、IPv4＋ローテーション SLAAC IPv6 のデュアルスタック対応 `mac`）、構造化 UCI テーブル、Layer 3 自動追加 IP 管理、`/etc/opengfw/whitelist.txt` および `/etc/opengfw/blacklist.txt` の一括エディタ（構文エラー時は自動ロールバック）。
 3. **Layer 1 · プロトコル検出**
    - 各プロトコルアナライザーの一覧。既定では **Layer 2 へ委譲** され、必要に応じてプロトコル個別の強制アクションや Strict 疑似検出を設定できます。
 4. **Layer 2 · 分類器 & GeoIP**

@@ -7,40 +7,78 @@
 [ "$ACTION" = "reload" ] || [ "$ACTION" = "restart" ] || [ "$ACTION" = "start" ] || exit 0
 
 . /lib/functions.sh
-config_load opengfw
-config_get_bool enabled main enabled 0
-[ "$enabled" -eq 1 ] || exit 0
-config_get fw_backend main firewall_backend "auto"
-config_get capture_mode main capture_mode "auto"
 
-[ -x "/usr/libexec/opengfw/fw-helper.sh" ] && /usr/libexec/opengfw/fw-helper.sh apply >/dev/null 2>&1 || true
+HOTPLUG_LOCK="/var/lock/opengfw-fw-hotplug.lock"
 
-if [ -S "/var/run/opengfw.sock" ] && [ -x "/usr/bin/opengfwd" ]; then
-	use_nft=0
-	if [ "$fw_backend" = "nftables" ] || { [ "$fw_backend" = "auto" ] && command -v nft >/dev/null 2>&1; }; then
-		use_nft=1
+run_fw_hotplug() {
+	local enabled fw_backend capture_mode live_mode use_nft
+	config_load opengfw
+	config_get_bool enabled main enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+	config_get fw_backend main firewall_backend "auto"
+	config_get capture_mode main capture_mode "auto"
+
+	# Query active runtime mode first so a live Audit-Only toggle is never overwritten
+	# back to Smart/Strict when fw4 reloads and re-applies opengfw_guard.
+	live_mode=""
+	if [ -S "/var/run/opengfw.sock" ] && [ -x "/usr/bin/opengfwd" ]; then
+		live_mode="$(/usr/bin/opengfwd ctl status 2>/dev/null | awk '{
+			if (match($0, /"mode"[[:space:]]*:[[:space:]]*"(smart|audit|strict)"/)) {
+				s = substr($0, RSTART, RLENGTH)
+				sub(/.*"mode"[[:space:]]*:[[:space:]]*"/, "", s)
+				sub(/"$/, "", s)
+				print s
+				exit
+			}
+		}')"
 	fi
 
-	if [ "$use_nft" -eq 1 ]; then
-		if [ "$capture_mode" = "afpacket" ]; then
-			if ! nft list table inet opengfw_block >/dev/null 2>&1; then
-				logger -t opengfw "firewall ${ACTION}: OpenGFW nftables block table cleared by firewall reload; restarting opengfw"
+	if [ -x "/usr/libexec/opengfw/fw-helper.sh" ]; then
+		OPENGFW_MODE_OVERRIDE="$live_mode" /usr/libexec/opengfw/fw-helper.sh apply >/dev/null 2>&1 || true
+	fi
+
+	if [ -S "/var/run/opengfw.sock" ] && [ -x "/usr/bin/opengfwd" ]; then
+		use_nft=0
+		if [ "$fw_backend" = "nftables" ] || { [ "$fw_backend" = "auto" ] && command -v nft >/dev/null 2>&1; }; then
+			use_nft=1
+		fi
+
+		if [ "$use_nft" -eq 1 ]; then
+			if [ "$capture_mode" = "afpacket" ]; then
+				if ! nft list table inet opengfw_block >/dev/null 2>&1; then
+					logger -t opengfw "firewall ${ACTION}: OpenGFW nftables block table cleared by firewall reload; restarting opengfw"
+					/etc/init.d/opengfw restart >/dev/null 2>&1 || true
+					return 0
+				fi
+			elif ! nft list table inet opengfw_dpi >/dev/null 2>&1 && ! nft list table inet opengfw_block >/dev/null 2>&1; then
+				logger -t opengfw "firewall ${ACTION}: OpenGFW nftables dataplane tables cleared by firewall reload; restarting opengfw"
 				/etc/init.d/opengfw restart >/dev/null 2>&1 || true
-				exit 0
+				return 0
 			fi
-		elif ! nft list table inet opengfw_dpi >/dev/null 2>&1 && ! nft list table inet opengfw_block >/dev/null 2>&1; then
-			logger -t opengfw "firewall ${ACTION}: OpenGFW nftables dataplane tables cleared by firewall reload; restarting opengfw"
-			/etc/init.d/opengfw restart >/dev/null 2>&1 || true
-			exit 0
+		elif command -v iptables >/dev/null 2>&1; then
+			if ! iptables -t mangle -L OPENGFW_DPI >/dev/null 2>&1 && ! iptables -t filter -L OPENGFW_BLOCK >/dev/null 2>&1; then
+				logger -t opengfw "firewall ${ACTION}: OpenGFW iptables DPI chain cleared by firewall reload; restarting opengfw"
+				/etc/init.d/opengfw restart >/dev/null 2>&1 || true
+				return 0
+			fi
 		fi
-	elif command -v iptables >/dev/null 2>&1; then
-		if ! iptables -t mangle -L OPENGFW_DPI >/dev/null 2>&1 && ! iptables -t filter -L OPENGFW_BLOCK >/dev/null 2>&1; then
-			logger -t opengfw "firewall ${ACTION}: OpenGFW iptables DPI chain cleared by firewall reload; restarting opengfw"
-			/etc/init.d/opengfw restart >/dev/null 2>&1 || true
-			exit 0
-		fi
+		logger -t opengfw "firewall ${ACTION}: restoring OpenGFW PBR/guard tables"
+		/etc/init.d/opengfw validate >/dev/null 2>&1 || true
+		/usr/bin/opengfwd ctl reload >/dev/null 2>&1 || true
 	fi
-	logger -t opengfw "firewall ${ACTION}: restoring OpenGFW PBR/guard tables"
-	/etc/init.d/opengfw validate >/dev/null 2>&1 || true
-	/usr/bin/opengfwd ctl reload >/dev/null 2>&1 || true
+}
+
+mkdir -p /var/lock
+if command -v flock >/dev/null 2>&1; then
+	(
+		tries=0
+		while ! flock -n 9 2>/dev/null; do
+			tries=$((tries + 1))
+			[ "$tries" -ge 15 ] && exit 0
+			sleep 1
+		done
+		run_fw_hotplug
+	) 9>"$HOTPLUG_LOCK"
+else
+	run_fw_hotplug
 fi

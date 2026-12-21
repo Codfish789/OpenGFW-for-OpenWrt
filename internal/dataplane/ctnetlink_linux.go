@@ -55,7 +55,6 @@ func ClearConntrackMarkBits(mask uint32) (int, error) {
 		return 0, fmt.Errorf("dial ctnetlink: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	cleared := 0
 	var errs []string
@@ -99,7 +98,6 @@ func ClearConntrackMarkForIP(ip net.IP, mask uint32) (int, error) {
 		return 0, fmt.Errorf("dial ctnetlink: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	return clearConntrackFamilyFiltered(conn, family, mask, targetBytes)
 }
 
@@ -124,6 +122,12 @@ func tupleContainsIP(tupleBytes, targetIP []byte) bool {
 				}
 			}
 		}
+		if ipAD.Err() != nil {
+			continue
+		}
+	}
+	if ad.Err() != nil {
+		return false
 	}
 	return false
 }
@@ -140,6 +144,7 @@ func clearConntrackFamilyFiltered(conn *netlink.Conn, family uint8, mask uint32,
 		},
 		Data: []byte{family, 0, 0, 0}, // nfgenmsg: family, NFNETLINK_V0, res_id=0
 	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	msgs, err := conn.Execute(dumpReq)
 	if err != nil {
 		return 0, err
@@ -179,6 +184,9 @@ func clearConntrackFamilyFiltered(conn *netlink.Conn, family uint8, mask uint32,
 				hasZone = true
 			}
 		}
+		if ad.Err() != nil {
+			continue
+		}
 		if (ctMark&mask) == 0 || len(tupleOrig) == 0 {
 			continue
 		}
@@ -194,7 +202,14 @@ func clearConntrackFamilyFiltered(conn *netlink.Conn, family uint8, mask uint32,
 
 	cleared := 0
 	var firstErr error
+	overallDeadline := time.Now().Add(15 * time.Second)
 	for _, t := range targets {
+		if time.Now().After(overallDeadline) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("ctnetlink mark clear exceeded overall budget after %d/%d entries", cleared, len(targets))
+			}
+			break
+		}
 		ae := netlink.NewAttributeEncoder()
 		ae.Bytes(ctnlCTATupleOrig|ctnlNLAFNested, t.tupleOrig)
 		if t.hasZone {
@@ -219,6 +234,7 @@ func clearConntrackFamilyFiltered(conn *netlink.Conn, family uint8, mask uint32,
 			},
 			Data: payload,
 		}
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 		if _, err := conn.Execute(upd); err != nil {
 			// Flow may have expired between dump and update.
 			if errors.Is(err, unix.ENOENT) {

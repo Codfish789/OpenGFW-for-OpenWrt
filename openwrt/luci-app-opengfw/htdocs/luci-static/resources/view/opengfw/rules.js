@@ -305,7 +305,8 @@ return view.extend({
 		o.value('fet', 'TCP FET (SS / VMess)');
 		o.value('udp_fet', 'UDP FET');
 		o.value('trojan', 'Trojan');
-		o.value('wireguard', 'WireGuard / AmneziaWG / WARP');
+		o.value('amneziawg', 'AmneziaWG');
+		o.value('wireguard', 'WireGuard / WARP');
 		o.value('openvpn', 'OpenVPN');
 		o.value('softether', 'SoftEther VPN');
 		o.value('sstp', 'SSTP VPN');
@@ -451,12 +452,21 @@ return view.extend({
 					E('option', { 'value': 'fet' }, 'TCP FET'),
 					E('option', { 'value': 'udp_fet' }, 'UDP FET'),
 					E('option', { 'value': 'trojan' }, 'Trojan'),
+					E('option', { 'value': 'amneziawg' }, 'AmneziaWG'),
 					E('option', { 'value': 'wireguard' }, 'WireGuard'),
 					E('option', { 'value': 'openvpn' }, 'OpenVPN'),
+					E('option', { 'value': 'softether' }, 'SoftEther'),
+					E('option', { 'value': 'sstp' }, 'SSTP'),
+					E('option', { 'value': 'anyconnect' }, 'AnyConnect'),
+					E('option', { 'value': 'tailscale' }, 'Tailscale'),
+					E('option', { 'value': 'zerotier' }, 'ZeroTier'),
 					E('option', { 'value': 'ipsec' }, 'IPsec'),
 					E('option', { 'value': 'socks' }, 'SOCKS'),
 					E('option', { 'value': 'http_connect' }, 'HTTP CONNECT'),
-					E('option', { 'value': 'ssh' }, 'SSH')
+					E('option', { 'value': 'ssh' }, 'SSH'),
+					E('option', { 'value': 'ml_proxy' }, 'ML Proxy'),
+					E('option', { 'value': 'ml_vpn' }, 'ML VPN'),
+					E('option', { 'value': 'ml_novel' }, 'ML Novel')
 				]),
 				E('button', {
 					'class': 'cbi-button cbi-button-apply',
@@ -518,7 +528,7 @@ return view.extend({
 				E('span', {}, 'GeoIP: ' + (geoStats.geoip_loaded ? (geoStats.geoip_codes + ' ' + _('codes')) : _('Not loaded'))),
 				E('span', {}, 'GeoSite: ' + (geoStats.geosite_loaded ? (geoStats.geosite_tags + ' ' + _('tags')) : _('Not loaded'))),
 				E('span', {}, _('Offline Lists') + ': ' + (geoStats.ip_lists_count || 0) + ' ' + _('IP') + ' / ' + (geoStats.domain_lists_count || 0) + ' ' + _('Domain')),
-				E('span', {}, _('Whitelist') + ': ' + ((geoStats.whitelist_ips || 0) + (geoStats.whitelist_domains || 0)) + ' · ' + _('Blacklist') + ': ' + ((geoStats.blacklist_ips || 0) + (geoStats.blacklist_domains || 0))),
+				E('span', {}, _('Whitelist') + ': ' + ((geoStats.whitelist_ips || 0) + (geoStats.whitelist_macs || 0) + (geoStats.whitelist_domains || 0)) + ' · ' + _('Blacklist') + ': ' + ((geoStats.blacklist_ips || 0) + (geoStats.blacklist_macs || 0) + (geoStats.blacklist_domains || 0))),
 				E('span', {}, _('Game Accelerators') + ': ' + (geoStats.accel_vendors_count || 14) + ' ' + _('built-in') + ' + ' + ((geoStats.accel_custom_domains || 0) + (geoStats.accel_custom_cidrs || 0)) + ' ' + _('custom'))
 			])
 		]);

@@ -277,7 +277,9 @@ def sha256_bytes(data: bytes) -> str:
 
 def sign_manifest(manifest_bytes: bytes, ed25519_key_path: Path | None) -> Dict[str, str]:
     sig_info = {"sha256": sha256_bytes(manifest_bytes)}
-    if ed25519_key_path and ed25519_key_path.exists():
+    if ed25519_key_path is not None:
+        if not ed25519_key_path.exists():
+            raise SystemExit(f"error: --ed25519-key not found: {ed25519_key_path}")
         from cryptography.hazmat.primitives.serialization import load_pem_private_key
         priv = load_pem_private_key(ed25519_key_path.read_bytes(), password=None)
         sig = priv.sign(manifest_bytes)
@@ -312,11 +314,20 @@ def main() -> int:
             "error: legacy --lgb (single m1_gbdt.lgb) is unsupported because TCP uses 64 dims and UDP uses 48 dims; "
             "pass both --tcp-lgb and --udp-lgb instead."
         )
-    if args.tcp_lgb and Path(args.tcp_lgb).exists():
-        artifacts["m1_tcp.lgb"] = Path(args.tcp_lgb)
-    if args.udp_lgb and Path(args.udp_lgb).exists():
-        artifacts["m1_udp.lgb"] = Path(args.udp_lgb)
-    if args.ckpt and Path(args.ckpt).exists():
+    if args.tcp_lgb:
+        p = Path(args.tcp_lgb)
+        if not p.exists():
+            raise SystemExit(f"error: --tcp-lgb not found: {p}")
+        artifacts["m1_tcp.lgb"] = p
+    if args.udp_lgb:
+        p = Path(args.udp_lgb)
+        if not p.exists():
+            raise SystemExit(f"error: --udp-lgb not found: {p}")
+        artifacts["m1_udp.lgb"] = p
+    if args.ckpt:
+        p = Path(args.ckpt)
+        if not p.exists():
+            raise SystemExit(f"error: --ckpt not found: {p}")
         import torch
         ckpt_meta = torch.load(args.ckpt, map_location="cpu", weights_only=True)
         tier_name = str(ckpt_meta.get("tier", "m2")).lower()
@@ -326,14 +337,17 @@ def main() -> int:
         # Tier-specific output filename prevents M3/M4 experiments from overwriting M2 on disk!
         tier_onnx_path = out_bundle.parent / f"{tier_name}.onnx"
         onnx_file, parity_info, _ = export_onnx_and_quantize(
-            Path(args.ckpt), tier_onnx_path, args.quantize_int8
+            p, tier_onnx_path, args.quantize_int8
         )
         # Inside the signed .ogml2 archive, always archive the chosen ONNX under canonical name!
         arc_onnx_name = "multimodal_int8.onnx" if onnx_file.name.endswith("_int8.onnx") else "multimodal.onnx"
         artifacts[arc_onnx_name] = onnx_file
 
-    if args.osr_centroids and Path(args.osr_centroids).exists():
-        artifacts["osr_centroids.tsv"] = Path(args.osr_centroids)
+    if args.osr_centroids:
+        p = Path(args.osr_centroids)
+        if not p.exists():
+            raise SystemExit(f"error: --osr-centroids not found: {p}")
+        artifacts["osr_centroids.tsv"] = p
 
     if args.golden_data:
         import glob
@@ -379,8 +393,9 @@ def main() -> int:
         for arcname, p in artifacts.items():
             tar.add(p, arcname=arcname)
 
+    sig_label = "signed" if "ed25519_sig_hex" in sig_info else "UNSIGNED"
     print(
-        f"Exported signed .ogml2 bundle: {out_bundle} "
+        f"Exported {sig_label} .ogml2 bundle: {out_bundle} "
         f"(tier={active_tier} schema={EXPECTED_SCHEMA_HASH} files={list(artifacts.keys())})"
     )
     if parity_info:

@@ -6,6 +6,7 @@ package routing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	"github.com/google/nftables"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -92,7 +94,10 @@ func newPlatformBackend(cfg config.RoutingConfig, logger *slog.Logger) Backend {
 }
 
 func (b *linuxBackend) Name() string {
-	if b.useNFT && b.nftConn != nil {
+	b.nlMu.Lock()
+	hasConn := b.nftConn != nil
+	b.nlMu.Unlock()
+	if b.useNFT && hasConn {
 		return "linux-nftables-netlink-pbr"
 	}
 	if b.useNFT {
@@ -708,6 +713,9 @@ func (b *linuxBackend) netlinkMutateSet(setName string, keyBytes []byte, ttl tim
 		}
 	}
 	if err := b.nftConn.Flush(); err != nil {
+		if !add && errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		b.nftConn = nil // Reset connection so failed batch messages cannot poison subsequent calls.
 		return err
 	}

@@ -273,7 +273,9 @@ append_device_rule() {
 	local yaml_action="$action"
 	local rule_log="true"
 	if [ "$action" = "audit" ]; then
-		yaml_action=""
+		# Audit-and-allow: record the match cleanly without falling through to Layer-2 block rules.
+		yaml_action="allow"
+		rule_log="true"
 	elif [ "$action" = "allow" ]; then
 		rule_log="false"
 	fi
@@ -346,18 +348,27 @@ EOF
 		dom_expr="(tls != nil && geosite(tls.sni, \"${geosite_tag}\")) || (quic != nil && geosite(quic.sni, \"${geosite_tag}\")) || (http != nil && geosite(http.host, \"${geosite_tag}\"))"
 	fi
 
+	local yaml_action="$action"
+	local dom_log="true"
+	if [ "$action" = "audit" ]; then
+		yaml_action="allow"
+		dom_log="true"
+	elif [ "$action" = "allow" ]; then
+		dom_log="false"
+	fi
+
 	cat >> "$RULES_FILE" <<EOF
 - name: "domain-${cfg}"
   protocol: domain
-  action: "${action}"
+  action: "${yaml_action}"
 EOF
-	[ "$action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
+	[ "$yaml_action" = "route" ] && [ -n "$target" ] && echo "  route_target: \"${target}\"" >> "$RULES_FILE"
 	if [ -n "$auto_list" ] && [ "$auto_list" != "none" ]; then
 		echo "  auto_list: \"${auto_list}\"" >> "$RULES_FILE"
 		[ -n "$auto_list_ttl" ] && echo "  auto_list_ttl: \"${auto_list_ttl}\"" >> "$RULES_FILE"
 	fi
 	cat >> "$RULES_FILE" <<EOF
-  log: true
+  log: ${dom_log}
   expr: '${dom_expr}'
 EOF
 }
@@ -493,11 +504,12 @@ emit_shield_rule() {
 	esac
 
 	local yaml_action="$action"
-	if [ "$action" = "audit" ]; then
-		yaml_action=""
-	fi
 	local shield_log="true"
-	if [ "$yaml_action" = "allow" ]; then
+	if [ "$action" = "audit" ]; then
+		# Audit-and-allow: record the Layer-1 override cleanly without falling through to Layer-2 block rules.
+		yaml_action="allow"
+		shield_log="true"
+	elif [ "$action" = "allow" ]; then
 		shield_log="false"
 	fi
 
@@ -893,7 +905,7 @@ EOF
 	ml_tier="$(sanitize_val "$ml_tier")"
 	case "$ml_tier" in auto|m1|m2|m3|m4|M1|M2|M3|M4) ;; *) ml_tier="auto" ;; esac
 	ml_escalate="$(sanitize_val "$ml_escalate")"
-	case "$ml_escalate" in gray_only|mid_and_gray|never) ;; *) ml_escalate="gray_only" ;; esac
+	case "$ml_escalate" in auto|"") ml_escalate="gray_only" ;; gray_only|mid_and_gray|never) ;; *) ml_escalate="gray_only" ;; esac
 	ml_block_scope="$(sanitize_val "$ml_block_scope")"
 	case "$ml_block_scope" in flow|ip) ;; *) ml_block_scope="flow" ;; esac
 	ml_sock="$(sanitize_val "$ml_sock")"
@@ -912,7 +924,11 @@ EOF
 	ml_er_rate="$(sanitize_float "$ml_er_rate" "0.05")"
 	ml_min_prob="$(sanitize_float "$ml_min_prob" "0.90")"
 	ml_min_margin="$(sanitize_float "$ml_min_margin" "0.25")"
-	ml_osr="$(sanitize_float "$ml_osr" "2.50")"
+	if [ "$ml_osr" = "auto" ] || [ -z "$ml_osr" ]; then
+		ml_osr="2.50"
+	else
+		ml_osr="$(sanitize_float "$ml_osr" "2.50")"
+	fi
 	ml_qwm="$(sanitize_float "$ml_qwm" "0.75")"
 
 	cat >> "$CFG_FILE" <<EOF
@@ -1019,7 +1035,21 @@ validate() {
 
 io_audit_fingerprint() {
 	[ -f "$1" ] || { echo ""; return 0; }
-	awk '/^(io|audit):/{s=1;print;next} /^[^ ]/{s=0} s{print}' "$1" | sha256sum 2>/dev/null | awk '{print $1}'
+	local mem_cfg=""
+	mem_cfg="$(uci -q get opengfw.main.mem_limit 2>/dev/null || echo auto)"
+	{
+		# Exclude hot-reloadable audit fields (log_enforced_blocks, block_log_interval)
+		# and include startup-only mem_limit (GOMEMLIMIT env) in the restart fingerprint.
+		awk '
+			/^(io|audit):/ { s=1; print; next }
+			/^[^ ]/ { s=0 }
+			s {
+				if ($0 ~ /^[[:space:]]+(log_enforced_blocks|block_log_interval):/) next
+				print
+			}
+		' "$1"
+		printf 'mem_limit=%s\n' "$(compute_gomemlimit "$mem_cfg")"
+	} | sha256sum 2>/dev/null | awk '{print $1}'
 }
 
 ensure_kernel_modules() {
@@ -1090,6 +1120,30 @@ stop_service() {
 			for tbl in opengfw_dpi opengfw_block opengfw_pbr; do
 				nft delete table inet "$tbl" 2>/dev/null || true
 			done
+		else
+			for bin in iptables ip6tables; do
+				command -v "$bin" >/dev/null 2>&1 || continue
+				for hook in PREROUTING FORWARD INPUT; do
+					"$bin" -t mangle -D "$hook" -j OPENGFW_DPI 2>/dev/null || true
+					"$bin" -t mangle -D "$hook" -j OPENGFW_DPI_POST 2>/dev/null || true
+					"$bin" -t filter -D "$hook" -j OPENGFW_DPI 2>/dev/null || true
+					"$bin" -t filter -D "$hook" -j OPENGFW_DPI_POST 2>/dev/null || true
+				done
+				"$bin" -t mangle -D PREROUTING -j OGFW_PBR 2>/dev/null || true
+				"$bin" -t filter -D FORWARD -j OPENGFW_BLOCK 2>/dev/null || true
+				"$bin" -t filter -D FORWARD -j OPENGFW_DPI_FWD 2>/dev/null || true
+				"$bin" -t filter -D INPUT -j OPENGFW_DPI_IN 2>/dev/null || true
+				"$bin" -t filter -D OUTPUT -j OPENGFW_DPI_OUT 2>/dev/null || true
+				"$bin" -t filter -D OUTPUT -j OPENGFW_DPI_OUT_POST 2>/dev/null || true
+				"$bin" -t filter -D OUTPUT -j OPENGFW_DNS_OUT 2>/dev/null || true
+				"$bin" -t filter -D OUTPUT -j OPENGFW_DNS_POST 2>/dev/null || true
+				for ch in OPENGFW_DPI OPENGFW_DPI_POST OPENGFW_DPI_OUT OPENGFW_DPI_OUT_POST OPENGFW_DPI_FWD OPENGFW_DPI_IN OPENGFW_DNS_OUT OPENGFW_DNS_POST OPENGFW_BLOCK OGFW_PBR; do
+					"$bin" -t mangle -F "$ch" 2>/dev/null || true
+					"$bin" -t mangle -X "$ch" 2>/dev/null || true
+					"$bin" -t filter -F "$ch" 2>/dev/null || true
+					"$bin" -t filter -X "$ch" 2>/dev/null || true
+				done
+			done
 		fi
 		[ -S "/var/run/opengfw.sock" ] && rm -f "/var/run/opengfw.sock" 2>/dev/null || true
 	fi
@@ -1123,5 +1177,5 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "opengfw"
+	procd_add_reload_trigger "opengfw" "firewall"
 }

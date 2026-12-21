@@ -47,6 +47,8 @@ type Bridge struct {
 	streamChs [2]chan streamJob
 	stopCh    chan struct{}
 	closeOnce sync.Once
+	lifeMu    sync.Mutex
+	closed    bool
 	wg        sync.WaitGroup
 	started   atomic.Bool
 
@@ -257,9 +259,12 @@ func (b *Bridge) ModifyConfig(fn func(*config.MLConfig)) config.MLConfig {
 // so escalated M2 neural inferences never head-of-line block other flows while preserving
 // strict per-flow FIFO window ordering.
 func (b *Bridge) Start(ctx context.Context) {
-	if !b.started.CompareAndSwap(false, true) {
+	b.lifeMu.Lock()
+	if b.closed || b.started.Load() {
+		b.lifeMu.Unlock()
 		return
 	}
+	b.started.Store(true)
 	for w := 0; w < len(b.streamChs); w++ {
 		ch := b.streamChs[w]
 		b.wg.Add(1)
@@ -290,16 +295,25 @@ func (b *Bridge) Start(ctx context.Context) {
 			}
 		}(ch)
 	}
+	b.lifeMu.Unlock()
 }
 
 // Close gracefully and idempotently stops background streaming workers.
 func (b *Bridge) Close() {
-	b.closeOnce.Do(func() {
-		close(b.stopCh)
-	})
-	if b.started.Load() {
+	b.lifeMu.Lock()
+	if !b.closed {
+		b.closed = true
+		b.closeOnce.Do(func() {
+			close(b.stopCh)
+		})
+	}
+	wait := b.started.Load()
+	b.lifeMu.Unlock()
+	if wait {
 		b.wg.Wait()
+		b.lifeMu.Lock()
 		b.started.Store(false)
+		b.lifeMu.Unlock()
 	}
 }
 
@@ -573,7 +587,7 @@ func (b *Bridge) executeRequest(req pkgml.FlowRequest, timeout time.Duration) pk
 				if pred.ModelVersion != "" {
 					b.modelVersion.Store(pred.ModelVersion)
 				}
-				if b.updateBackendState(pred.BackendFlags) {
+				if b.updateBackendState(pred.BackendFlags, pred.AbstainReason) {
 					pred.Degraded = true
 					pred.BackendFlags |= (1 << 4)
 				}
@@ -681,16 +695,24 @@ func (b *Bridge) applyAbstainAndOSRGuards(pred pkgml.Prediction, cfg config.MLCo
 	if isNonFinite32(pred.OSRDistance) {
 		pred.OSRDistance = 0
 	}
-	if pred.Status == pkgml.StatusNovel || (pred.OSRDistance >= float32(cfg.OSRThreshold) && pred.Status != pkgml.StatusClassified) {
+	// Only promote to StatusNovel when the sidecar actually ran a neural embedding tier (>=M2)
+	// backed by loaded OSR centroids (BackendFlags bit 3) and probability fell below MinProb.
+	// M1-only / uncalibrated fallback predictions must remain StatusAbstain, never false-novel.
+	hasOSR := (pred.BackendFlags & (1 << 3)) != 0
+	canPromoteOSR := hasOSR && pred.ActiveTier != pkgml.TierM1 && pred.OSRDistance > 0 && pred.OSRDistance >= float32(cfg.OSRThreshold)
+	if pred.Status == pkgml.StatusNovel || (canPromoteOSR && pred.Prob < float32(cfg.MinProb) && pred.Status != pkgml.StatusClassified) {
 		pred.Status = pkgml.StatusNovel
 		pred.Family = pkgml.FamilyUnknown
 		pred.FamilyName = pkgml.FamilyUnknown.String()
 		pred.Top2Family = pkgml.FamilyUnknown
+		if pred.AbstainReason == "" {
+			pred.AbstainReason = "osr_distance_exceeded"
+		}
 		return pred
 	}
 	if pred.Status == pkgml.StatusClassified {
 		if pred.Prob < float32(cfg.MinProb) {
-			if pred.OSRDistance >= float32(cfg.OSRThreshold) {
+			if canPromoteOSR {
 				pred.Status = pkgml.StatusNovel
 				pred.AbstainReason = "osr_distance_exceeded"
 			} else {
@@ -869,10 +891,16 @@ func evaluateBuiltinM1(req pkgml.FlowRequest) pkgml.Prediction {
 	return pred
 }
 
-func (b *Bridge) updateBackendState(flags uint8) bool {
+func (b *Bridge) updateBackendState(flags uint8, abstainReason string) bool {
 	hasLGB := (flags & (1 << 1)) != 0
 	hasONNX := (flags & (1 << 2)) != 0
 	degraded := (flags & (1 << 4)) != 0
+	if abstainReason == "unverified_model_abstain" && !hasLGB && !hasONNX {
+		b.backendName.Store("sidecar-abstain-only")
+		b.degradedFlag.Store(true)
+		b.degradedReason.Store("unverified_model_abstain")
+		return true
+	}
 	switch {
 	case hasLGB && hasONNX:
 		b.backendName.Store("lightgbm+onnxruntime")

@@ -4,5 +4,6 @@
 #   203.0.113.10           (IPv4/IPv6 or CIDR matching source or destination)
 #   src:192.168.1.99       (block source LAN client IP/CIDR)
 #   dst:198.51.100.0/24    (block destination IP/CIDR)
+#   mac:aa:bb:cc:dd:ee:ff  (block Layer-2 MAC across IPv4 + rotating SLAAC IPv6)
 #   *.blocked.example.com  (domain suffix / wildcard)
 #   full:bad.example.com   (exact domain match only)

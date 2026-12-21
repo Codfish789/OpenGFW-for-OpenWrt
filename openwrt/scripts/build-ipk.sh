@@ -31,6 +31,15 @@ validate_version() {
 	fi
 }
 
+calc_installed_size() {
+	local dir="$1"
+	if du -sb "$dir" >/dev/null 2>&1; then
+		du -sb "$dir" | awk '{print $1}'
+	else
+		find "$dir" -type f -exec wc -c {} + 2>/dev/null | awk 'END { print ($1 + 0) }'
+	fi
+}
+
 pack_tar_gz() {
 	local src_dir="$1"
 	local out_file="$2"
@@ -74,6 +83,7 @@ build_opengfw_ipk() {
 	mkdir -p "$data/usr/bin" "$data/etc/config" "$data/etc/init.d" \
 		"$data/etc/hotplug.d/iface" "$data/etc/hotplug.d/firewall" \
 		"$data/usr/libexec/opengfw" "$data/etc/opengfw" \
+		"$data/usr/share/doc/opengfw" \
 		"$ctrl" "$pkg"
 
 	cp "$bin_path" "${data}/usr/bin/opengfwd"
@@ -103,8 +113,13 @@ build_opengfw_ipk() {
 	cp "${REPO_ROOT}/openwrt/opengfw/files/blacklist.txt" "${data}/etc/opengfw/blacklist.txt"
 	chmod 0644 "${data}/etc/opengfw/blacklist.txt"
 
+	if [ -f "${REPO_ROOT}/LICENSE" ]; then
+		cp "${REPO_ROOT}/LICENSE" "${data}/usr/share/doc/opengfw/LICENSE"
+		chmod 0644 "${data}/usr/share/doc/opengfw/LICENSE"
+	fi
+
 	local installed_size
-	installed_size="$(du -sk "$data" | awk '{print $1}')"
+	installed_size="$(calc_installed_size "$data")"
 
 	cat > "${ctrl}/control" <<EOF
 Package: opengfw
@@ -126,6 +141,7 @@ EOF
 /etc/opengfw/blacklist.txt
 /etc/opengfw/webhook.url
 /etc/opengfw/webhook.secret
+/etc/opengfw/ml_local_benign.list
 EOF
 
 	cat > "${ctrl}/postinst" <<'EOF'
@@ -175,6 +191,7 @@ build_luci_ipk() {
 		"$data/usr/share/luci/menu.d" \
 		"$data/usr/share/rpcd/acl.d" \
 		"$data/usr/share/istore/apps" \
+		"$data/usr/share/doc/luci-app-opengfw" \
 		"$ctrl" "$pkg"
 
 	cp "${REPO_ROOT}/openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/"*.js \
@@ -211,19 +228,30 @@ build_luci_ipk() {
 			lmo_built=1
 		fi
 	fi
-	if [ "$lmo_built" -eq 0 ] && command -v po2lmo >/dev/null 2>&1 && [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/po/zh_Hans/opengfw.po" ]; then
-		if po2lmo "${REPO_ROOT}/openwrt/luci-app-opengfw/po/zh_Hans/opengfw.po" \
-			"${data}/usr/lib/lua/luci/i18n/opengfw.zh-cn.lmo" 2>/dev/null; then
-			lmo_built=1
-		fi
+	if [ "$lmo_built" -eq 0 ] && command -v po2lmo >/dev/null 2>&1; then
+		for pair in "zh_Hans:zh-cn" "zh_Hant:zh-tw" "ja:ja"; do
+			po_lang="${pair%%:*}"
+			lmo_lang="${pair#*:}"
+			if [ -f "${REPO_ROOT}/openwrt/luci-app-opengfw/po/${po_lang}/opengfw.po" ]; then
+				if po2lmo "${REPO_ROOT}/openwrt/luci-app-opengfw/po/${po_lang}/opengfw.po" \
+					"${data}/usr/lib/lua/luci/i18n/opengfw.${lmo_lang}.lmo" 2>/dev/null; then
+					lmo_built=1
+				fi
+			fi
+		done
 	fi
 	if [ "$lmo_built" -eq 0 ]; then
 		echo "error: failed to compile or copy LuCI .lmo translations" >&2
 		exit 1
 	fi
 
+	if [ -f "${REPO_ROOT}/LICENSE" ]; then
+		cp "${REPO_ROOT}/LICENSE" "${data}/usr/share/doc/luci-app-opengfw/LICENSE"
+		chmod 0644 "${data}/usr/share/doc/luci-app-opengfw/LICENSE"
+	fi
+
 	local installed_size
-	installed_size="$(du -sk "$data" | awk '{print $1}')"
+	installed_size="$(calc_installed_size "$data")"
 
 	cat > "${ctrl}/control" <<EOF
 Package: luci-app-opengfw
@@ -282,7 +310,8 @@ build_opengfw_ml_ipk() {
 	local data="${tmp}/data"
 	local ctrl="${tmp}/control"
 	local pkg="${tmp}/pkg"
-	mkdir -p "$data/usr/bin" "$data/etc/init.d" "$data/etc/opengfw/models" "$ctrl" "$pkg"
+	mkdir -p "$data/usr/bin" "$data/etc/init.d" "$data/etc/opengfw/models" \
+		"$data/usr/share/doc/opengfw-ml" "$ctrl" "$pkg"
 
 	cp "$bin_path" "${data}/usr/bin/opengfw-ml"
 	chmod 0755 "${data}/usr/bin/opengfw-ml"
@@ -299,8 +328,13 @@ build_opengfw_ml_ipk() {
 		chmod 0644 "${data}/etc/opengfw/models/opengfw_ml_pub.pem"
 	fi
 
+	if [ -f "${REPO_ROOT}/LICENSE" ]; then
+		cp "${REPO_ROOT}/LICENSE" "${data}/usr/share/doc/opengfw-ml/LICENSE"
+		chmod 0644 "${data}/usr/share/doc/opengfw-ml/LICENSE"
+	fi
+
 	local installed_size
-	installed_size="$(du -sk "$data" | awk '{print $1}')"
+	installed_size="$(calc_installed_size "$data")"
 
 	cat > "${ctrl}/control" <<EOF
 Package: opengfw-ml
@@ -318,7 +352,6 @@ EOF
 	cat > "${ctrl}/conffiles" <<'EOF'
 /etc/opengfw/models/opengfw_model.ogml2
 /etc/opengfw/models/opengfw_ml_pub.pem
-/etc/opengfw/ml_local_benign.list
 EOF
 
 	cat > "${ctrl}/postinst" <<'EOF'

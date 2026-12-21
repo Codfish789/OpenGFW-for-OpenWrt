@@ -84,7 +84,7 @@ Navigate to **Services → OpenGFW** in LuCI. Pages follow the four-layer pipeli
    - **Hot Reload**, **Restart**, **Stop**, **Environment Doctor**, ML status panel, and core settings (`enabled`, `mode`, `hook_mode`, `firewall_backend`, `rst`, `enable_dns_snoop`).
 2. **Layer 0 · Access Lists**
    - Global Whitelist and Blacklist evaluated before all DPI layers.
-   - Quick-add bar (`auto`, `src`, `dst`, `domain`), structured UCI tables, Layer-3 runtime auto-added IP manager (promote to permanent or remove), and bulk editors for `/etc/opengfw/whitelist.txt` and `/etc/opengfw/blacklist.txt` with automatic rollback on invalid syntax.
+   - Quick-add bar (`auto`, `src`, `dst`, `domain`, `mac` for dual-stack IPv4 + rotating SLAAC IPv6 devices), structured UCI tables, Layer-3 runtime auto-added IP manager (promote to permanent or remove), and bulk editors for `/etc/opengfw/whitelist.txt` and `/etc/opengfw/blacklist.txt` with automatic rollback on invalid syntax.
 3. **Layer 1 · Protocol Detection**
    - Lists protocol analyzers. Each defaults to **Delegate to Layer 2**; individual protocols can be overridden (`Audit Only`, `Allow`, `Block`, `Route`) or configured with Strict-mode suspect heuristics.
 4. **Layer 2 · Classifier & GeoIP**

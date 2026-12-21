@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
@@ -53,7 +54,7 @@ var defaultSharedCDNCIDRs = []string{
 	"2a04:4e40::/32", "2a04:4e42::/32", "2606:50c0::/32",
 }
 
-var privateNets []*net.IPNet
+var privateIPSet *IPSet
 
 func init() {
 	cidrs := []string{
@@ -62,12 +63,8 @@ func init() {
 		"224.0.0.0/4", "240.0.0.0/4",
 		"::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
 	}
-	for _, c := range cidrs {
-		_, ipNet, err := net.ParseCIDR(c)
-		if err == nil {
-			privateNets = append(privateNets, ipNet)
-		}
-	}
+	s, _ := NewIPSet(cidrs)
+	privateIPSet = s
 }
 
 type dnsDomainEntry struct {
@@ -152,21 +149,36 @@ type dnsTunnelEntry struct {
 	lastTouch  time.Time
 }
 
+// hubRuntimeCfg holds immutable reloadable scalar/string hot-path settings read
+// lock-free via atomic.Pointer so CommitConfigReload never races with live packet workers.
+type hubRuntimeCfg struct {
+	warmupGrace        time.Duration
+	upstreamDNS        string
+	dnsMinTTL          time.Duration
+	dnsMaxTTL          time.Duration
+	dnsCacheMaxEntries int
+	portHopWindow      time.Duration
+	portHopThreshold   int
+	portHopMaxTracked  int
+}
+
 // Hub implements pkg/intel.Hub with strict memory bounds, concurrency caps,
 // startup warmup grace, offline IP/Domain lists, V2Ray geoip/geosite databases,
 // and runtime dynamic IP blocklisting.
 type Hub struct {
 	cfg           config.IntelConfig
+	rtCfg         atomic.Pointer[hubRuntimeCfg]
 	startedAt     time.Time
 	protectedDial DialFunc
 	resolver      *net.Resolver
-	cdnNets       []*net.IPNet
+	cdnSet        *IPSet
 	ifaceMu        sync.RWMutex
 	localIfaceIPs  map[string]struct{}  // router's own interface IPs (protected from blacklist_src lockout)
 	localIfaceMACs map[[6]byte]struct{} // router's own interface MACs (protected from blacklist MAC lockout)
 	neighMu          sync.RWMutex
 	ipToMAC          map[string]ipMACEntry
 	neighLastRefresh time.Time
+	neighRefreshing  atomic.Bool
 	verifySem     chan struct{}       // caps concurrent upstream SNI/PTR lookups
 	lookupSem     chan struct{}       // isolated concurrency cap for policy lookup() calls
 
@@ -276,14 +288,36 @@ func buildIntelResolver(cfg config.IntelConfig, protectedDial DialFunc) *net.Res
 	}
 }
 
-func buildCDNNets(extra []string) []*net.IPNet {
-	cdnNets := make([]*net.IPNet, 0, len(defaultSharedCDNCIDRs)+len(extra))
-	for _, c := range append(append([]string{}, defaultSharedCDNCIDRs...), extra...) {
-		if _, ipNet, err := net.ParseCIDR(c); err == nil {
-			cdnNets = append(cdnNets, ipNet)
-		}
+func buildCDNSet(extra []string) *IPSet {
+	s := &IPSet{}
+	for _, c := range defaultSharedCDNCIDRs {
+		_ = s.Add(c)
 	}
-	return cdnNets
+	for _, c := range extra {
+		_ = s.Add(c)
+	}
+	s.Finalize()
+	return s
+}
+
+func makeHubRuntimeCfg(cfg config.IntelConfig) *hubRuntimeCfg {
+	return &hubRuntimeCfg{
+		warmupGrace:        cfg.WarmupGrace,
+		upstreamDNS:        strings.TrimSpace(cfg.UpstreamDNS),
+		dnsMinTTL:          cfg.DNSMinTTL,
+		dnsMaxTTL:          cfg.DNSMaxTTL,
+		dnsCacheMaxEntries: cfg.DNSCacheMaxEntries,
+		portHopWindow:      cfg.PortHopWindow,
+		portHopThreshold:   cfg.PortHopThreshold,
+		portHopMaxTracked:  cfg.PortHopMaxTracked,
+	}
+}
+
+func (h *Hub) runtimeCfg() *hubRuntimeCfg {
+	if p := h.rtCfg.Load(); p != nil {
+		return p
+	}
+	return makeHubRuntimeCfg(h.cfg)
 }
 
 // NewHub constructs a bounded cross-layer intelligence hub and eagerly loads configured lists and Geo databases.
@@ -321,7 +355,7 @@ func NewHubDeferred(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		cfg.PortHopMaxTracked = 4096
 	}
 
-	cdnNets := buildCDNNets(cfg.SharedCDNCIDRs)
+	cdnSet := buildCDNSet(cfg.SharedCDNCIDRs)
 	res := buildIntelResolver(cfg, protectedDial)
 
 	h := &Hub{
@@ -329,7 +363,7 @@ func NewHubDeferred(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		startedAt:        time.Now(),
 		protectedDial:    protectedDial,
 		resolver:         res,
-		cdnNets:          cdnNets,
+		cdnSet:           cdnSet,
 		localIfaceIPs:    discoverLocalInterfaceIPs(),
 		localIfaceMACs:   discoverLocalInterfaceMACs(),
 		ipToMAC:          make(map[string]ipMACEntry, 64),
@@ -365,6 +399,7 @@ func NewHubDeferred(cfg config.IntelConfig, protectedDial DialFunc) *Hub {
 		udpSockTrackers:  make(map[string]*fanoutTracker, 64),
 		p2pClients:       make(map[string]time.Time, 32),
 	}
+	h.rtCfg.Store(makeHubRuntimeCfg(cfg))
 	return h
 }
 
@@ -645,8 +680,9 @@ func (h *Hub) CommitConfigReload(snap *ReloadSnapshot) {
 	h.cfg.EnableUpstreamVerify = snap.cfg.EnableUpstreamVerify
 	h.cfg.UpstreamDNS = strings.TrimSpace(snap.cfg.UpstreamDNS)
 	h.cfg.SharedCDNCIDRs = append([]string(nil), snap.cfg.SharedCDNCIDRs...)
-	h.cdnNets = buildCDNNets(h.cfg.SharedCDNCIDRs)
+	h.cdnSet = buildCDNSet(h.cfg.SharedCDNCIDRs)
 	h.resolver = buildIntelResolver(h.cfg, h.protectedDial)
+	h.rtCfg.Store(makeHubRuntimeCfg(h.cfg))
 	h.listMu.Unlock()
 
 	h.geoLookupMu.Lock()
@@ -1139,10 +1175,11 @@ func (h *Hub) RegisterDomainList(name string, trie *DomainTrie) {
 }
 
 func (h *Hub) InWarmup() bool {
-	if h.cfg.WarmupGrace <= 0 {
+	grace := h.runtimeCfg().warmupGrace
+	if grace <= 0 {
 		return false
 	}
-	return time.Since(h.startedAt) < h.cfg.WarmupGrace
+	return time.Since(h.startedAt) < grace
 }
 
 func (h *Hub) DNSCacheSize() int {
@@ -1210,7 +1247,7 @@ func (h *Hub) IsTrustedDNSResolver(ip net.IP) bool {
 	if ok {
 		return true
 	}
-	if up := strings.TrimSpace(h.cfg.UpstreamDNS); up != "" {
+	if up := h.runtimeCfg().upstreamDNS; up != "" {
 		host := up
 		if parsedHost, _, err := net.SplitHostPort(up); err == nil {
 			host = parsedHost
@@ -1243,12 +1280,13 @@ func (h *Hub) RecordDNSObservation(obs pkgintel.DNSObservation) {
 	if dom == "" || len(obs.IPs) == 0 {
 		return
 	}
+	rc := h.runtimeCfg()
 	ttl := obs.TTL
-	if ttl < h.cfg.DNSMinTTL {
-		ttl = h.cfg.DNSMinTTL
+	if ttl < rc.dnsMinTTL {
+		ttl = rc.dnsMinTTL
 	}
-	if ttl > h.cfg.DNSMaxTTL {
-		ttl = h.cfg.DNSMaxTTL
+	if ttl > rc.dnsMaxTTL {
+		ttl = rc.dnsMaxTTL
 	}
 	now := time.Now()
 	exp := now.Add(ttl)
@@ -1265,13 +1303,13 @@ func (h *Hub) RecordDNSObservation(obs pkgintel.DNSObservation) {
 	h.dnsMu.Lock()
 	defer h.dnsMu.Unlock()
 
-	if len(h.ipIndex) >= h.cfg.DNSCacheMaxEntries {
-		h.evictDNSEntriesLocked(now)
+	if len(h.ipIndex) >= rc.dnsCacheMaxEntries {
+		h.evictDNSEntriesLocked(now, rc.dnsCacheMaxEntries)
 	}
 	// Partition untrusted DNS quota (at most 25% of cache capacity) so untrusted floods
 	// can never crowd out trusted local resolver records.
 	if !obs.Trusted {
-		untrustedCap := h.cfg.DNSCacheMaxEntries / 4
+		untrustedCap := rc.dnsCacheMaxEntries / 4
 		if untrustedCap < 64 {
 			untrustedCap = 64
 		}
@@ -1382,7 +1420,7 @@ func (h *Hub) evictUntrustedOnlyLocked(now time.Time, maxRemove int) {
 	}
 }
 
-func (h *Hub) evictDNSEntriesLocked(now time.Time) {
+func (h *Hub) evictDNSEntriesLocked(now time.Time, maxEntries int) {
 	// Pass 1: prune expired entries.
 	for ip, rec := range h.ipIndex {
 		for dom, ent := range rec.domains {
@@ -1394,7 +1432,7 @@ func (h *Hub) evictDNSEntriesLocked(now time.Time) {
 			delete(h.ipIndex, ip)
 		}
 	}
-	limit := (h.cfg.DNSCacheMaxEntries * 85) / 100
+	limit := (maxEntries * 85) / 100
 	if len(h.ipIndex) < limit {
 		return
 	}
@@ -1733,6 +1771,16 @@ func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool)
 		return entry, true
 	}
 
+	// Check resolver availability BEFORE acquiring verifySem / verifyInflight so a
+	// concurrent reload disabling upstream verification never leaks semaphore slots.
+	h.listMu.RLock()
+	res := h.resolver
+	timeout := h.cfg.VerifyTimeout
+	h.listMu.RUnlock()
+	if res == nil {
+		return nil, false
+	}
+
 	// Non-blocking async singleflight upstream DNS resolution:
 	// NEVER stall a DPI worker goroutine on 500ms+ network I/O (which would overflow
 	// w.ch and cause fail-open blindness on unrelated flows). By the time ServerHello
@@ -1754,14 +1802,6 @@ func (h *Hub) resolveVerifyEntry(dom string, now time.Time) (*verifyEntry, bool)
 		return nil, false
 	}
 	h.verifyMu.Unlock()
-
-	h.listMu.RLock()
-	res := h.resolver
-	timeout := h.cfg.VerifyTimeout
-	h.listMu.RUnlock()
-	if res == nil {
-		return nil, false
-	}
 
 	go func(targetDom string, r *net.Resolver, to time.Duration) {
 		defer func() {
@@ -2017,19 +2057,20 @@ func (h *Hub) RecordUDPPort(srcIP, dstIP net.IP, dstPort uint16, now time.Time) 
 	if now.IsZero() {
 		now = time.Now()
 	}
+	rc := h.runtimeCfg()
 	key := srcIP.String() + "->" + dstIP.String()
-	cutoff := now.Add(-h.cfg.PortHopWindow)
+	cutoff := now.Add(-rc.portHopWindow)
 
 	h.hopMu.Lock()
 	defer h.hopMu.Unlock()
 
-	if len(h.hopTrackers) >= h.cfg.PortHopMaxTracked {
+	if len(h.hopTrackers) >= rc.portHopMaxTracked {
 		for k, tr := range h.hopTrackers {
 			if tr.lastTouch.Before(cutoff) {
 				delete(h.hopTrackers, k)
 			}
 		}
-		if len(h.hopTrackers) >= h.cfg.PortHopMaxTracked {
+		if len(h.hopTrackers) >= rc.portHopMaxTracked {
 			dropped := 0
 			for k := range h.hopTrackers {
 				delete(h.hopTrackers, k)
@@ -2070,7 +2111,7 @@ func (h *Hub) RecordUDPPort(srcIP, dstIP net.IP, dstPort uint16, now time.Time) 
 	}
 	tr.obs = kept
 	distinct := len(tr.obs)
-	return distinct, distinct >= h.cfg.PortHopThreshold
+	return distinct, distinct >= rc.portHopThreshold
 }
 
 // RecordHTTPSplitStream correlates paired streaming GET + POST connections to the same
@@ -2371,12 +2412,12 @@ func isSharedCDNSuffix(dom string) bool {
 	return false
 }
 
-type cloudProviderNet struct {
+type cloudProviderSet struct {
 	provider string
-	net      *net.IPNet
+	set      *IPSet
 }
 
-var majorCloudProviders []cloudProviderNet
+var majorCloudProviders []cloudProviderSet
 
 func init() {
 	spec := []struct {
@@ -2430,10 +2471,9 @@ func init() {
 		}},
 	}
 	for _, s := range spec {
-		for _, c := range s.cidrs {
-			if _, ipNet, err := net.ParseCIDR(c); err == nil {
-				majorCloudProviders = append(majorCloudProviders, cloudProviderNet{provider: s.name, net: ipNet})
-			}
+		ipSet, _ := NewIPSet(s.cidrs)
+		if ipSet != nil {
+			majorCloudProviders = append(majorCloudProviders, cloudProviderSet{provider: s.name, set: ipSet})
 		}
 	}
 }
@@ -2443,7 +2483,7 @@ func (h *Hub) cloudProviderForIP(ip net.IP) string {
 		return ""
 	}
 	for _, entry := range majorCloudProviders {
-		if entry.net.Contains(ip) {
+		if entry.set.Contains(ip) {
 			return entry.provider
 		}
 	}
@@ -2465,13 +2505,11 @@ func (h *Hub) IsKnownCDN(ip net.IP) bool {
 		return false
 	}
 	h.listMu.RLock()
-	cdnNets := h.cdnNets
+	cdnSet := h.cdnSet
 	geoDB := h.geoIP
 	h.listMu.RUnlock()
-	for _, n := range cdnNets {
-		if n.Contains(ip) {
-			return true
-		}
+	if cdnSet != nil && cdnSet.Contains(ip) {
+		return true
 	}
 	if geoDB != nil {
 		for _, code := range []string{"cloudflare", "fastly", "cloudfront"} {
@@ -2517,7 +2555,7 @@ func (h *Hub) IsTrustedMajorProvider(ip net.IP, _ string) (bool, string) {
 		return false, ""
 	}
 	for _, entry := range majorCloudProviders {
-		if entry.net.Contains(ip) {
+		if entry.set.Contains(ip) {
 			return true, entry.provider
 		}
 	}
@@ -2543,12 +2581,7 @@ func (h *Hub) IsPrivateOrLocal(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	for _, n := range privateNets {
-		if n.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return privateIPSet.Contains(ip)
 }
 
 // IsDomesticCN reports whether ip belongs to Mainland China.
@@ -2657,12 +2690,15 @@ func (h *Hub) isRouterLocalIP(ip net.IP) bool {
 }
 
 func (h *Hub) refreshLocalInterfaceIPs() {
-	fresh := discoverLocalInterfaceIPs()
-	if len(fresh) == 0 {
-		return
-	}
+	freshIPs := discoverLocalInterfaceIPs()
+	freshMACs := discoverLocalInterfaceMACs()
 	h.ifaceMu.Lock()
-	h.localIfaceIPs = fresh
+	if len(freshIPs) > 0 {
+		h.localIfaceIPs = freshIPs
+	}
+	if len(freshMACs) > 0 {
+		h.localIfaceMACs = freshMACs
+	}
 	h.ifaceMu.Unlock()
 }
 
@@ -2707,13 +2743,33 @@ func (h *Hub) SweepExpired(now time.Time) {
 	h.refreshLocalInterfaceIPs()
 
 	h.autoListMu.Lock()
+	var wlExpiredRemoved bool
 	if h.autoWhitelist != nil {
-		h.autoWhitelist.sweepExpired(now)
+		wlExpiredRemoved = h.autoWhitelist.sweepExpired(now)
 	}
 	if h.autoBlacklist != nil {
-		h.autoBlacklist.sweepExpired(now)
+		_ = h.autoBlacklist.sweepExpired(now)
 	}
 	h.autoListMu.Unlock()
+	if wlExpiredRemoved {
+		h.notifyWhitelistChange()
+	}
+
+	h.p2pClientsMu.Lock()
+	for k, exp := range h.p2pClients {
+		if now.After(exp) {
+			delete(h.p2pClients, k)
+		}
+	}
+	h.p2pClientsMu.Unlock()
+
+	h.neighMu.Lock()
+	for k, ent := range h.ipToMAC {
+		if now.After(ent.expiresAt) {
+			delete(h.ipToMAC, k)
+		}
+	}
+	h.neighMu.Unlock()
 
 	h.dnsMu.Lock()
 	for ipKey, rec := range h.ipIndex {
@@ -2757,7 +2813,7 @@ func (h *Hub) SweepExpired(now time.Time) {
 	}
 	h.lookupMu.Unlock()
 
-	hopCutoff := now.Add(-h.cfg.PortHopWindow)
+	hopCutoff := now.Add(-h.runtimeCfg().portHopWindow)
 	h.hopMu.Lock()
 	for k, tr := range h.hopTrackers {
 		if tr.lastTouch.Before(hopCutoff) {

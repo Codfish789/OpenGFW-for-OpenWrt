@@ -13,6 +13,7 @@
 #include "osr_prototypes.hpp"
 #include "protocol.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -70,11 +71,19 @@ struct SidecarConfig {
     bool osr_threshold_explicit    = false;
     ogml::ExplainMode explain_mode = ogml::ExplainMode::NonBenign;
     bool abstain_only              = false;
+    bool require_verified          = false;
     float min_prob                 = 0.90f;
     float min_margin               = 0.25f;
     float osr_threshold            = 2.50f;
     int   pin_cpu_start            = 2;
     int   pin_cpu_end              = 3;
+
+    // CLI defaults snapshot preserved so SIGHUP reload resets activated.json-derived
+    // fields cleanly when a newly activated bundle omits optional metadata keys.
+    std::string cli_model_version  = "opengfw-ml-v2.1-m2";
+    std::string cli_escalate_policy = "gray_only";
+    ogml::ActiveTier cli_active_tier = ogml::ActiveTier::M2;
+    float cli_osr_threshold        = 2.50f;
 };
 
 // Bounded, RFC 8259-compliant JSON string literal scanner supporting \uXXXX escapes
@@ -273,6 +282,13 @@ bool apply_activated_json(SidecarConfig& cfg) {
                   << fp << "' want '" << ogml::kExpectedExtractorFP << "'\n";
         return false;
     }
+    if (cfg.require_verified) {
+        const auto ver = extract_json_scalar(raw, "verified_ed25519", false);
+        if (ver != "true") {
+            std::cerr << "[opengfw-ml] error: activated.json lacks verified_ed25519=true under --require-verified\n";
+            return false;
+        }
+    }
 
     auto assign_artifact = [&](const char* key, std::string& dst) -> bool {
         auto v = extract_json_string(raw, key);
@@ -303,7 +319,7 @@ bool apply_activated_json(SidecarConfig& cfg) {
     if (!cfg.osr_threshold_explicit) {
         if (auto v = extract_json_scalar(raw, "osr_threshold", false); !v.empty()) {
             float parsed = safe_stof(v, -1.0f);
-            if (parsed >= 0.5f && parsed <= 10.0f) {
+            if (parsed >= 0.5f && parsed <= 20.0f) {
                 cfg.osr_threshold = parsed;
             }
         }
@@ -518,7 +534,9 @@ ogml::FlowResponseWire infer_single(
         *raw_family_out = resp.family_id;
     }
     float margin = resp.prob - resp.top2_prob;
-    resp.osr_distance = osr.compute_osr_distance(emb, resp.prob, margin);
+    // Only compute and expose centroid OSR distance when a real neural embedding was produced
+    // and OSR centroids are loaded; M1-only/fallback responses emit 0.0f to prevent false OSR promotion.
+    resp.osr_distance = has_real_embedding ? osr.compute_osr_distance(emb, resp.prob, margin) : 0.0f;
 
     if (has_real_embedding && resp.osr_distance > cfg.osr_threshold && resp.prob < cfg.min_prob) {
         resp.status = static_cast<uint8_t>(ogml::StatusCode::Novel);
@@ -556,6 +574,7 @@ SidecarConfig parse_args(int argc, char** argv) {
         if (a == "--socket") cfg.socket_path = next();
         else if (a == "--activated-json") cfg.activated_json = next();
         else if (a == "--abstain-only") cfg.abstain_only = true;
+        else if (a == "--require-verified") cfg.require_verified = true;
         else if (a == "--tcp-lgb") cfg.tcp_lgb_path = next();
         else if (a == "--udp-lgb") cfg.udp_lgb_path = next();
         else if (a == "--onnx") cfg.onnx_model_path = next();
@@ -580,13 +599,17 @@ SidecarConfig parse_args(int argc, char** argv) {
                 cfg.tier_auto = false;
                 cfg.active_tier = parse_tier_str(t, ogml::ActiveTier::M2);
             }
-        } else if (a == "--min-prob") cfg.min_prob = safe_stof(next(), cfg.min_prob);
-        else if (a == "--min-margin") cfg.min_margin = safe_stof(next(), cfg.min_margin);
+        } else if (a == "--min-prob") cfg.min_prob = std::clamp(safe_stof(next(), cfg.min_prob), 0.5f, 0.999f);
+        else if (a == "--min-margin") cfg.min_margin = std::clamp(safe_stof(next(), cfg.min_margin), 0.01f, 0.9f);
         else if (a == "--osr-threshold") {
-            cfg.osr_threshold = safe_stof(next(), cfg.osr_threshold);
+            cfg.osr_threshold = std::clamp(safe_stof(next(), cfg.osr_threshold), 0.5f, 20.0f);
             cfg.osr_threshold_explicit = true;
         }
     }
+    cfg.cli_model_version   = cfg.model_version;
+    cfg.cli_escalate_policy = cfg.escalate_policy;
+    cfg.cli_active_tier     = cfg.active_tier;
+    cfg.cli_osr_threshold   = cfg.osr_threshold;
     if (!cfg.activated_json.empty()) {
         if (!apply_activated_json(cfg)) {
             std::cerr << "[opengfw-ml] warn: invalid or incompatible activated.json; entering abstain-only mode\n";
@@ -839,19 +862,30 @@ int main(int argc, char** argv) {
     while (g_running.load()) {
         if (g_reload.exchange(false)) {
             SidecarConfig next_cfg = cfg;
-            // Clear stale artifact paths before reading activated.json so removed tiers never linger.
+            const bool was_abstain = cfg.abstain_only;
+            // Clear stale artifact paths and reset activated.json-derived metadata to CLI defaults
+            // before re-reading activated.json so removed tiers/settings never linger across reloads.
             if (!next_cfg.activated_json.empty()) {
                 next_cfg.tcp_lgb_path.clear();
                 next_cfg.udp_lgb_path.clear();
                 next_cfg.onnx_model_path.clear();
                 next_cfg.osr_centroids.clear();
+                next_cfg.model_version = next_cfg.cli_model_version;
+                if (!next_cfg.escalate_explicit) {
+                    next_cfg.escalate_policy = next_cfg.cli_escalate_policy;
+                }
+                if (next_cfg.tier_auto) {
+                    next_cfg.active_tier = next_cfg.cli_active_tier;
+                }
+                if (!next_cfg.osr_threshold_explicit) {
+                    next_cfg.osr_threshold = next_cfg.cli_osr_threshold;
+                }
                 if (!apply_activated_json(next_cfg)) {
                     std::cerr << "[opengfw-ml] warn: reload rejected (invalid activated.json); preserving previous models\n";
                     continue;
                 }
-                next_cfg.abstain_only = false;
             }
-            if (!next_cfg.abstain_only) {
+            if (!next_cfg.abstain_only || !next_cfg.activated_json.empty()) {
                 auto next_gbdt = std::make_unique<ogml::GBDTEngine>();
                 auto next_onnx = std::make_unique<ogml::ONNXEngine>();
                 auto next_osr  = std::make_unique<ogml::OSRPrototypeRegistry>();
@@ -871,10 +905,11 @@ int main(int argc, char** argv) {
                 }
                 const bool next_needs_onnx =
                     static_cast<uint8_t>(next_cfg.active_tier) >= static_cast<uint8_t>(ogml::ActiveTier::M2);
-                const bool lgb_acceptable = next_lgb_ok || !prev_had_lgb;
-                const bool onnx_acceptable = (!next_needs_onnx) || next_onnx_ok || !prev_had_onnx;
+                const bool lgb_acceptable = was_abstain ? next_lgb_ok : (next_lgb_ok || !prev_had_lgb);
+                const bool onnx_acceptable = (!next_needs_onnx) || (was_abstain ? next_onnx_ok : (next_onnx_ok || !prev_had_onnx));
 
                 if (lgb_acceptable && onnx_acceptable) {
+                    next_cfg.abstain_only = false;
                     std::unique_lock<std::shared_mutex> wlk(model_mu);
                     gbdt = std::move(next_gbdt);
                     onnx = std::move(next_onnx);

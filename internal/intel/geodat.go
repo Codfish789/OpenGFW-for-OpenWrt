@@ -860,7 +860,7 @@ func (db *GeoSiteDB) readTagPayloads(tag string) [][]byte {
 		return nil
 	}
 	defer f.Close()
-	if fi, stErr := f.Stat(); stErr != nil || fi.Size() != db.fileSize {
+	if fi, stErr := f.Stat(); stErr != nil || fi.Size() != db.fileSize || (!db.fileModTime.IsZero() && !fi.ModTime().Equal(db.fileModTime)) {
 		return nil
 	}
 	payloads := make([][]byte, 0, len(spans))

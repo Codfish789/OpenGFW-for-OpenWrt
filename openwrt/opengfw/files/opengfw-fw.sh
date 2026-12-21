@@ -9,6 +9,8 @@ TABLE_NAME="opengfw_guard"
 IPT_NAT_CHAIN="OPENGFW_DNS_REDIR"
 IPT_FWD_CHAIN="OPENGFW_GUARD_FWD"
 FW_LOCK_FILE="/var/lock/opengfw-fw.lock"
+WL_RAW_TMP=""
+trap 'if [ -n "${WL_RAW_TMP:-}" ]; then rm -f "$WL_RAW_TMP"; fi' EXIT
 
 has_nft() {
 	command -v nft >/dev/null 2>&1
@@ -41,9 +43,9 @@ filter_whitelist_tokens() {
 		no = split(parts[1], o, ".")
 		if (no != 4) return 0
 		for (i = 1; i <= 4; i++) {
-			if (o[i] !~ /^[0-9]{1,3}$/ || o[i] + 0 > 255) return 0
+			if (o[i] !~ /^[0-9]{1,3}$/ || o[i] ~ /^0[0-9]/ || o[i] + 0 > 255) return 0
 		}
-		if (np == 2 && (parts[2] !~ /^[0-9]{1,2}$/ || parts[2] + 0 > 32)) return 0
+		if (np == 2 && (parts[2] !~ /^[0-9]{1,2}$/ || parts[2] ~ /^0[0-9]/ || parts[2] + 0 > 32)) return 0
 		return 1
 	}
 	function valid_v6(s,    parts, np, addr, tmp, cc, g, ng, i, nonempty) {
@@ -80,8 +82,10 @@ filter_whitelist_tokens() {
 		return t
 	}
 	{
-		scope = $1
-		raw = $2
+		tab = index($0, "\t")
+		if (tab <= 0) next
+		scope = substr($0, 1, tab - 1)
+		raw = substr($0, tab + 1)
 		sub(/#.*/, "", raw)
 		gsub(/[ \t\r\n]/, "", raw)
 		if (raw == "") next
@@ -132,7 +136,7 @@ collect_whitelist_file() {
 		*..*) return 0 ;;
 	esac
 	[ -f "$wf" ] && [ ! -L "$wf" ] || return 0
-	awk '{print "auto\t" $0}' "$wf" >> "$WL_RAW_TMP" 2>/dev/null || true
+	awk '{ sub(/^[ \t]+/, ""); print "auto\t" $0 }' "$wf" >> "$WL_RAW_TMP" 2>/dev/null || true
 }
 
 flush_audit_kernel_sets() {
@@ -200,6 +204,7 @@ apply_rules() {
 $(filter_whitelist_tokens < "$WL_RAW_TMP")
 EOF
 	rm -f "$WL_RAW_TMP"
+	WL_RAW_TMP=""
 
 	# Normalize comma/whitespace separated LAN interface list safely with globbing disabled.
 	lan_ifaces="$(printf '%s' "$lan_ifaces" | tr ',' ' ')"

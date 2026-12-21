@@ -7,6 +7,7 @@ PKG_VERSION:=0.8.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=LicenseRef-MITNC-1.0
+PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Codfish789 <codfish@codfish.top>
 
 PKG_SOURCE_DIR:=$(CURDIR)/../../ml/sidecar
@@ -20,7 +21,7 @@ define Package/opengfw-ml
   SUBMENU:=Firewall
   TITLE:=OpenGFW C++20 ML Encrypted Traffic Recognition Sidecar
   URL:=https://github.com/Codfish789/OpenGFW-for-OpenWrt
-  DEPENDS:=@aarch64 +libstdcpp +libpthread +opengfw \
+  DEPENDS:=@(aarch64||x86_64) +libstdcpp +libpthread +opengfw \
     +OPENGFW_ML_LIGHTGBM:liblightgbm \
     +OPENGFW_ML_ONNXRUNTIME:libonnxruntime
 endef
@@ -59,7 +60,6 @@ CMAKE_OPTIONS += \
 define Package/opengfw-ml/conffiles
 /etc/opengfw/models/opengfw_model.ogml2
 /etc/opengfw/models/opengfw_ml_pub.pem
-/etc/opengfw/ml_local_benign.list
 endef
 
 define Package/opengfw-ml/install

@@ -73,7 +73,7 @@ intel:
   geo_update_interval: 168h        # 7 days
   # geoip_url: ""                  # Optional HTTPS custom mirror URL
   # geosite_url: ""                # Optional HTTPS custom mirror URL
-  # Layer-0 global whitelist & blacklist files (highest priority, IP/CIDR/src:/dst:/domain:):
+  # Layer-0 global whitelist & blacklist files (highest priority, IP/CIDR/src:/dst:/mac:/domain:):
   whitelist_file: "/etc/opengfw/whitelist.txt"
   blacklist_file: "/etc/opengfw/blacklist.txt"
   # Optional extra commercial game accelerator domains / CIDRs exempted from proxy heuristics:
@@ -104,7 +104,7 @@ classifier:
     - name: other
       enabled: true
       category: other
-      protocols: [ssh, socks, http_connect, fet, udp_fet]
+      protocols: [ssh, socks, http_connect]
 
 # Layer-3 Multi-WAN & Side-Router Gateway Policy-Based Routing (PBR)
 # Matched rules with `action: route` steer endpoints to a WAN interface or LAN gateway IP.

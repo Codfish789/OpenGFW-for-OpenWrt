@@ -15,6 +15,9 @@ import (
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/dataplane"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/intel"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/policy"
+	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/routing"
+	pkgaudit "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/audit"
+	pkgpolicy "github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/policy"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -216,5 +219,47 @@ func TestAsyncVerifySNINonBlockingAndAFPacketReverseDrop(t *testing.T) {
 	}
 	if strings.Contains(script, "blocked_pair_v4") || strings.Contains(script, "blocked_pair_v6") {
 		t.Fatalf("BuildNFTBlockEnforcerScript must not contain blast-radius-widening blocked_pair sets:\n%s", script)
+	}
+}
+
+func TestSyncActionRouteSkipsPrivateAndDNSPort53WithoutFalseEnforced(t *testing.T) {
+	hub := intel.NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	pol, err := policy.Compile(nil, analyzers.DefaultRegistry(), nil, hub, protocol.ModeSmart, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := audit.NewRingRecorder(64)
+	w := newWorker(workerOptions{
+		id:     0,
+		policy: pol,
+		intel:  hub,
+		router: &routing.Manager{},
+		audit:  rec,
+	})
+
+	dec := pkgpolicy.Decision{
+		Action:           protocol.ActionRoute,
+		RuleName:         "route-wan2",
+		RouteTarget:      "wan2",
+		DetectedProtocol: "domain",
+		Log:              true,
+	}
+
+	for _, meta := range []protocol.FlowMeta{
+		{StreamID: 1, Proto: protocol.ProtoTCP, SrcIP: net.ParseIP("192.168.1.10"), DstIP: net.ParseIP("10.0.0.5"), SrcPort: 50000, DstPort: 443},
+		{StreamID: 2, Proto: protocol.ProtoUDP, SrcIP: net.ParseIP("192.168.1.10"), DstIP: net.ParseIP("8.8.8.8"), SrcPort: 50001, DstPort: 53},
+	} {
+		vd, final := w.resolveDisposition(meta, dec, protocol.ModeSmart)
+		if vd.Verdict != protocol.VerdictAccept || final {
+			t.Fatalf("expected non-final VerdictAccept on skipped route meta=%+v, got verdict=%v final=%v", meta, vd.Verdict, final)
+		}
+	}
+
+	stats := rec.Stats()
+	if stats.RoutedTotal != 0 {
+		t.Fatalf("skipped ActionRoute must NOT increment RoutedTotal, got %d", stats.RoutedTotal)
+	}
+	if events := rec.Recent(10, pkgaudit.Filter{}); len(events) != 0 {
+		t.Fatalf("skipped ActionRoute must NOT emit false Enforced=true audit events, got %+v", events)
 	}
 }

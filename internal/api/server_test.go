@@ -302,4 +302,25 @@ func TestControlAPIEndpointsAndAuth(t *testing.T) {
 	if strings.Contains(metricsBody, "by NFQUEUE engine") || !strings.Contains(metricsBody, "Total packets inspected by the OpenGFW DPI engine.") {
 		t.Fatalf("unexpected opengfw_packets_total HELP text in /metrics:\n%s", metricsBody)
 	}
+
+	// 16. /api/v1/test protocol simulator maps dns_tunnel, amneziawg, and enterprise VPN hints accurately.
+	for _, tc := range []struct {
+		proto   string
+		wantCat string
+	}{
+		{"dns_tunnel", `"category":"circumvention"`},
+		{"amneziawg", `"category":"circumvention"`},
+		{"softether", `"category":"vpn"`},
+		{"tailscale", `"category":"vpn"`},
+		{"zerotier", `"category":"vpn"`},
+	} {
+		req = httptest.NewRequest(http.MethodPost, "/api/v1/test",
+			bytes.NewBufferString(`{"src_ip":"192.168.1.50","dst_ip":"198.51.100.77","dst_port":443,"proto":"tcp","protocol":"`+tc.proto+`"}`))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(tc.wantCat)) {
+			t.Fatalf("simulator hint %q expected %s, got code=%d body=%s", tc.proto, tc.wantCat, w.Code, w.Body.String())
+		}
+	}
 }

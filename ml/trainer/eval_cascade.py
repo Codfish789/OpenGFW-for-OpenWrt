@@ -329,8 +329,8 @@ def main() -> int:
 
         stress_tests = {
             "pcap_blind_counts": summarize_split(pcap_all),
-            "m1_force_port443": _brief(evaluate_connection_level(_to_pred_tuples(pcap_all, p_m1_443), args.min_prob, args.min_margin)),
-            "m1_force_port443_zero_ep": _brief(evaluate_connection_level(_to_pred_tuples(pcap_all, p_m1_443_noep), args.min_prob, args.min_margin)),
+            "m1_force_port443": _brief(evaluate_connection_level(_to_pred_tuples(pcap_all, p_m1_443), args.min_prob, args.min_margin, args.osr_threshold)),
+            "m1_force_port443_zero_ep": _brief(evaluate_connection_level(_to_pred_tuples(pcap_all, p_m1_443_noep), args.min_prob, args.min_margin, args.osr_threshold)),
             "m2_force_port443": _brief(evaluate_connection_level(_to_pred_tuples(pcap_all, p_m2_443, compute_osr_dist(e_m2_443, centroids)), args.min_prob, args.min_margin, args.osr_threshold)),
             "m2_force_port443_zero_ep": _brief(evaluate_connection_level(_to_pred_tuples(pcap_all, p_m2_443_noep, compute_osr_dist(e_m2_443_noep, centroids)), args.min_prob, args.min_margin, args.osr_threshold)),
             "m2_sequence_only_zero_tab": _brief(evaluate_connection_level(_to_pred_tuples(pcap_all, p_m2_seqonly, compute_osr_dist(e_m2_seqonly, centroids)), args.min_prob, args.min_margin, args.osr_threshold)),

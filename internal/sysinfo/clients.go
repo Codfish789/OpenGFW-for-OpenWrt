@@ -4,10 +4,14 @@ package sysinfo
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"os"
+	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
 
 // LANClient represents a discovered local network host from DHCP leases and/or ARP table.
@@ -56,6 +60,12 @@ func DiscoverLANClientsForInterfaces(dhcpPaths []string, arpPath string, lanInte
 		parseDHCPLeasesFile(path, byIP)
 	}
 	parseARPTableFile(arpPath, byIP, allowedIfaces)
+	if arpPath == "/proc/net/arp" {
+		parseOdhcpdHostsFile("/tmp/hosts/odhcpd", byIP)
+		if runtime.GOOS == "linux" {
+			parseIPv6Neighbors(byIP, allowedIfaces)
+		}
+	}
 
 	out := make([]LANClient, 0, len(byIP))
 	for _, c := range byIP {
@@ -194,6 +204,110 @@ func parseARPTableFile(path string, dst map[string]*LANClient, allowedIfaces map
 			}
 		}
 		online := flags != "0x0"
+		c, ok := dst[ipStr]
+		if !ok {
+			if len(dst) >= maxDiscoveredClients {
+				continue
+			}
+			c = &LANClient{IP: ipStr}
+			dst[ipStr] = c
+		}
+		if c.MAC == "" {
+			c.MAC = mac
+		}
+		if c.Interface == "" {
+			c.Interface = iface
+		}
+		if online {
+			c.Online = true
+		}
+	}
+}
+
+// parseOdhcpdHostsFile reads OpenWrt odhcpd IPv6 lease hosts entries ("<ip6> <hostname>")
+// to enrich dual-stack LAN clients with hostnames.
+func parseOdhcpdHostsFile(path string, dst map[string]*LANClient) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		ip := net.ParseIP(fields[0])
+		if ip == nil || ip.To4() != nil || ip.IsLoopback() || ip.IsMulticast() {
+			continue
+		}
+		host := sanitizeHostname(fields[1])
+		ipStr := ip.String()
+		c, ok := dst[ipStr]
+		if !ok {
+			if len(dst) >= maxDiscoveredClients {
+				continue
+			}
+			c = &LANClient{IP: ipStr}
+			dst[ipStr] = c
+		}
+		if c.Hostname == "" && host != "" {
+			c.Hostname = host
+		}
+	}
+}
+
+// parseIPv6Neighbors supplements /proc/net/arp with active Linux IPv6 NDP neighbors
+// filtered to LAN interfaces so dual-stack hosts appear in `ctl clients`.
+func parseIPv6Neighbors(dst map[string]*LANClient, allowedIfaces map[string]struct{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ip", "-6", "neigh", "show").Output()
+	if err != nil {
+		return
+	}
+	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	for sc.Scan() {
+		// Format: <ip6> dev <iface> [lladdr <mac>] [router] <STATE>
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 4 {
+			continue
+		}
+		ip := net.ParseIP(fields[0])
+		if ip == nil || ip.To4() != nil || ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		var iface, mac string
+		for i := 1; i < len(fields)-1; i++ {
+			switch fields[i] {
+			case "dev":
+				iface = fields[i+1]
+			case "lladdr":
+				mac = strings.ToLower(fields[i+1])
+			}
+		}
+		if iface == "" || mac == "" || mac == "00:00:00:00:00:00" {
+			continue
+		}
+		if len(allowedIfaces) > 0 {
+			if _, ok := allowedIfaces[strings.ToLower(iface)]; !ok {
+				continue
+			}
+		} else if isLikelyWANInterface(iface) {
+			continue
+		}
+		state := strings.ToUpper(fields[len(fields)-1])
+		if state == "FAILED" || state == "INCOMPLETE" {
+			continue
+		}
+		online := state == "REACHABLE" || state == "DELAY" || state == "PROBE" || state == "PERMANENT"
+		ipStr := ip.String()
 		c, ok := dst[ipStr]
 		if !ok {
 			if len(dst) >= maxDiscoveredClients {

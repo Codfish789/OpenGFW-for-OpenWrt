@@ -19,7 +19,7 @@ import (
 
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/internal/config"
 	"github.com/Codfish789/OpenGFW-for-OpenWrt/pkg/protocol"
-	"github.com/florianl/go-nfqueue"
+	nfqueue "github.com/florianl/go-nfqueue/v2"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -45,11 +45,15 @@ var (
 	_ WhitelistMACSyncer = (*NFQueueIO)(nil)
 )
 
+var _ MACMetadataProvider = (*nfPacket)(nil)
+
 type nfPacket struct {
 	id          uint32
 	streamID    uint32
 	origCtMark  uint32
 	origSkbMark uint32
+	srcMAC      [6]byte
+	hasMAC      bool
 	ts          time.Time
 	data        []byte
 }
@@ -57,6 +61,12 @@ type nfPacket struct {
 func (p *nfPacket) StreamID() uint32     { return p.streamID }
 func (p *nfPacket) Data() []byte         { return p.data }
 func (p *nfPacket) Timestamp() time.Time { return p.ts }
+func (p *nfPacket) PacketMACs() (srcMAC, dstMAC [6]byte, ok bool) {
+	if !p.hasMAC {
+		return srcMAC, dstMAC, false
+	}
+	return p.srcMAC, dstMAC, true
+}
 
 // NFQueueIO bridges Linux Netfilter NFQUEUE and dual firewall4/firewall3 hooks.
 type NFQueueIO struct {
@@ -199,11 +209,19 @@ func (n *NFQueueIO) Register(ctx context.Context, cb PacketCallback) error {
 			if a.Mark != nil {
 				origSkbMark = *a.Mark
 			}
+			var srcMAC [6]byte
+			var hasMAC bool
+			if a.HwAddr != nil && len(*a.HwAddr) == 6 {
+				copy(srcMAC[:], *a.HwAddr)
+				hasMAC = true
+			}
 			pkt := &nfPacket{
 				id:          *a.PacketID,
 				streamID:    sid,
 				origCtMark:  ctMeta.Mark,
 				origSkbMark: origSkbMark,
+				srcMAC:      srcMAC,
+				hasMAC:      hasMAC,
 				ts:          capTS,
 				data:        *a.Payload,
 			}
@@ -259,16 +277,16 @@ func (n *NFQueueIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecision
 	case protocol.VerdictAccept:
 		return n.nfq.SetVerdict(np.id, nfqueue.NfAccept)
 	case protocol.VerdictAcceptModify:
-		return n.nfq.SetVerdictModPacket(np.id, nfqueue.NfAccept, dec.ModifiedPayload)
+		return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithAlteredPacket(dec.ModifiedPayload))
 	case protocol.VerdictAcceptStream:
 		if n.useKernelMarkCommit() {
 			// Signal kernel post-queue chain via this packet's exclusive skb->mark
 			// so live ct->mark is bitmask-updated without clobbering mwan3/QoS bits.
 			merged := MergeConntrackMark(np.origSkbMark, n.cfg.AcceptMark|n.commitBit, n.cfg.MarkMask)
-			return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+			return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithMark(merged))
 		}
 		merged := MergeConntrackMark(np.origCtMark, n.cfg.AcceptMark, n.cfg.MarkMask)
-		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(merged))
+		return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithConnMark(merged))
 	case protocol.VerdictDrop:
 		return n.nfq.SetVerdict(np.id, nfqueue.NfDrop)
 	case protocol.VerdictDropStream:
@@ -276,34 +294,34 @@ func (n *NFQueueIO) SetVerdict(pkt protocol.Packet, dec protocol.VerdictDecision
 			// Pass DropMark|commitBit to post-queue chain which atomically stamps
 			// ct->mark and drops non-TCP immediately (or hands TCP to forward_enforce RST).
 			merged := MergeConntrackMark(np.origSkbMark, n.cfg.DropMark|n.commitBit, n.cfg.MarkMask)
-			return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+			return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithMark(merged))
 		}
 		merged := MergeConntrackMark(np.origCtMark, n.cfg.DropMark, n.cfg.MarkMask)
-		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(merged))
+		return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfDrop, nfqueue.WithConnMark(merged))
 	case protocol.VerdictRoutePacket:
 		// Clear commitBit so post-queue chains leave ct->mark untouched for single-packet PBR.
 		merged := MergeConntrackMark(np.origSkbMark, dec.RouteMark&^n.commitBit, n.cfg.MarkMask)
-		return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+		return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithMark(merged))
 	case protocol.VerdictRouteStream:
 		if dec.ResetTCP {
 			// Reset current TCP connection established on default WAN so client reconnects
 			// cleanly through the target WAN via the PREROUTING policy-routing set.
 			if n.useKernelMarkCommit() {
 				merged := MergeConntrackMark(np.origSkbMark, n.cfg.DropMark|n.commitBit, n.cfg.MarkMask)
-				return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+				return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithMark(merged))
 			}
 			merged := MergeConntrackMark(np.origCtMark, n.cfg.DropMark, n.cfg.MarkMask)
-			return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfDrop, int(merged))
+			return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfDrop, nfqueue.WithConnMark(merged))
 		}
 		if n.useKernelMarkCommit() && (dec.RouteMark&n.commitBit) == 0 {
 			// Kernel post-queue chain commits RouteMark atomically into ct->mark and
 			// strips commitBit off skb->mark before L3 routing lookup (first-packet UDP PBR).
 			merged := MergeConntrackMark(np.origSkbMark, dec.RouteMark|n.commitBit, n.cfg.MarkMask)
-			return n.nfq.SetVerdictWithMark(np.id, nfqueue.NfAccept, int(merged))
+			return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithMark(merged))
 		}
 		// Fallback for custom masks without a spare commit bit or unmanaged firewall.
 		merged := MergeConntrackMark(np.origCtMark, dec.RouteMark, n.cfg.MarkMask)
-		return n.nfq.SetVerdictWithConnMark(np.id, nfqueue.NfAccept, int(merged))
+		return n.nfq.SetVerdictWithOption(np.id, nfqueue.NfAccept, nfqueue.WithConnMark(merged))
 	default:
 		return n.nfq.SetVerdict(np.id, nfqueue.NfAccept)
 	}
@@ -607,10 +625,22 @@ func (n *NFQueueIO) installIPTablesRules() error {
 		if err := runIPT(bin, "-t", table, "-A", chain, "-m", "connmark", "--mark", accMark, "-j", "RETURN"); err != nil {
 			return err
 		}
-		if !isOutput {
+		if !isOutput && len(n.cfg.WhitelistSrcMAC) > 0 {
+			macWarned := false
 			for _, mac := range n.cfg.WhitelistSrcMAC {
-				_ = runIPT(bin, "-t", table, "-A", chain, "-m", "mac", "--mac-source", mac, "-j", "CONNMARK", "--set-xmark", accMark)
-				_ = runIPT(bin, "-t", table, "-A", chain, "-m", "mac", "--mac-source", mac, "-j", "RETURN")
+				if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mac", "--mac-source", mac, "-j", "CONNMARK", "--set-xmark", accMark); err != nil {
+					if !macWarned {
+						n.logger.Warn("fw3 xt_mac whitelist rule failed; falling back to userspace MAC check",
+							slog.String("bin", bin), slog.String("mac", mac), slog.Any("err", err))
+						macWarned = true
+					}
+					continue
+				}
+				if err := runIPT(bin, "-t", table, "-A", chain, "-m", "mac", "--mac-source", mac, "-j", "RETURN"); err != nil && !macWarned {
+					n.logger.Warn("fw3 xt_mac whitelist return rule failed",
+						slog.String("bin", bin), slog.String("mac", mac), slog.Any("err", err))
+					macWarned = true
+				}
 			}
 		}
 		wlSrc := n.cfg.WhitelistSrcV4

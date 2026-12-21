@@ -260,7 +260,7 @@ EOF
 					BEGIN {
 						split("global classifier_rule wan_target category_policy shield device_policy domain_rule whitelist blacklist ml", st, " ")
 						for (i in st) allow_sec[st[i]] = 1
-						split("enabled mode hook_mode firewall_backend capture_mode capture_interfaces bypass_interfaces bypass_subnets enable_dns_snoop force_local_dns block_dot_doq block_quic_fallback rst queue_num queue_size ring_size log_level enable_upstream_verify upstream_dns port_hop_threshold bypass_ports geoip_file geosite_file geo_auto_update geo_update_interval geoip_url geosite_url whitelist_file blacklist_file accelerator_domains accelerator_cidrs routing_enabled loose_rp_filter notify_enabled syslog_addr custom_rules_file lan_interfaces name category protocols geoip_exclude geoip_include geosite_include geosite_exclude domains cidrs match_accel_vendor target_type interface gateway gateway6 table_id mark ttl reset_tcp granularity action route_target auto_list auto_list_ttl strict_suspect src detected_protocol proto ports schedule weekdays domain sinkhole_ip entry scope note shadow active_tier escalate_policy block_scope sidecar_socket model_file public_key_file verify_signature realtime_timeout early_release early_release_holdout_rate min_prob min_margin osr_threshold queue_high_watermark", ok, " ")
+						split("enabled mode hook_mode firewall_backend capture_mode capture_interfaces bypass_interfaces bypass_subnets enable_dns_snoop force_local_dns block_dot_doq block_quic_fallback rst queue_num queue_size ring_size log_level log_enforced_blocks block_log_interval mem_limit enable_upstream_verify upstream_dns port_hop_threshold bypass_ports geoip_file geosite_file geo_auto_update geo_update_interval geoip_url geosite_url whitelist_file blacklist_file accelerator_domains accelerator_cidrs routing_enabled loose_rp_filter notify_enabled syslog_addr custom_rules_file lan_interfaces name category protocols geoip_exclude geoip_include geosite_include geosite_exclude domains cidrs match_accel_vendor target_type interface gateway gateway6 table_id mark ttl reset_tcp granularity action route_target auto_list auto_list_ttl strict_suspect src detected_protocol proto ports schedule weekdays domain sinkhole_ip entry scope note shadow active_tier escalate_policy block_scope sidecar_socket model_file public_key_file verify_signature tcp_lgb_model udp_lgb_model onnx_model osr_centroids realtime_timeout early_release early_release_holdout_rate min_prob min_margin osr_threshold queue_high_watermark", ok, " ")
 						for (i in ok) allow_opt[ok[i]] = 1
 					}
 					{
@@ -483,6 +483,7 @@ EOF
 								elif [ "$had_orig" -eq 0 ]; then
 									rm -f "$target" 2>/dev/null || true
 								fi
+								/etc/init.d/opengfw validate >/dev/null 2>&1 || true
 								echo '{"error":"validation failed; automatically rolled back access list"}'
 							fi
 							;;
@@ -524,6 +525,7 @@ EOF
 									uci delete "opengfw.${sid}" 2>/dev/null || true
 									uci commit opengfw 2>/dev/null || true
 									chmod 0600 /etc/config/opengfw 2>/dev/null || true
+									/etc/init.d/opengfw validate >/dev/null 2>&1 || true
 									echo '{"error":"validation failed; entry rejected"}'
 								fi
 							fi
@@ -585,6 +587,7 @@ EOF
 						elif [ "$had_orig" -eq 0 ]; then
 							rm -f /etc/opengfw/custom-rules.yaml 2>/dev/null || true
 						fi
+						/etc/init.d/opengfw validate >/dev/null 2>&1 || true
 						echo '{"error":"validation failed; automatically rolled back to previous rules"}'
 					fi
 				}
@@ -794,15 +797,19 @@ EOF
 						return 0
 					fi
 					if is_running; then
+						# Restart/activate sidecar BEFORE calling ctl ml-config so activated.json and socket
+						# are already live when opengfwd refreshes bundle metadata and starts streaming.
+						if [ -x /etc/init.d/opengfw-ml ] && { [ "$prev_mode" != "$mode" ] || [ "$prev_tier" != "$tier" ]; }; then
+							/etc/init.d/opengfw-ml restart >/dev/null 2>&1 || true
+						fi
 						if ! res="$("$PROG" ctl -s "$SOCK" -- ml-config "$mode" "$shadow_bool" "$tier" 2>/dev/null)"; then
 							rollback_ml_uci
 							/etc/init.d/opengfw validate >/dev/null 2>&1 || true
+							if [ -x /etc/init.d/opengfw-ml ] && { [ "$prev_mode" != "$mode" ] || [ "$prev_tier" != "$tier" ]; }; then
+								/etc/init.d/opengfw-ml restart >/dev/null 2>&1 || true
+							fi
 							echo '{"error":"failed to apply runtime ml config"}'
 							return 0
-						fi
-						# Only restart sidecar when mode or tier actually changed (shadow toggles live in opengfwd).
-						if [ -x /etc/init.d/opengfw-ml ] && { [ "$prev_mode" != "$mode" ] || [ "$prev_tier" != "$tier" ]; }; then
-							/etc/init.d/opengfw-ml restart >/dev/null 2>&1 || true
 						fi
 						printf '%s\n' "$res"
 					else
@@ -833,7 +840,18 @@ EOF
 				json_load "$input"
 				json_get_var cmd cmd "reload"
 				case "$cmd" in
-					start|stop|restart|reload)
+					start|restart)
+						# Start/restart ML sidecar first so activated.json and UDS socket are ready before opengfwd starts.
+						if [ -x /etc/init.d/opengfw-ml ]; then
+							/etc/init.d/opengfw-ml "$cmd" >/dev/null 2>&1 || true
+						fi
+						if /etc/init.d/opengfw "$cmd" >/dev/null 2>&1; then
+							echo "{\"status\":\"ok\",\"cmd\":\"${cmd}\"}"
+						else
+							echo "{\"error\":\"service ${cmd} failed\"}"
+						fi
+						;;
+					stop|reload)
 						if /etc/init.d/opengfw "$cmd" >/dev/null 2>&1; then
 							if [ -x /etc/init.d/opengfw-ml ]; then
 								/etc/init.d/opengfw-ml "$cmd" >/dev/null 2>&1 || true

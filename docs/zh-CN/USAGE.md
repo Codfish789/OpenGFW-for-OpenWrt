@@ -84,7 +84,7 @@ opkg install opengfw_<ver>-1_<arch>.ipk luci-app-opengfw_<ver>-1_all.ipk
    - 提供 **热重载**、**重启**、**停止**、**环境自检（Doctor）**、ML 状态面板及基础全局设置（`enabled`、`mode`、`hook_mode`、`firewall_backend`、`rst`、`enable_dns_snoop`）。
 2. **Layer 0 · 访问控制列表**
    - 最高优先级全局白名单与黑名单。
-   - 包含快捷添加栏（`auto`、`src`、`dst`、`domain`）、结构化 UCI 表格、Layer 3 运行时自动名单管理（提升为永久规则或移除），以及 `/etc/opengfw/whitelist.txt`、`/etc/opengfw/blacklist.txt` 批量编辑器（语法校验失败自动回滚）。
+   - 包含快捷添加栏（`auto`、`src`、`dst`、`domain`、支持 IPv4 与轮换 SLAAC IPv6 双栈放行的 `mac`）、结构化 UCI 表格、Layer 3 运行时自动名单管理（提升为永久规则或移除），以及 `/etc/opengfw/whitelist.txt`、`/etc/opengfw/blacklist.txt` 批量编辑器（语法校验失败自动回滚）。
 3. **Layer 1 · 协议检测**
    - 列出全部支持的代理、VPN 与游戏加速器分析器。默认均为**交由 Layer 2 统一分类**，也可针对单个协议设置直接覆盖动作或开启 Strict 疑似启发式。
 4. **Layer 2 · 分类器与 GeoIP**

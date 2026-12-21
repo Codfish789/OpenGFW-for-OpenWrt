@@ -149,6 +149,9 @@ return view.extend({
 		var autoEntries = Array.isArray(data[6]) ? data[6] : [];
 
 		function reloadUCICache() {
+			if (Object.keys(uci.changes()).length > 0) {
+				return Promise.resolve();
+			}
 			uci.unload('opengfw');
 			return uci.load('opengfw').catch(function() {});
 		}

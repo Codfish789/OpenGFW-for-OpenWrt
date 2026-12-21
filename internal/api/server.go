@@ -1190,8 +1190,53 @@ func (s *Server) handlePolicyTest(w http.ResponseWriter, r *http.Request) {
 			bag["http"] = protocol.Props{"valid": true, "is_xhttp": true, "host": dom}
 		case "http_connect":
 			bag["http"] = protocol.Props{"valid": true, "is_connect": true, "host": dom}
+		case "dns_tunnel":
+			zone := dom
+			if zone == "" {
+				zone = "tunnel.example"
+			}
+			bag["dns"] = protocol.Props{"qname": zone, "qr": false, "tunnel_detected": true, "tunnel_zone": zone}
+		case "softether":
+			bag["http"] = protocol.Props{"valid": true, "is_softether": true, "host": dom}
+		case "sstp":
+			bag["http"] = protocol.Props{"valid": true, "is_sstp": true, "host": dom}
+		case "anyconnect":
+			bag["http"] = protocol.Props{"valid": true, "is_anyconnect": true, "host": dom}
+		case "tailscale":
+			bag["http"] = protocol.Props{"valid": true, "is_tailscale_derp": true, "host": dom}
+			bag["wireguard"] = protocol.Props{"detected": true, "variant": "tailscale_disco", "confirmed": true}
+		case "zerotier":
+			bag["ipsec"] = protocol.Props{"detected": true, "subproto": "zerotier"}
+		case "amneziawg":
+			bag["wireguard"] = protocol.Props{"detected": true, "variant": "amneziawg"}
+		case "ml_proxy":
+			bag["ml"] = protocol.Props{
+				"status":          "classified",
+				"family":          "proxy_vless",
+				"prob":            0.96,
+				"is_proxy_family": true,
+				"shadow":          false,
+				"degraded":        false,
+			}
+		case "ml_vpn":
+			bag["ml"] = protocol.Props{
+				"status":        "classified",
+				"family":        "vpn_wireguard",
+				"prob":          0.96,
+				"is_vpn_family": true,
+				"shadow":        false,
+				"degraded":      false,
+			}
+		case "ml_novel":
+			bag["ml"] = protocol.Props{
+				"status":       "novel",
+				"family":       "unknown",
+				"osr_distance": 3.5,
+				"shadow":       false,
+				"degraded":     false,
+			}
 		default:
-			bag[pHint] = protocol.Props{"detected": true, "sni": dom}
+			bag[pHint] = protocol.Props{"detected": true, "confirmed": true, "sni": dom}
 		}
 	}
 

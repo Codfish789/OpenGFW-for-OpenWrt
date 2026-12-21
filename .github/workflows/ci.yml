@@ -130,9 +130,12 @@ jobs:
           print("LuCI JS syntax & XSS static check passed.")
           PY
 
-      - name: Compile C++20 opengfw-ml sidecar (-Werror) and run UDS smoke test
+      - name: Compile C++20 opengfw-ml sidecar (-Werror + CMake) and run UDS smoke test
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I ml/sidecar/src ml/sidecar/src/main.cpp -o /tmp/opengfw-ml-ci
+          cmake -S ml/sidecar -B /tmp/opengfw-ml-cmake -DUSE_LIGHTGBM=OFF -DUSE_ONNXRUNTIME=OFF
+          cmake --build /tmp/opengfw-ml-cmake --parallel
+          rm -rf /tmp/opengfw-ml-cmake
           SOCK="/tmp/ogml_ci_$$.sock"
           /tmp/opengfw-ml-ci --socket "$SOCK" --abstain-only >/tmp/ogml_ci.log 2>&1 &
           PID=$!
@@ -162,6 +165,10 @@ jobs:
           python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/rpcd/acl.d/luci-app-opengfw.json > /dev/null
           python3 -m json.tool openwrt/luci-app-opengfw/root/usr/share/istore/apps/opengfw.json > /dev/null
           python3 -m py_compile ml/trainer/*.py ml/datasets/*.py ml/capture/*.py
+          if ! python3 -c "import numpy" 2>/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy
+          fi
+          python3 ml/trainer/eval_fpr.py --self-test
           python3 - <<'PY'
           import os, re, sys
           link_re = re.compile(r'\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)')
@@ -184,13 +191,18 @@ jobs:
           print("Markdown link check passed.")
           PY
 
-      - name: Smoke-test build-ipk.sh (opengfw + luci)
+      - name: Smoke-test build-ipk.sh (opengfw + opengfw-ml + luci)
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/opengfwd-smoke ./cmd/opengfwd
+          g++ -std=c++20 -O2 -pthread -I ml/sidecar/src ml/sidecar/src/main.cpp -o /tmp/opengfw-ml-smoke
           sh openwrt/scripts/build-ipk.sh opengfw /tmp/opengfwd-smoke aarch64_generic /tmp/ipk-smoke v0.8.0
+          sh openwrt/scripts/build-ipk.sh opengfw-ml /tmp/opengfw-ml-smoke aarch64_generic /tmp/ipk-smoke v0.8.0
           sh openwrt/scripts/build-ipk.sh luci /tmp/ipk-smoke v0.8.0
-          ls -lh /tmp/ipk-smoke/opengfw_0.8.0-1_aarch64_generic.ipk /tmp/ipk-smoke/luci-app-opengfw_0.8.0-1_all.ipk
-          rm -rf /tmp/opengfwd-smoke /tmp/ipk-smoke
+          ls -lh /tmp/ipk-smoke/opengfw_0.8.0-1_aarch64_generic.ipk /tmp/ipk-smoke/opengfw-ml_0.8.0-1_aarch64_generic.ipk /tmp/ipk-smoke/luci-app-opengfw_0.8.0-1_all.ipk
+          for pkg in opengfw_0.8.0-1_aarch64_generic.ipk opengfw-ml_0.8.0-1_aarch64_generic.ipk luci-app-opengfw_0.8.0-1_all.ipk; do
+            tar -xOzf "/tmp/ipk-smoke/${pkg}" ./data.tar.gz | tar -tzf - | grep -q '/usr/share/doc/.*/LICENSE$'
+          done
+          rm -rf /tmp/opengfwd-smoke /tmp/opengfw-ml-smoke /tmp/ipk-smoke
 
   vulncheck:
     name: Vulnerability Scan (govulncheck)

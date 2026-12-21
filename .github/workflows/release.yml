@@ -38,6 +38,21 @@ jobs:
           go test -race -count=1 ./...
           govulncheck ./...
           go run ./cmd/opengfwd validate -c configs/config.example.yaml -r configs/rules.example.yaml
+          go run ./cmd/po2lmo -po-dir openwrt/luci-app-opengfw/po -out-dir openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
+          git diff --exit-code openwrt/luci-app-opengfw/root/usr/lib/lua/luci/i18n
+          shellcheck -S error -s sh \
+            openwrt/opengfw/files/opengfw.init \
+            openwrt/opengfw/files/opengfw.hotplug \
+            openwrt/opengfw/files/opengfw.fw-hotplug \
+            openwrt/opengfw/files/opengfw-fw.sh \
+            openwrt/opengfw-ml/files/opengfw-ml.init \
+            openwrt/luci-app-opengfw/root/usr/libexec/rpcd/opengfw \
+            openwrt/scripts/install.sh \
+            openwrt/scripts/build-ipk.sh \
+            openwrt/scripts/build-packages.sh
+          for f in openwrt/luci-app-opengfw/htdocs/luci-static/resources/view/opengfw/*.js; do
+            node --check "$f"
+          done
 
       - name: Validate release version input
         id: ver

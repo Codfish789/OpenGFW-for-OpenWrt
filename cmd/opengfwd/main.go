@@ -414,6 +414,7 @@ func (rc *runtimeController) OnMLConfigChange() {
 	}
 	cfgCopy.Mode = activeMode
 	if rc.mlBridge != nil {
+		syncActivatedBundleMetadata(rc.mlBridge, rc.activatedPath)
 		cfgCopy.ML = rc.mlBridge.Config()
 	}
 
@@ -677,6 +678,7 @@ func cmdRun(args []string) error {
 	geoUpdater.Start(ctx)
 	hub.StartCleanup(ctx)
 
+	var bgWG sync.WaitGroup
 	if wlSync, ok := pktIO.(dataplane.WhitelistSyncer); ok {
 		wlNotifyCh := make(chan struct{}, 1)
 		hub.SetOnWhitelistChange(func() {
@@ -685,7 +687,9 @@ func cmdRun(args []string) error {
 			default:
 			}
 		})
+		bgWG.Add(1)
 		go func() {
+			defer bgWG.Done()
 			for {
 				select {
 				case <-ctx.Done():
@@ -701,7 +705,9 @@ func cmdRun(args []string) error {
 	}
 
 	// Sample 10-second telemetry deltas into in-memory ring buffer for LuCI trend graphs (zero flash wear).
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		auditRec.SampleNow()
@@ -728,6 +734,10 @@ func cmdRun(args []string) error {
 		slog.Int("wan_targets", len(cfg.Routing.Targets)))
 
 	runErr := eng.Run(ctx)
+	// Stop background whitelist/telemetry workers before detaching kernel hooks so no
+	// concurrent SyncWhitelist runs while pktIO.Close() tears down nftables/netlink.
+	cancelRun()
+	bgWG.Wait()
 	// Detach kernel NFQUEUE/AF_PACKET hooks immediately when workers exit so active router
 	// flows are never blackholed while the control API drains during graceful shutdown.
 	closePktIO()
@@ -748,7 +758,11 @@ func reorderCtlArgs(args []string) []string {
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			flags = append(flags, a)
-			// All ctl flags take a value unless specified in -flag=val form.
+			// Help flags are boolean and do not consume a following argument.
+			if a == "-h" || a == "-help" || a == "--help" {
+				continue
+			}
+			// All other ctl flags take a value unless specified in -flag=val form.
 			if !strings.Contains(a, "=") && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
@@ -833,6 +847,7 @@ func cmdCtl(args []string) error {
 		endpoint = "/api/v1/classifier"
 	case "doctor":
 		endpoint = "/api/v1/doctor"
+		client.Timeout = 30 * time.Second
 	case "clients":
 		endpoint = "/api/v1/clients"
 	case "test":
@@ -860,9 +875,11 @@ func cmdCtl(args []string) error {
 	case "reload":
 		method = http.MethodPost
 		endpoint = "/api/v1/reload"
+		client.Timeout = 30 * time.Second
 	case "sync-wan":
 		method = http.MethodPost
 		endpoint = "/api/v1/routing/sync"
+		client.Timeout = 30 * time.Second
 	case "routes":
 		endpoint = "/api/v1/routing/active"
 	case "targets":
@@ -876,11 +893,22 @@ func cmdCtl(args []string) error {
 		body = map[string]string{"mode": string(protocol.Mode(rem[1]))}
 	case "route-add":
 		if len(rem) < 3 {
-			return fmt.Errorf("route-add requires <target> <dst_ip>")
+			return fmt.Errorf("route-add requires <target> <dst_ip> [src_ip]")
 		}
 		method = http.MethodPost
 		endpoint = "/api/v1/routing/add"
-		body = map[string]string{"target": rem[1], "dst_ip": rem[2]}
+		payload := map[string]any{"target": rem[1], "dst_ip": rem[2]}
+		srcIP := strings.TrimSpace(*srcF)
+		if srcIP == "" && len(rem) >= 4 {
+			srcIP = strings.TrimSpace(rem[3])
+		}
+		if srcIP != "" {
+			payload["src_ip"] = srcIP
+		}
+		if *portF > 0 && *portF <= 65535 {
+			payload["dst_port"] = *portF
+		}
+		body = payload
 	case "route-del":
 		if len(rem) < 3 {
 			return fmt.Errorf("route-del requires <target> <key>")

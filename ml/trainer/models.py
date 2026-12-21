@@ -143,7 +143,7 @@ class MultiModalTrafficNet(nn.Module):
         self.cls_head = nn.Linear(d_model, num_classes)
         self.seq_aux_head = nn.Linear(d_model, num_classes)
         self.osr_head = nn.Linear(d_model, 16)
-        self.temperature = nn.Parameter(torch.ones(1))
+        self.register_buffer("temperature", torch.ones(1))
 
     def encode_modalities(
         self,

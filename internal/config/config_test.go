@@ -118,6 +118,14 @@ func TestConfigRejectsUnauthenticatedNonLoopbackAPIAndUnsafeGeoPath(t *testing.T
 	if err := cfgGeo.Validate(); err == nil {
 		t.Fatalf("expected unsafe geoip_file /etc/shadow to be rejected")
 	}
+
+	// Malformed webhook URL must be rejected even when notify.enabled is false.
+	cfgBadWH := Default()
+	cfgBadWH.Notify.Enabled = false
+	cfgBadWH.Notify.WebhookURL = "ftp://invalid.example/hook"
+	if err := cfgBadWH.Validate(); err == nil {
+		t.Fatalf("expected malformed notify.webhook_url to be rejected even when notify.enabled=false")
+	}
 }
 
 func TestWebhookURLAndSecretFileIsolation(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -369,18 +370,35 @@ func TestMLBridgeAndExtractorHardening(t *testing.T) {
 	b.Close()
 	b.Close()
 
-	// 4. applyAbstainAndOSRGuards re-checks OSR after low_prob demotion and clears family on non-Classified!
+	// 4. applyAbstainAndOSRGuards re-checks OSR after low_prob demotion ONLY when real neural OSR centroids are active,
+	//    and clears family on non-Classified!
 	pLowHighOSR := b.applyAbstainAndOSRGuards(pkgml.Prediction{
-		Status:      pkgml.StatusClassified,
-		Family:      pkgml.FamilyProxyVLESSReality,
-		Top2Family:  pkgml.FamilyBenignWebTLS,
-		Prob:        0.55,
-		Top2Prob:    0.10,
-		Margin:      0.45,
-		OSRDistance: 4.2,
+		Status:       pkgml.StatusClassified,
+		Family:       pkgml.FamilyProxyVLESSReality,
+		Top2Family:   pkgml.FamilyBenignWebTLS,
+		Prob:         0.55,
+		Top2Prob:     0.10,
+		Margin:       0.45,
+		OSRDistance:  4.2,
+		ActiveTier:   pkgml.TierM2,
+		BackendFlags: 1 << 3, // has_osr centroids active
 	}, cfg)
 	if pLowHighOSR.Status != pkgml.StatusNovel || pLowHighOSR.Family != pkgml.FamilyUnknown {
-		t.Fatalf("expected StatusNovel + FamilyUnknown on low_prob + high OSR, got %+v", pLowHighOSR)
+		t.Fatalf("expected StatusNovel + FamilyUnknown on low_prob + high OSR (M2 with centroids), got %+v", pLowHighOSR)
+	}
+	// M1-only or missing-OSR-centroids MUST stay StatusAbstain (never false-promote to StatusNovel).
+	pM1Abstain := b.applyAbstainAndOSRGuards(pkgml.Prediction{
+		Status:       pkgml.StatusAbstain,
+		Family:       pkgml.FamilyUnknown,
+		Prob:         0.40,
+		Top2Prob:     0.35,
+		Margin:       0.05,
+		OSRDistance:  4.2,
+		ActiveTier:   pkgml.TierM1,
+		BackendFlags: 1 << 1, // LGB only, no OSR
+	}, cfg)
+	if pM1Abstain.Status != pkgml.StatusAbstain {
+		t.Fatalf("expected StatusAbstain (never StatusNovel) on M1 without OSR centroids, got %+v", pM1Abstain)
 	}
 	pLowMargin := b.applyAbstainAndOSRGuards(pkgml.Prediction{
 		Status:      pkgml.StatusClassified,
@@ -570,5 +588,39 @@ func TestMLModeOffNotDegraded(t *testing.T) {
 	snapOff := b.Telemetry()
 	if snapOff.Degraded || snapOff.DegradedReason != "" || snapOff.Backend != "disabled" {
 		t.Fatalf("toggling back to ml.mode=off must clear degraded state, got %+v", snapOff)
+	}
+}
+
+func TestBridgeStartCloseConcurrentNoRaceAndAbstainReason(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		cfg := config.Default().ML
+		cfg.Mode = pkgml.ModeStreaming
+		b := NewBridge(cfg, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			b.Start(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			b.Close()
+		}()
+		wg.Wait()
+		cancel()
+		b.Close()
+	}
+
+	cfgAbstain := config.Default().ML
+	cfgAbstain.Mode = pkgml.ModeStreaming
+	b := NewBridge(cfgAbstain, nil)
+	if !b.updateBackendState(1<<4, "unverified_model_abstain") {
+		t.Fatalf("expected degraded=true for unverified_model_abstain")
+	}
+	snap := b.Telemetry()
+	if snap.Backend != "sidecar-abstain-only" || snap.DegradedReason != "unverified_model_abstain" {
+		t.Fatalf("expected sidecar-abstain-only / unverified_model_abstain, got backend=%q reason=%q",
+			snap.Backend, snap.DegradedReason)
 	}
 }

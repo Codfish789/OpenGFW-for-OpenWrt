@@ -5,6 +5,7 @@ package intel
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,5 +109,94 @@ func TestCloudProviderRespectsAuthoritativeGeoIPOverAPNICFallback(t *testing.T) 
 	}
 	if prov := hub.cloudProviderForIP(net.ParseIP("114.114.114.114")); prov != "china_domestic" {
 		t.Fatalf("authoritative GeoIP=cn should map to china_domestic, got %q", prov)
+	}
+}
+
+// TestHubConfigReloadConcurrentNoRace guards against unlocked hot-path reads of reloadable
+// IntelConfig scalar/string fields racing with CommitConfigReload.
+func TestHubConfigReloadConcurrentNoRace(t *testing.T) {
+	baseCfg := config.Default().Intel
+	baseCfg.EnableUpstreamVerify = false
+	hub := NewHub(baseCfg, nil)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		now := time.Now()
+		for i := 0; i < 200; i++ {
+			_ = hub.InWarmup()
+			_ = hub.IsTrustedDNSResolver(net.ParseIP("127.0.0.1"))
+			hub.RecordDNSObservation(pkgintel.DNSObservation{
+				Domain:     "example.org",
+				IPs:        []net.IP{net.IPv4(198, 51, 100, byte(1+i%20))},
+				TTL:        60 * time.Second,
+				ResolverIP: net.ParseIP("127.0.0.1"),
+				Trusted:    true,
+			})
+			_, _ = hub.RecordUDPPort(net.ParseIP("192.168.1.50"), net.ParseIP("198.51.100.1"), uint16(10000+i), now)
+			if i%40 == 0 {
+				hub.SweepExpired(now.Add(2 * time.Hour))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			next := baseCfg
+			if i%2 == 0 {
+				next.UpstreamDNS = "127.0.0.1:53"
+				next.PortHopThreshold = 4
+				next.DNSCacheMaxEntries = 512
+			} else {
+				next.UpstreamDNS = "192.168.1.1:53"
+				next.PortHopThreshold = 6
+				next.DNSCacheMaxEntries = 1024
+			}
+			staged, err := hub.PrepareConfigReload(next)
+			if err != nil {
+				t.Errorf("PrepareConfigReload failed: %v", err)
+				return
+			}
+			hub.CommitConfigReload(staged)
+		}
+	}()
+	wg.Wait()
+}
+
+// TestResolveVerifyEntryNilResolverDoesNotLeakSem verifies that calling resolveVerifyEntry
+// after disabling upstream verify never leaks verifySem slots or verifyInflight keys.
+func TestResolveVerifyEntryNilResolverDoesNotLeakSem(t *testing.T) {
+	hub := NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	for i := 0; i < 20; i++ {
+		ent, ok := hub.resolveVerifyEntry("example.org", time.Now())
+		if ok || ent != nil {
+			t.Fatalf("expected nil entry when upstream verify disabled, got ent=%+v ok=%v", ent, ok)
+		}
+	}
+	if got := len(hub.verifySem); got != 0 {
+		t.Fatalf("verifySem leaked %d slots when resolver was nil", got)
+	}
+	hub.verifyMu.RLock()
+	inflight := len(hub.verifyInflight)
+	hub.verifyMu.RUnlock()
+	if inflight != 0 {
+		t.Fatalf("verifyInflight leaked %d entries when resolver was nil", inflight)
+	}
+}
+
+// TestAutoWhitelistExpiryTriggersNotification ensures SweepExpired invokes onWhitelistChange
+// when runtime auto-whitelist entries expire so kernel NFQUEUE fast-path sets stay in sync.
+func TestAutoWhitelistExpiryTriggersNotification(t *testing.T) {
+	hub := NewHub(config.IntelConfig{EnableUpstreamVerify: false}, nil)
+	var notified atomic.Int32
+	hub.SetOnWhitelistChange(func() {
+		notified.Add(1)
+	})
+	hub.AddAutoAccessIP("whitelist", "src", net.ParseIP("192.168.1.77"), "test-ttl", 15*time.Millisecond)
+	before := notified.Load()
+	hub.SweepExpired(time.Now().Add(time.Minute))
+	if notified.Load() <= before {
+		t.Fatalf("expected SweepExpired to trigger onWhitelistChange when auto-whitelist entry expires")
 	}
 }

@@ -1194,9 +1194,9 @@ func (w *worker) resolveDisposition(meta protocol.FlowMeta, dec pkgpolicy.Decisi
 				(w.intel != nil && w.intel.IsPrivateOrLocal(meta.DstIP)) {
 				// Never steer port-53 DNS flows (router/LAN replies or public resolver queries)
 				// or private/local destination IPs into WAN PBR sets; preRouteFromDNS handles
-				// steering resolved public IPs cleanly.
-				vd = protocol.VerdictDecision{Verdict: protocol.VerdictAccept}
-				final = false
+				// steering resolved public IPs cleanly. Return immediately without falsely
+				// reporting Enforced=true, incrementing RoutedTotal, firing webhooks, or mutating auto-lists.
+				return protocol.VerdictDecision{Verdict: protocol.VerdictAccept}, false
 			} else {
 				var (
 					mark     uint32

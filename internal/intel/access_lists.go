@@ -414,6 +414,9 @@ func (h *Hub) ObserveIPMAC(ip net.IP, mac [6]byte, now time.Time) {
 	h.neighMu.Unlock()
 }
 
+// lookupIPMAC performs a strictly non-blocking O(1) lookup in the in-memory IP->MAC
+// neighbor cache so DPI worker goroutines NEVER stall on fork/exec of `ip -6 neigh show`.
+// When a refresh window elapses on Linux, it triggers a singleflight background refresh.
 func (h *Hub) lookupIPMAC(ip net.IP) ([6]byte, bool) {
 	var zero [6]byte
 	if h == nil || ip == nil {
@@ -429,26 +432,38 @@ func (h *Hub) lookupIPMAC(ip net.IP) ([6]byte, bool) {
 	lastRefresh := h.neighLastRefresh
 	h.neighMu.RUnlock()
 
-	if runtime.GOOS == "linux" && now.Sub(lastRefresh) >= 10*time.Second {
-		h.refreshSystemNeighbors(now)
-		h.neighMu.RLock()
-		ent, ok := h.ipToMAC[key]
-		h.neighMu.RUnlock()
-		if ok && now.Before(ent.expiresAt) {
-			return ent.mac, true
-		}
+	// Avoid kicking background neighbor polls on remote public IPv4 destinations.
+	if runtime.GOOS == "linux" && (ip.To4() == nil || h.IsPrivateOrLocal(ip)) && now.Sub(lastRefresh) >= 15*time.Second {
+		h.triggerSystemNeighborRefreshAsync(now)
 	}
 	return zero, false
 }
 
+func (h *Hub) triggerSystemNeighborRefreshAsync(now time.Time) {
+	if !h.neighRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer h.neighRefreshing.Store(false)
+		h.refreshSystemNeighbors(now)
+	}()
+}
+
 func (h *Hub) refreshSystemNeighbors(now time.Time) {
 	h.neighMu.Lock()
-	if now.Sub(h.neighLastRefresh) < 10*time.Second {
+	if now.Sub(h.neighLastRefresh) < 15*time.Second {
 		h.neighMu.Unlock()
 		return
 	}
 	h.neighLastRefresh = now
 	h.neighMu.Unlock()
+
+	h.ifaceMu.RLock()
+	localMACs := make(map[[6]byte]struct{}, len(h.localIfaceMACs))
+	for m := range h.localIfaceMACs {
+		localMACs[m] = struct{}{}
+	}
+	h.ifaceMu.RUnlock()
 
 	parsed := make(map[string][6]byte, 32)
 	if f, err := os.Open("/proc/net/arp"); err == nil {
@@ -462,6 +477,9 @@ func (h *Hub) refreshSystemNeighbors(now time.Time) {
 			fields := strings.Fields(sc.Text())
 			if len(fields) >= 4 {
 				if mac, _, ok := ParseCanonicalMAC(fields[3]); ok {
+					if _, isLocal := localMACs[mac]; isLocal {
+						continue
+					}
 					if a, err := netip.ParseAddr(fields[0]); err == nil {
 						parsed[a.Unmap().String()] = mac
 					}
@@ -486,7 +504,9 @@ func (h *Hub) refreshSystemNeighbors(now time.Time) {
 			for i := 1; i+1 < len(fields); i++ {
 				if fields[i] == "lladdr" {
 					if mac, _, ok := ParseCanonicalMAC(fields[i+1]); ok {
-						parsed[a.Unmap().String()] = mac
+						if _, isLocal := localMACs[mac]; !isLocal {
+							parsed[a.Unmap().String()] = mac
+						}
 					}
 					break
 				}
@@ -501,7 +521,17 @@ func (h *Hub) refreshSystemNeighbors(now time.Time) {
 	if h.ipToMAC == nil {
 		h.ipToMAC = make(map[string]ipMACEntry, len(parsed))
 	}
+	for k, v := range h.ipToMAC {
+		if now.After(v.expiresAt) {
+			delete(h.ipToMAC, k)
+		}
+	}
 	for ipStr, mac := range parsed {
+		if len(h.ipToMAC) >= 2048 {
+			if _, exists := h.ipToMAC[ipStr]; !exists {
+				break
+			}
+		}
 		h.ipToMAC[ipStr] = ipMACEntry{mac: mac, expiresAt: exp}
 	}
 	h.neighMu.Unlock()
@@ -635,19 +665,22 @@ func (l *autoAccessLRU) remove(key string) bool {
 	return true
 }
 
-func (l *autoAccessLRU) sweepExpired(now time.Time) {
+func (l *autoAccessLRU) sweepExpired(now time.Time) bool {
 	if l == nil {
-		return
+		return false
 	}
+	removed := false
 	for elem := l.ll.Back(); elem != nil; {
 		prev := elem.Prev()
 		it := elem.Value.(*autoListItem)
 		if autoEntryExpired(it.entry, now) {
 			delete(l.items, it.key)
 			l.ll.Remove(elem)
+			removed = true
 		}
 		elem = prev
 	}
+	return removed
 }
 
 func autoEntryExpired(e pkgintel.AutoListEntry, now time.Time) bool {

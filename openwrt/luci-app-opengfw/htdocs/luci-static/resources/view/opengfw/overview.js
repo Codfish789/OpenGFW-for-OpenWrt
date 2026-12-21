@@ -240,8 +240,8 @@ function renderStatusCard(st, actions) {
 			statBox(_('Layer 2 Rules'), clsSummary),
 			statBox(_('GeoIP DB'), geoSummary),
 			statBox(_('DNS Cache'), st.dns_cache_entries || 0),
-			statBox(_('Whitelist'), ((geo.whitelist_ips || 0) + (geo.whitelist_domains || 0))),
-			statBox(_('Blacklist'), ((geo.blacklist_ips || 0) + (geo.blacklist_domains || 0)))
+			statBox(_('Whitelist'), ((geo.whitelist_ips || 0) + (geo.whitelist_macs || 0) + (geo.whitelist_domains || 0))),
+			statBox(_('Blacklist'), ((geo.blacklist_ips || 0) + (geo.blacklist_macs || 0) + (geo.blacklist_domains || 0)))
 		]),
 		renderCategoryHits(stats.category_hits || {}),
 		renderProtocolHits(stats.protocol_hits || {})
@@ -681,10 +681,11 @@ return view.extend({
 		mo.default = 'auto';
 
 		mo = ms.option(form.ListValue, 'escalate_policy', _('M2 Escalation Policy'));
+		mo.value('auto', _('Auto Detect'));
 		mo.value('gray_only', _('Gray-Zone Only (Recommended: lowest CPU, <0.1% M2 calls)'));
 		mo.value('mid_and_gray', _('Gray-Zone + Mid/Stream Windows'));
 		mo.value('never', _('Never (M1 Only)'));
-		mo.default = 'gray_only';
+		mo.default = 'auto';
 
 		mo = ms.option(form.ListValue, 'block_scope', _('Async Enforcement Scope'));
 		mo.value('flow', _('Single Flow 5-Tuple Only (Recommended: zero shared-IP collateral)'));
@@ -706,7 +707,8 @@ return view.extend({
 		mo.default = '0.25';
 
 		mo = ms.option(form.Value, 'osr_threshold', _('Open-Set Novelty Threshold'));
-		mo.default = '2.50';
+		mo.placeholder = 'auto';
+		mo.default = 'auto';
 
 		return m.render().then(function(mapEl) {
 			var doctorBox = E('div', { 'id': 'opengfw-doctor-box', 'style': 'display:none;' });
